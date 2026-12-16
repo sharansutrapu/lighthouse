@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -50,6 +51,15 @@ type RegistryView struct {
 
 func handleGETRegistries() echo.HandlerFunc {
 	return func(c echo.Context) error {
+		// Same audience as image pulls, the only thing registries are used for.
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		}
+		if !claims.IsAdmin && !claims.CanStart && !claims.CanCreateDeployments {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
 		var registries []db.Registry
 		if err := db.GormDB.Order("created_at asc").Find(&registries).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch registries"})
@@ -134,18 +144,22 @@ func handlePUTRegistries() echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin permission required"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Registry not found"})
+		}
 		var reg db.Registry
 		if err := db.GormDB.First(&reg, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Registry not found"})
 		}
 
 		var req struct {
-			Name      string `json:"name"`
-			URL       string `json:"url"`
-			Username  string `json:"username"`
-			Password  string `json:"password"`
-			IsDefault bool   `json:"is_default"`
+			Name          string `json:"name"`
+			URL           string `json:"url"`
+			Username      string `json:"username"`
+			Password      string `json:"password"`
+			ClearPassword bool   `json:"clear_password"`
+			IsDefault     bool   `json:"is_default"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
@@ -158,8 +172,9 @@ func handlePUTRegistries() echo.HandlerFunc {
 			reg.URL = strings.TrimSpace(req.URL)
 		}
 		reg.Username = req.Username
-		if req.Password != "" {
-			reg.Password = req.Password
+		// A blank password keeps the stored one; only an explicit clear removes it.
+		if value, changed := vaultSecretChange(vaultSecretInput{Value: req.Password, Clear: req.ClearPassword}); changed {
+			reg.Password = value
 		}
 		reg.IsDefault = req.IsDefault
 
@@ -189,7 +204,10 @@ func handleDELETERegistries() echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin permission required"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Registry not found"})
+		}
 		var reg db.Registry
 		if err := db.GormDB.First(&reg, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Registry not found"})
@@ -263,6 +281,7 @@ func handlePOSTImagePull(cli *client.Client) echo.HandlerFunc {
 		reader, err := cli.ImagePull(ctx, req.Image, pullOptions)
 		if err != nil {
 			logAudit(userClaims.ID, userClaims.Username, "PULL_FAILED", "Image:"+req.Image, "Failed", err.Error())
+			alerts.Global.TriggerSystemAlert("image_pull_error", fmt.Sprintf("Failed to pull image %s: %v", req.Image, err))
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed to pull image: %v", err)})
 		}
 		defer reader.Close()

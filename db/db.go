@@ -73,10 +73,10 @@ type Team struct {
 	CanEditDeployments   bool      `gorm:"default:false" json:"can_edit_deployments"`
 	CanDeleteDeployments bool      `gorm:"default:false" json:"can_delete_deployments"`
 	AlertsEmailAddress   string    `gorm:"default:''" json:"alerts_email_address"`
-	SlackWebhookUrl      string    `gorm:"default:''" json:"slack_webhook_url"`
-	MSTeamsWebhookUrl    string    `gorm:"default:''" json:"msteams_webhook_url"`
-	GChatWebhookUrl      string    `gorm:"default:''" json:"gchat_webhook_url"`
-	GenericWebhookUrl    string    `gorm:"default:''" json:"generic_webhook_url"`
+	SlackWebhookUrl      string    `gorm:"default:'';serializer:vault" json:"slack_webhook_url"`
+	MSTeamsWebhookUrl    string    `gorm:"default:'';serializer:vault" json:"msteams_webhook_url"`
+	GChatWebhookUrl      string    `gorm:"default:'';serializer:vault" json:"gchat_webhook_url"`
+	GenericWebhookUrl    string    `gorm:"default:'';serializer:vault" json:"generic_webhook_url"`
 	CreatedAt            time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt            time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
@@ -146,31 +146,31 @@ type RoleTemplate struct {
 
 // Setting is the single-row (ID=1) table of global application configuration:
 // SMTP, Google OAuth, cloud backup/archival credentials, and scan scheduling.
-// Secret-bearing fields are masked ("********") in API responses — see
-// docs/SECURITY.md — but stored here in plaintext since the app must be able
-// to use them to make outbound calls.
+// Fields tagged serializer:vault are encrypted at rest (see vault.go and
+// docs/SECURITY.md) and are never returned by the API: responses carry has_*
+// booleans instead.
 type Setting struct {
 	ID                   uint   `gorm:"primaryKey" json:"id"`
 	MetricsRetentionDays int    `gorm:"default:30" json:"metrics_retention_days"`
 	SmtpHost             string `gorm:"default:''" json:"smtp_host"`
 	SmtpPort             int    `gorm:"default:587" json:"smtp_port"`
 	SmtpUser             string `gorm:"default:''" json:"smtp_user"`
-	SmtpPass             string `gorm:"default:''" json:"smtp_pass"`
+	SmtpPass             string `gorm:"default:'';serializer:vault" json:"smtp_pass"`
 	GoogleClientID       string `gorm:"default:''" json:"google_client_id"`
-	GoogleClientSecret   string `gorm:"default:''" json:"google_client_secret"`
-	SlackWebhookUrl      string `gorm:"default:''" json:"slack_webhook_url"`
-	MSTeamsWebhookUrl    string `gorm:"default:''" json:"msteams_webhook_url"`
-	GChatWebhookUrl      string `gorm:"default:''" json:"gchat_webhook_url"`
-	GenericWebhookUrl    string `gorm:"default:''" json:"generic_webhook_url"`
+	GoogleClientSecret   string `gorm:"default:'';serializer:vault" json:"google_client_secret"`
+	SlackWebhookUrl      string `gorm:"default:'';serializer:vault" json:"slack_webhook_url"`
+	MSTeamsWebhookUrl    string `gorm:"default:'';serializer:vault" json:"msteams_webhook_url"`
+	GChatWebhookUrl      string `gorm:"default:'';serializer:vault" json:"gchat_webhook_url"`
+	GenericWebhookUrl    string `gorm:"default:'';serializer:vault" json:"generic_webhook_url"`
 	AlertsEmailAddress   string `gorm:"default:''" json:"alerts_email_address"`
 	BackupEnabled        bool   `json:"backup_enabled"`
-	BackupProvider       string `json:"backup_provider"` // "s3", "gcs", "azure"
+	BackupProvider       string `json:"backup_provider"` // "s3", "gcs", "azure", "local"
 	BackupCron           string `json:"backup_cron"`     // e.g. "0 0 * * *"
 	BackupBucket         string `json:"backup_bucket"`
 	BackupRegion         string `json:"backup_region"`
 	BackupEndpoint       string `json:"backup_endpoint"`
-	BackupAuth1          string `json:"backup_auth1"` // AccessKey, GCS JSON, Azure Account
-	BackupAuth2          string `json:"backup_auth2"` // SecretKey, Azure Key
+	BackupAuth1          string `gorm:"serializer:vault" json:"backup_auth1"` // AccessKey, GCS JSON, Azure Account
+	BackupAuth2          string `gorm:"serializer:vault" json:"backup_auth2"` // SecretKey, Azure Key
 
 	ArchivalEnabled  bool   `json:"archival_enabled"`
 	ArchiveMetrics   bool   `json:"archive_metrics"`
@@ -180,12 +180,14 @@ type Setting struct {
 	ArchivalBucket   string `json:"archival_bucket"`
 	ArchivalRegion   string `json:"archival_region"`
 	ArchivalEndpoint string `json:"archival_endpoint"`
-	ArchivalAuth1    string `json:"archival_auth1"`
-	ArchivalAuth2    string `json:"archival_auth2"`
-
-	AutoScanEnabled      bool   `json:"auto_scan_enabled"`
-	ScheduledScanEnabled bool   `json:"scheduled_scan_enabled"`
-	ScheduledScanCron    string `json:"scheduled_scan_cron"`
+	ArchivalAuth1    string `gorm:"serializer:vault" json:"archival_auth1"`
+	ArchivalAuth2    string `gorm:"serializer:vault" json:"archival_auth2"`
+	// ArchivalLastRun marks the end of the last window that was archived so a
+	// restart resumes from there instead of skipping the gap.
+	ArchivalLastRun      *time.Time `json:"-"`
+	AutoScanEnabled      bool       `json:"auto_scan_enabled"`
+	ScheduledScanEnabled bool       `json:"scheduled_scan_enabled"`
+	ScheduledScanCron    string     `json:"scheduled_scan_cron"`
 }
 
 // AlertRule defines when the alerting engine (package alerts) should fire: a
@@ -204,10 +206,16 @@ type AlertRule struct {
 	EnableGChat            bool      `gorm:"not null;default:false" json:"enable_gchat"`
 	EnableGenericWebhook   bool      `gorm:"not null;default:true" json:"enable_generic_webhook"`
 	EnableEmail            bool      `gorm:"not null;default:false" json:"enable_email"`
+	EnableNtfy             bool      `gorm:"not null;default:false" json:"enable_ntfy"`
+	EnableTelegram         bool      `gorm:"not null;default:false" json:"enable_telegram"`
+	EnableDiscord          bool      `gorm:"not null;default:false" json:"enable_discord"`
+	EnablePushover         bool      `gorm:"not null;default:false" json:"enable_pushover"`
 	EmailAddress           string    `gorm:"not null;default:''" json:"email_address"`
 	MetricCpuThreshold     float64   `gorm:"default:0" json:"metric_cpu_threshold"`
 	MetricMemThreshold     int64     `gorm:"default:0" json:"metric_mem_threshold"`
+	MetricMemUnit          string    `gorm:"not null;default:''" json:"metric_mem_unit"` // "percent" | "mb"; see ClassifyMemUnit
 	MetricStorageThreshold int64     `gorm:"default:0" json:"metric_storage_threshold"`
+	ExitCodeFilter         string    `gorm:"not null;default:''" json:"exit_code_filter"` // "any" | "nonzero"; only affects "die" events
 	CreatedAt              time.Time `gorm:"autoCreateTime" json:"created_at"`
 }
 
@@ -222,26 +230,47 @@ type AlertHistory struct {
 	Details         string     `json:"details"`
 	DeliveryStatus  string     `gorm:"default:''" json:"delivery_status"`
 	DeliveryChannel string     `gorm:"default:''" json:"delivery_channel"`
+	SilenceID       *uint      `gorm:"index" json:"silence_id"`
+	IncidentID      *uint      `gorm:"index" json:"incident_id"`
 	Timestamp       time.Time  `gorm:"index;autoCreateTime" json:"timestamp"`
 	AlertRule       *AlertRule `gorm:"foreignKey:RuleID;constraint:OnDelete:SET NULL;" json:"-"`
 }
 
-// Node represents a registered remote node in hub/spoke clustering mode.
+// Node represents a registered remote node in hub/spoke clustering mode. The
+// hub keeps one row per spoke that ever authenticated, so a node that is
+// offline (or the hub that restarted) stays visible with its last-seen time.
+// Name is the spoke's node id; Labels is a JSON object of operator-set labels.
 type Node struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	Name      string    `gorm:"uniqueIndex" json:"name"`
-	Address   string    `json:"address"` // e.g., http://192.168.1.10:8080
-	Token     string    `json:"token"`
-	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+	ID          uint       `gorm:"primaryKey" json:"id"`
+	Name        string     `gorm:"uniqueIndex" json:"name"`
+	Address     string     `json:"address"` // e.g., http://192.168.1.10:8080
+	Token       string     `json:"token"`
+	DisplayName string     `json:"display_name"`
+	Labels      string     `gorm:"type:text" json:"labels"`
+	Maintenance bool       `json:"maintenance"`
+	LastSeenAt  *time.Time `json:"last_seen_at"`
+	Version     string     `json:"version"`
+	LastIP      string     `json:"last_ip"`
+	Status      string     `json:"status"`
+	AuthMethod  string     `json:"auth_method"`
+	CreatedAt   time.Time  `gorm:"autoCreateTime" json:"created_at"`
 }
 
-// ImageScanResult caches the most recent Trivy vulnerability scan output for
-// a given image, so repeated views don't require re-running the scanner.
+// ImageScanResult is one stored Trivy vulnerability scan of an image. Several
+// rows are kept per image so scans can be compared over time (bounded by the
+// scanner's retention); the newest row is the current result.
 type ImageScanResult struct {
 	ID        int       `json:"id" gorm:"primaryKey"`
 	Image     string    `json:"image" gorm:"index"`
 	Result    string    `json:"result"` // JSON string of Trivy output
 	CreatedAt time.Time `json:"created_at"`
+	// ImageDigest is the image ID (sha256:...) of the scanned content, so
+	// results are shared by tags that point at the same image. Empty for rows
+	// whose digest was not known (older rows, scans reported by a spoke).
+	ImageDigest string `json:"image_digest,omitempty" gorm:"index"`
+	// DBUpdatedAt is the build time of the Trivy vulnerability database the scan
+	// used; nil when unknown or when the scan failed.
+	DBUpdatedAt *time.Time `json:"db_updated_at,omitempty"`
 }
 
 // GitProject is one GitOps-managed deployment: either tracking a Git
@@ -254,9 +283,9 @@ type GitProject struct {
 	ComposeContent string    `json:"compose_content"` // inline YAML
 	RepoURL        string    `json:"repo_url"`
 	Branch         string    `json:"branch"`
-	ComposePath    string    `json:"compose_path"` // Path to docker-compose.yml inside repo
-	AuthToken      string    `json:"auth_token"`   // For private repos
-	TargetNode     string    `json:"target_node"`  // Node ID to deploy to (empty for local)
+	ComposePath    string    `json:"compose_path"`              // Path to docker-compose.yml inside repo
+	AuthToken      string    `gorm:"serializer:vault" json:"-"` // For private repos; encrypted at rest, never serialised, see gitProjectView
+	TargetNode     string    `json:"target_node"`               // Node ID to deploy to (empty for local)
 	LastCommit     string    `json:"last_commit"`
 	Status         string    `json:"status"` // "synced", "failed", "pending"
 	CreatedAt      time.Time `gorm:"autoCreateTime" json:"created_at"`
@@ -281,9 +310,21 @@ type ApiToken struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	UserID    uint      `gorm:"index" json:"user_id"`
 	Name      string    `json:"name"`
-	Token     string    `gorm:"uniqueIndex" json:"token"`
+	Token     string    `gorm:"uniqueIndex" json:"-"`
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	LastUsed  time.Time `json:"last_used"`
+	// Prefix is the first characters of the plaintext token, kept so a token can
+	// be recognised in lists.
+	Prefix string `json:"prefix"`
+	// Scopes is the comma-separated list of granted scopes ("read,write"). Empty
+	// marks a legacy token from before scopes existed; it acts as read+write.
+	Scopes string `json:"scopes"`
+	// ExpiresAt is nil only for legacy tokens, which never expire.
+	ExpiresAt *time.Time `json:"expires_at"`
+	// AllowedCIDRs is a comma-separated allow-list of networks the token may be
+	// used from; empty means any address.
+	AllowedCIDRs string `json:"allowed_cidrs"`
+	LastUsedIP   string `json:"last_used_ip"`
 }
 
 // Stack represents an interactive Docker Compose stack managed directly through
@@ -292,7 +333,7 @@ type Stack struct {
 	ID             uint      `gorm:"primaryKey" json:"id"`
 	Name           string    `gorm:"uniqueIndex;not null" json:"name"`
 	ComposeContent string    `gorm:"type:text" json:"compose_content"`
-	EnvContent     string    `gorm:"type:text" json:"env_content"`
+	EnvContent     string    `gorm:"type:text;serializer:vault" json:"env_content"`
 	Status         string    `gorm:"default:'stopped'" json:"status"` // "running", "stopped", "failed", "pending"
 	CreatedAt      time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt      time.Time `gorm:"autoUpdateTime" json:"updated_at"`
@@ -304,7 +345,7 @@ type Registry struct {
 	Name      string    `gorm:"uniqueIndex;not null" json:"name"`
 	URL       string    `gorm:"not null" json:"url"`
 	Username  string    `json:"username"`
-	Password  string    `json:"-"`
+	Password  string    `gorm:"serializer:vault" json:"-"`
 	IsDefault bool      `gorm:"default:false" json:"is_default"`
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
@@ -355,6 +396,11 @@ func InitDB(dataSourceName string) error {
 	if err != nil {
 		return err
 	}
+	if err := GormDB.Use(vaultPlugin{}); err != nil {
+		return err
+	}
+
+	recordConnection(dbType, dbDSN)
 
 	DB, err = GormDB.DB()
 	if err != nil {
@@ -386,7 +432,7 @@ func InitDB(dataSourceName string) error {
 		_, _ = DB.Exec("PRAGMA cache_size=-8000")
 	}
 
-	err = GormDB.AutoMigrate(
+	models := []interface{}{
 		&User{},
 		&Team{},
 		&Stat{},
@@ -404,7 +450,9 @@ func InitDB(dataSourceName string) error {
 		&Stack{},
 		&Registry{},
 		&UpdateRollbackLog{},
-	)
+	}
+	models = append(models, registeredModels()...)
+	err = GormDB.AutoMigrate(models...)
 	if err != nil {
 		log.Printf("AutoMigrate failed: %v", err)
 		return err
@@ -438,35 +486,48 @@ func seedDefaults() {
 		}
 	}
 
-	// Default Alert Rules
+	// Default Alert Rules. Enabled is explicit: a small core set (OOM, failed
+	// health checks, critical storage, backup/GitOps/vulnerability failures)
+	// starts on; the noisy or overlapping ones start off. The 'die' rules stay
+	// off because Docker also emits 'die' for clean exits and deliberate stops.
+	// Only fresh installs are affected; existing rules are never touched.
 	defaultRules := []AlertRule{
-		{Name: "Container Crash", ContainerPattern: ".*", EventTypes: "die", MetricCpuThreshold: 0, MetricMemThreshold: 0, MetricStorageThreshold: 0, EnableGenericWebhook: true, Enabled: false},
+		{Name: "Container Crash", ContainerPattern: ".*", EventTypes: "die", ExitCodeFilter: ExitCodeNonzero, MetricCpuThreshold: 0, MetricMemThreshold: 0, MetricStorageThreshold: 0, EnableGenericWebhook: true, Enabled: false},
 		{Name: "Container High CPU", ContainerPattern: ".*", MetricCpuThreshold: 85, EnableGenericWebhook: true, Enabled: false},
-		{Name: "Container High Memory", ContainerPattern: ".*", MetricMemThreshold: 1024, EnableGenericWebhook: true, Enabled: false},
+		{Name: "Container High Memory", ContainerPattern: ".*", MetricMemThreshold: 1024, MetricMemUnit: MemUnitMB, EnableGenericWebhook: true, Enabled: false},
 		// NOTE: Docker does not emit a 'restart' event. Container restarts are
 		// detected via rapid 'die' events. We listen to 'die' with a short cooldown.
-		{Name: "Container Restart Loop", ContainerPattern: ".*", EventTypes: "die", CooldownSeconds: 60, EnableGenericWebhook: true, Enabled: false},
-		{Name: "Container Health Check Failed", ContainerPattern: ".*", EventTypes: "health_status: unhealthy,unhealthy", CooldownSeconds: 120, EnableGenericWebhook: true, Enabled: false},
-		{Name: "Container Flapping / CrashLoop", ContainerPattern: ".*", EventTypes: "die", CooldownSeconds: 30, EnableGenericWebhook: true, Enabled: false},
+		{Name: "Container Restart Loop", ContainerPattern: ".*", EventTypes: "die", ExitCodeFilter: ExitCodeNonzero, CooldownSeconds: 60, EnableGenericWebhook: true, Enabled: false},
+		{Name: "Container Health Check Failed", ContainerPattern: ".*", EventTypes: "health_status: unhealthy,unhealthy", CooldownSeconds: 120, EnableGenericWebhook: true, Enabled: true},
+		{Name: "Container Flapping / CrashLoop", ContainerPattern: ".*", EventTypes: "die", ExitCodeFilter: ExitCodeNonzero, CooldownSeconds: 30, EnableGenericWebhook: true, Enabled: false},
 		{Name: "System High CPU", ContainerPattern: "system", MetricCpuThreshold: 90, EnableGenericWebhook: true, Enabled: false},
-		{Name: "System High Memory", ContainerPattern: "system", MetricMemThreshold: 90, EnableGenericWebhook: true, Enabled: false},
+		{Name: "System High Memory", ContainerPattern: "system", MetricMemThreshold: 90, MetricMemUnit: MemUnitPercent, EnableGenericWebhook: true, Enabled: false},
 		{Name: "System Low Storage", ContainerPattern: "system", MetricStorageThreshold: 90, EnableGenericWebhook: true, Enabled: false},
-		{Name: "System Storage Critical", ContainerPattern: "system", MetricStorageThreshold: 95, CooldownSeconds: 120, EnableGenericWebhook: true, Enabled: false},
-		{Name: "OOM Killed", ContainerPattern: ".*", EventTypes: "oom", CooldownSeconds: 60, EnableGenericWebhook: true, Enabled: false},
+		{Name: "System Storage Critical", ContainerPattern: "system", MetricStorageThreshold: 95, CooldownSeconds: 120, EnableGenericWebhook: true, Enabled: true},
+		{Name: "OOM Killed", ContainerPattern: ".*", EventTypes: "oom", CooldownSeconds: 60, EnableGenericWebhook: true, Enabled: true},
 		{Name: "Deployment Failed", ContainerPattern: ".*", EventTypes: "deployment_failed", EnableGenericWebhook: true, Enabled: false},
-		{Name: "High Vulnerability Detected", ContainerPattern: ".*", EventTypes: "vulnerability_found", EnableGenericWebhook: true, Enabled: false},
+		{Name: "High Vulnerability Detected", ContainerPattern: ".*", EventTypes: "vulnerability_found", EnableGenericWebhook: true, Enabled: true},
 		{Name: "Image Pull BackOff", ContainerPattern: ".*", EventTypes: "image_pull_error", EnableGenericWebhook: true, Enabled: false},
 		{Name: "Container Stopped", ContainerPattern: ".*", EventTypes: "stop", EnableGenericWebhook: true, Enabled: false},
 		{Name: "Container Killed", ContainerPattern: ".*", EventTypes: "kill", EnableGenericWebhook: true, Enabled: false},
 		{Name: "System Audit Event", ContainerPattern: "system", EventTypes: "audit", EnableGenericWebhook: true, Enabled: false},
 		{Name: "Authentication Failed", ContainerPattern: "system", EventTypes: "auth_failed", EnableGenericWebhook: true, Enabled: false},
-		{Name: "GitOps Sync Failed", ContainerPattern: "system", EventTypes: "gitops_failed", EnableGenericWebhook: true, Enabled: false},
-		{Name: "Backup Failed", ContainerPattern: "system", EventTypes: "backup_failed", EnableGenericWebhook: true, Enabled: false},
+		{Name: "GitOps Sync Failed", ContainerPattern: "system", EventTypes: "gitops_failed", EnableGenericWebhook: true, Enabled: true},
+		{Name: "Backup Failed", ContainerPattern: "system", EventTypes: "backup_failed", EnableGenericWebhook: true, Enabled: true},
 	}
+	defaultRules = append(defaultRules, registeredAlertRuleSeeds()...)
 	for _, r := range defaultRules {
 		var existing AlertRule
 		if err := GormDB.Where("name = ?", r.Name).First(&existing).Error; err != nil {
-			GormDB.Create(&r)
+			wantEnabled := r.Enabled
+			if err := GormDB.Create(&r).Error; err != nil {
+				continue
+			}
+			// Create replaces a false bool with the column default (true), so a
+			// rule that should start disabled must be switched off afterwards.
+			if !wantEnabled {
+				GormDB.Model(&AlertRule{}).Where("id = ?", r.ID).Update("enabled", false)
+			}
 		}
 	}
 
@@ -482,4 +543,6 @@ func seedDefaults() {
 	// Update default threshold to 1024 MB (1GB).
 	GormDB.Model(&AlertRule{}).Where("name = ? AND metric_mem_threshold = ?", "Container High Memory", 85).
 		Update("metric_mem_threshold", 1024)
+
+	migrateAlertRules()
 }

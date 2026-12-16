@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,7 +24,14 @@ import (
 
 var spokeWs WSConn
 var dialFunc = func(url string, requestHeader http.Header) (WSConn, error) {
-	ws, _, err := websocket.DefaultDialer.Dial(url, requestHeader)
+	ws, resp, err := websocket.DefaultDialer.Dial(url, requestHeader)
+	if err != nil && resp != nil {
+		// The handshake answer says why (401 bad token, 429 rate limited, 400
+		// bad node id); the generic "bad handshake" error hides it.
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("the hub refused the connection (HTTP %d)", status)
+	}
 	return ws, err
 }
 var dockerClient *client.Client
@@ -56,6 +65,107 @@ var syncInterval = 5 * time.Second
 var reconnectInterval = 5 * time.Second
 
 var agentRunning = true
+
+// SpokeVersion is the build version a spoke reports to its hub.
+var SpokeVersion string
+
+// hubSession holds what the connected hub announced in its hello message. A
+// spoke uses a newer message type only when the hub listed it; a hub that
+// never says hello is an older one and gets the legacy protocol.
+var hubSession = struct {
+	sync.RWMutex
+	caps map[string]bool
+}{caps: map[string]bool{}}
+
+func setHubCapabilities(capabilities []string) {
+	caps := make(map[string]bool, len(capabilities))
+	for _, capability := range capabilities {
+		caps[capability] = true
+	}
+	hubSession.Lock()
+	hubSession.caps = caps
+	hubSession.Unlock()
+}
+
+func hubSupports(capability string) bool {
+	hubSession.RLock()
+	defer hubSession.RUnlock()
+	return hubSession.caps[capability]
+}
+
+// inventoryState remembers the last full inventory the spoke sent so that an
+// unchanged one can be acknowledged with its hash instead of resent.
+var inventoryState struct {
+	sync.Mutex
+	hash   string
+	sentAt time.Time
+}
+
+// inventoryPush lets the hub ask for the full inventory right now.
+var inventoryPush = make(chan struct{}, 1)
+
+// fullInventoryEvery bounds how long the hub may rely on an unchanged marker.
+var fullInventoryEvery = 5 * time.Minute
+
+func requestInventoryPush() {
+	select {
+	case inventoryPush <- struct{}{}:
+	default:
+	}
+}
+
+// pushInventory sends the container list: in full when it changed (in the
+// legacy "containers" format, plus a hash a newer hub can use), or as a few
+// bytes when the hub has announced it understands the unchanged marker.
+func pushInventory(items interface{}, force bool) {
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	sum := sha256.Sum256(encoded)
+	hash := hex.EncodeToString(sum[:])
+	inventoryState.Lock()
+	unchanged := !force && hubSupports(hubCapInventoryHash) && inventoryState.hash == hash && time.Since(inventoryState.sentAt) < fullInventoryEvery
+	inventoryState.Unlock()
+	if unchanged {
+		_ = pushToHub("containers_unchanged", map[string]string{"hash": hash})
+		return
+	}
+	// json.RawMessage embeds the already-encoded list verbatim (see pushEnvelope).
+	if err := pushEnvelope(map[string]interface{}{"type": "containers", "hash": hash, "data": json.RawMessage(encoded)}); err == nil {
+		inventoryState.Lock()
+		inventoryState.hash, inventoryState.sentAt = hash, time.Now()
+		inventoryState.Unlock()
+	}
+}
+
+func resetInventoryState() {
+	inventoryState.Lock()
+	inventoryState.hash = ""
+	inventoryState.Unlock()
+}
+
+// baseSpokeCapabilities are the features every spoke of this protocol
+// generation has had since capability negotiation was introduced.
+var baseSpokeCapabilities = []string{"list", "metrics", "logs", "inspect", "actions", "scan", "shell", "resources"}
+
+func spokeCapabilityList() []string {
+	capabilities := append([]string(nil), baseSpokeCapabilities...)
+	capabilities = append(capabilities, "audit", "inventory_hash", "live_stats", "stats_stream", "logs_history", "container_update")
+	if composeAvailable() {
+		capabilities = append(capabilities, "compose_up")
+	}
+	return capabilities
+}
+
+func spokeAnnouncement() map[string]interface{} {
+	return map[string]interface{}{
+		"protocol_version": protocolVersion,
+		"capabilities":     spokeCapabilityList(),
+		"version":          SpokeVersion,
+		"policy":           spokePolicyReport(),
+	}
+}
 
 func spokeConnectURL(hubURL, nodeID string) (string, error) {
 	endpoint, err := url.Parse(strings.TrimSpace(hubURL))
@@ -94,28 +204,36 @@ func StartSpokeAgent(hubURL, hubToken, nodeID string, cli *client.Client) {
 		log.Printf("[Spoke] %v", err)
 		return
 	}
+	if insecureHubURL(hubURL) && !envBool("HUB_ALLOW_INSECURE_WS") {
+		log.Printf("[Spoke] Refusing to connect: this HUB_URL would send the hub credential over an unencrypted WebSocket. Use an https:// (or wss://) HUB_URL, or set HUB_ALLOW_INSECURE_WS=true to accept that on a network you trust.")
+		return
+	}
 	requestHeader := http.Header{}
 	requestHeader.Set("Authorization", "Bearer "+hubToken)
 
+	attempt := 0
 	for agentRunning {
 		log.Printf("[Spoke] Connecting to Hub as node %s", nodeID)
 		ws, err := dialFunc(connectURL, requestHeader)
 		if err != nil {
-			log.Printf("[Spoke] Dial error: %v. Retrying in 5s...", err)
-			time.Sleep(reconnectInterval)
+			delay := reconnectDelay(attempt)
+			attempt++
+			log.Printf("[Spoke] Dial error: %v. Retrying in %s...", err, delay.Round(100*time.Millisecond))
+			time.Sleep(delay)
 			continue
 		}
+		connectedAt := time.Now()
+		applyReadLimit(ws, spokeReadLimit())
+		extend, stopHeartbeat := startHeartbeat(ws)
 
 		spokeWriteMu.Lock()
 		spokeWs = ws
 		spokeWriteMu.Unlock()
 		log.Printf("[Spoke] Connected to Hub successfully")
-		PushToHub("capabilities", map[string]interface{}{
-			"protocol_version": 1,
-			"capabilities": []string{
-				"list", "metrics", "logs", "inspect", "actions", "scan", "shell", "resources",
-			},
-		})
+		clearHubCapabilities()
+		resetInventoryState()
+		resetSpokeAuditInflight()
+		PushToHub("capabilities", spokeAnnouncement())
 
 		// Start background syncer for container list
 		ctx, cancel := context.WithCancel(context.Background())
@@ -125,23 +243,30 @@ func StartSpokeAgent(hubURL, hubToken, nodeID string, cli *client.Client) {
 			defer close(syncDone)
 			ticker := time.NewTicker(syncEvery)
 			defer ticker.Stop()
-			syncContainers := func() {
+			syncContainers := func(force bool) {
 				requestCtx, requestCancel := context.WithTimeout(ctx, 10*time.Second)
 				defer requestCancel()
 				res, err := cli.ContainerList(requestCtx, client.ContainerListOptions{All: true})
 				if err == nil && ctx.Err() == nil {
-					PushToHub("containers", res.Items)
+					pushInventory(res.Items, force)
 				}
 			}
-			syncContainers()
+			syncContainers(true)
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					syncContainers()
+					syncContainers(false)
+				case <-inventoryPush:
+					syncContainers(true)
 				}
 			}
+		}()
+		liveDone := make(chan struct{})
+		go func() {
+			defer close(liveDone)
+			runLiveStats(ctx)
 		}()
 
 		// Listen for commands
@@ -151,12 +276,15 @@ func StartSpokeAgent(hubURL, hubToken, nodeID string, cli *client.Client) {
 				log.Printf("[Spoke] Hub connection lost: %v", err)
 				break
 			}
+			extend()
 			handleHubMessage(msg)
 		}
 
+		stopHeartbeat()
 		cancel()
 		_ = ws.Close()
 		<-syncDone
+		<-liveDone
 		cancelAllLogStreams()
 		cancelAllExecSessions()
 		spokeWriteMu.Lock()
@@ -164,15 +292,32 @@ func StartSpokeAgent(hubURL, hubToken, nodeID string, cli *client.Client) {
 			spokeWs = nil
 		}
 		spokeWriteMu.Unlock()
-		time.Sleep(reconnectInterval)
+		clearHubCapabilities()
+		if time.Since(connectedAt) >= stableConnection {
+			attempt = 0
+		} else {
+			attempt++
+		}
+		time.Sleep(reconnectDelay(attempt))
 	}
+}
+
+func clearHubCapabilities() {
+	setHubCapabilities(nil)
+	setHubMaxMessageBytes(0)
 }
 
 // PushToHub allows other packages (like collectStats) to push JSON messages
 func PushToHub(msgType string, data interface{}) {
+	_ = pushToHub(msgType, data)
+}
+
+// pushToHub is PushToHub for callers that need to know whether the message
+// went out.
+func pushToHub(msgType string, data interface{}) error {
 	b, err := json.Marshal(data)
 	if err != nil {
-		return
+		return err
 	}
 
 	// json.RawMessage (not a bare []byte) is required here: encoding/json
@@ -182,17 +327,19 @@ func PushToHub(msgType string, data interface{}) {
 	// (silently, since its error return isn't checked) for every message
 	// type, every time. json.RawMessage implements json.Marshaler so it is
 	// embedded verbatim instead.
-	payload := map[string]interface{}{
+	return pushEnvelope(map[string]interface{}{
 		"type": msgType,
 		"data": json.RawMessage(b),
-	}
+	})
+}
 
+func pushEnvelope(payload map[string]interface{}) error {
 	spokeWriteMu.Lock()
 	defer spokeWriteMu.Unlock()
 	if spokeWs == nil {
-		return
+		return fmt.Errorf("not connected to the hub")
 	}
-	err = setSocketWriteDeadline(spokeWs)
+	err := setSocketWriteDeadline(spokeWs)
 	if err == nil {
 		err = spokeWs.WriteJSON(payload)
 	}
@@ -201,6 +348,7 @@ func PushToHub(msgType string, data interface{}) {
 		_ = spokeWs.Close()
 		spokeWs = nil
 	}
+	return err
 }
 
 // handleHubMessage dispatches one multiplexed JSON message received from the
@@ -221,23 +369,45 @@ func handleHubMessage(msg []byte) {
 		return
 	}
 
-	if payload.Type == "command" {
+	switch payload.Type {
+	case "command":
 		handleCommand(payload.Action, payload.ContainerID)
-	} else if payload.Type == "exec_start" {
+	case "exec_start":
 		go handleExecSession(payload.ExecID, payload.ContainerID, payload.Shell)
-	} else if payload.Type == "exec_input" {
+	case "exec_input":
 		var input []byte
 		if err := json.Unmarshal(payload.Data, &input); err == nil {
 			writeExecInput(payload.ExecID, input)
 		}
-	} else if payload.Type == "exec_stop" {
+	case "exec_stop":
 		stopExecSession(payload.ExecID)
-	} else if payload.Type == "log_start" {
+	case "log_start":
 		go handleLogStream(payload.StreamID, payload.ContainerID)
-	} else if payload.Type == "log_stop" {
+	case "stats_start":
+		go handleStatsStream(payload.StreamID, payload.ContainerID)
+	case "log_stop":
 		stopLogStream(payload.StreamID)
-	} else if payload.Type == "request" {
+	case "request":
 		go handleRPCRequest(payload.RequestID, payload.Action, payload.Data)
+	case "hello":
+		var hello struct {
+			Capabilities    []string `json:"capabilities"`
+			MaxMessageBytes int64    `json:"max_message_bytes"`
+		}
+		if err := json.Unmarshal(payload.Data, &hello); err == nil {
+			setHubCapabilities(hello.Capabilities)
+			setHubMaxMessageBytes(hello.MaxMessageBytes)
+			flushSpokeAudit()
+		}
+	case "resync":
+		requestInventoryPush()
+	case "audit_ack":
+		var ack struct {
+			IDs []string `json:"ids"`
+		}
+		if err := json.Unmarshal(payload.Data, &ack); err == nil {
+			ackSpokeAudit(ack.IDs)
+		}
 	}
 }
 
@@ -261,7 +431,7 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 	if requestID == "" || dockerClient == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout(action))
 	defer cancel()
 
 	switch action {
@@ -284,7 +454,7 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 			respondToHub(requestID, nil, err)
 			return
 		}
-		respondToHub(requestID, map[string]string{"status": "success"}, executeContainerAction(ctx, request.Action, request.ContainerID))
+		respondToHub(requestID, map[string]string{"status": "success"}, runContainerAction(ctx, "rpc", request.Action, request.ContainerID))
 	case "list_images":
 		result, err := dockerClient.ImageList(ctx, client.ImageListOptions{All: false})
 		respondToHub(requestID, result, err)
@@ -302,7 +472,12 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 			respondToHub(requestID, nil, err)
 			return
 		}
-		result, err := dockerClient.ImageRemove(ctx, request.ID, client.ImageRemoveOptions{Force: true, PruneChildren: true})
+		var result interface{}
+		err := runResourceAction("image_remove", "Image:"+logSafe(request.ID, 80), "resource_remove", func() error {
+			removed, err := dockerClient.ImageRemove(ctx, request.ID, client.ImageRemoveOptions{Force: true, PruneChildren: true})
+			result = removed
+			return err
+		})
 		respondToHub(requestID, result, err)
 	case "volume_remove":
 		var request struct {
@@ -312,7 +487,10 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 			respondToHub(requestID, nil, err)
 			return
 		}
-		_, err := dockerClient.VolumeRemove(ctx, request.Name, client.VolumeRemoveOptions{Force: true})
+		err := runResourceAction("volume_remove", "Volume:"+logSafe(request.Name, 80), "resource_remove", func() error {
+			_, err := dockerClient.VolumeRemove(ctx, request.Name, client.VolumeRemoveOptions{Force: true})
+			return err
+		})
 		respondToHub(requestID, map[string]string{"message": "Volume deleted successfully"}, err)
 	case "network_remove":
 		var request struct {
@@ -322,7 +500,10 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 			respondToHub(requestID, nil, err)
 			return
 		}
-		_, err := dockerClient.NetworkRemove(ctx, request.ID, client.NetworkRemoveOptions{})
+		err := runResourceAction("network_remove", "Network:"+logSafe(request.ID, 80), "resource_remove", func() error {
+			_, err := dockerClient.NetworkRemove(ctx, request.ID, client.NetworkRemoveOptions{})
+			return err
+		})
 		respondToHub(requestID, map[string]string{"message": "Network deleted successfully"}, err)
 	case "image_prune":
 		var request struct {
@@ -330,34 +511,94 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 			RemoveContainers bool `json:"remove_containers"`
 		}
 		_ = json.Unmarshal(data, &request)
-		warning := pruneContainersIfRequested(ctx, request.RemoveContainers)
-		filters := make(client.Filters)
-		if request.AllUnused {
-			filters.Add("dangling", "false")
-		} else {
-			filters.Add("dangling", "true")
-		}
-		result, err := dockerClient.ImagePrune(ctx, client.ImagePruneOptions{Filters: filters})
+		var result interface{}
+		var warning string
+		err := runResourceAction("image_prune", "Images", "resource_prune", func() error {
+			warning = pruneContainersIfRequested(ctx, request.RemoveContainers)
+			filters := make(client.Filters)
+			if request.AllUnused {
+				filters.Add("dangling", "false")
+			} else {
+				filters.Add("dangling", "true")
+			}
+			pruned, err := dockerClient.ImagePrune(ctx, client.ImagePruneOptions{Filters: filters})
+			result = pruned
+			return err
+		})
 		respondToHub(requestID, map[string]interface{}{"Report": result, "Warning": warning}, err)
 	case "volume_prune":
 		var request struct {
 			RemoveContainers bool `json:"remove_containers"`
 		}
 		_ = json.Unmarshal(data, &request)
-		warning := pruneContainersIfRequested(ctx, request.RemoveContainers)
-		result, err := dockerClient.VolumePrune(ctx, client.VolumePruneOptions{})
+		var result interface{}
+		var warning string
+		err := runResourceAction("volume_prune", "Volumes", "resource_prune", func() error {
+			warning = pruneContainersIfRequested(ctx, request.RemoveContainers)
+			pruned, err := dockerClient.VolumePrune(ctx, client.VolumePruneOptions{})
+			result = pruned
+			return err
+		})
 		respondToHub(requestID, map[string]interface{}{"Report": result, "Warning": warning}, err)
 	case "network_prune":
 		var request struct {
 			RemoveContainers bool `json:"remove_containers"`
 		}
 		_ = json.Unmarshal(data, &request)
-		warning := pruneContainersIfRequested(ctx, request.RemoveContainers)
-		result, err := dockerClient.NetworkPrune(ctx, client.NetworkPruneOptions{})
+		var result interface{}
+		var warning string
+		err := runResourceAction("network_prune", "Networks", "resource_prune", func() error {
+			warning = pruneContainersIfRequested(ctx, request.RemoveContainers)
+			pruned, err := dockerClient.NetworkPrune(ctx, client.NetworkPruneOptions{})
+			result = pruned
+			return err
+		})
 		respondToHub(requestID, map[string]interface{}{"Report": result, "Warning": warning}, err)
 	default:
-		respondToHub(requestID, nil, fmt.Errorf("unsupported remote action: %s", action))
+		if !handleExtendedRPC(ctx, requestID, action, data) {
+			respondToHub(requestID, nil, fmt.Errorf("unsupported remote action: %s", action))
+		}
 	}
+}
+
+// rpcTimeout bounds how long one hub request may run on the spoke.
+func rpcTimeout(action string) time.Duration {
+	if action == "compose_up" {
+		return composeTimeout
+	}
+	return 90 * time.Second
+}
+
+// runContainerAction applies the spoke's policy to one container action, runs
+// it and records the outcome in the spoke's audit buffer.
+func runContainerAction(ctx context.Context, via, action, containerID string) error {
+	name, err := authorizeContainerAction(ctx, action, containerID)
+	if err != nil {
+		return err
+	}
+	err = executeContainerAction(ctx, action, containerID)
+	status, message := "Success", via+": "+action+" executed"
+	if err != nil {
+		status, message = "Failed", logSafe(err.Error(), 300)
+	}
+	recordSpokeAudit(normalizeAction(action), containerResource(containerID, name), status, message)
+	return err
+}
+
+// runResourceAction does the same for destructive actions on images, volumes
+// and networks, which are governed by the delete toggle.
+func runResourceAction(action, resource, policyAction string, run func() error) error {
+	if err := checkSpokePolicy(PolicyRequest{Action: policyAction}); err != nil {
+		recordSpokeAudit(action, resource, "Forbidden", err.Error())
+		return err
+	}
+	err := run()
+	status, message := "Success", "completed"
+	if err != nil {
+		status, message = "Failed", logSafe(err.Error(), 300)
+	}
+	recordSpokeAudit(action, resource, status, message)
+	return err
 }
 
 func pruneContainersIfRequested(ctx context.Context, removeContainers bool) string {
@@ -497,6 +738,22 @@ func handleCommand(action, containerID string) {
 	ctx := context.Background()
 	var err error
 	switch action {
+	case "start", "stop", "restart", "delete":
+		name, policyErr := authorizeContainerAction(ctx, action, containerID)
+		if policyErr != nil {
+			log.Printf("[Spoke] command %q on container %s refused: %v", action, containerID, policyErr)
+			PushToHub("command_result", commandResult{Action: action, ContainerID: containerID, Status: "failed", Error: policyErr.Error()})
+			return
+		}
+		defer func() {
+			status, message := "Success", "command: "+action+" executed"
+			if err != nil {
+				status, message = "Failed", logSafe(err.Error(), 300)
+			}
+			recordSpokeAudit(normalizeAction(action), containerResource(containerID, name), status, message)
+		}()
+	}
+	switch action {
 	case "start":
 		_, err = dockerClient.ContainerStart(ctx, containerID, client.ContainerStartOptions{})
 	case "stop":
@@ -514,6 +771,7 @@ func handleCommand(action, containerID string) {
 			c, inspectErr := dockerClient.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 			if inspectErr != nil {
 				log.Printf("[Spoke] scan error: container inspect failed: %v", inspectErr)
+				recordSpokeAudit("scan", containerResource(containerID, ""), "Failed", logSafe(inspectErr.Error(), 300))
 				PushToHub("command_result", commandResult{Action: "scan", ContainerID: containerID, Status: "failed", Error: inspectErr.Error()})
 				return
 			}
@@ -543,10 +801,12 @@ func handleCommand(action, containerID string) {
 				"result":         json.RawMessage(b),
 			})
 			if scanErr != nil {
+				recordSpokeAudit("scan", containerResource(containerID, containerName), "Failed", logSafe(scanErr.Error(), 300))
 				PushToHub("command_result", commandResult{Action: "scan", ContainerID: containerID, Status: "failed", Error: scanErr.Error()})
 				return
 			}
 			log.Printf("[Spoke] Scan complete for %s", imageName)
+			recordSpokeAudit("scan", containerResource(containerID, containerName), "Success", "scan of "+logSafe(imageName, 120)+" completed")
 			PushToHub("command_result", commandResult{Action: "scan", ContainerID: containerID, Status: "success"})
 		}()
 		return
@@ -592,6 +852,12 @@ func handleExecSession(execID, containerID, shell string) {
 		failExecSession(execID, "Invalid shell")
 		return
 	}
+	name, image, _ := containerIdentity(context.Background(), containerID)
+	if err := checkSpokePolicy(PolicyRequest{Action: "shell", Name: name, Image: image}); err != nil {
+		recordSpokeAudit("exec", containerResource(containerID, name), "Forbidden", err.Error())
+		failExecSession(execID, err.Error())
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	execResult, err := dockerClient.ExecCreate(ctx, containerID, client.ExecCreateOptions{
@@ -603,15 +869,18 @@ func handleExecSession(execID, containerID, shell string) {
 	})
 	if err != nil {
 		cancel()
+		recordSpokeAudit("exec", containerResource(containerID, name), "Failed", "could not create the terminal session")
 		failExecSession(execID, "Failed to create terminal session")
 		return
 	}
 	attached, err := dockerClient.ExecAttach(ctx, execResult.ID, client.ExecAttachOptions{TTY: true})
 	if err != nil {
 		cancel()
+		recordSpokeAudit("exec", containerResource(containerID, name), "Failed", "could not attach the terminal session")
 		failExecSession(execID, "Failed to attach terminal session")
 		return
 	}
+	recordSpokeAudit("exec", containerResource(containerID, name), "Success", "interactive shell "+shell+" opened")
 
 	activeExecSessions.Lock()
 	if previous, ok := activeExecSessions.sessions[execID]; ok {

@@ -117,6 +117,7 @@
             <AppIcon name="shield" :size="16" />
             <span>Scan Image</span>
           </button>
+          <FeatureSlot name="container-detail-actions" :context="{ container }" />
         </div>
       </section>
 
@@ -408,6 +409,8 @@
         </article>
       </section>
 
+      <FeatureSlot name="container-detail" :context="{ container }" />
+
       <!-- In-Browser File Explorer -->
       <section v-if="container.state === 'running'" class="file-explorer-section" style="margin-top: 1.5rem;">
         <ContainerFileExplorer :container-id="container.id" />
@@ -537,6 +540,7 @@ import {
   userCanShell,
 } from "../utils/sharedState";
 import ContainerFileExplorer from "../components/ContainerFileExplorer.vue";
+import FeatureSlot from "../features/FeatureSlot.vue";
 
 const route = useRoute();
 const router = useRouter();

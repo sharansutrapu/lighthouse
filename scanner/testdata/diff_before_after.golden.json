@@ -1,0 +1,78 @@
+{
+  "new": [
+    {
+      "vulnerability_id": "CVE-2024-0727",
+      "package": "openssl",
+      "installed_version": "3.0.11-1",
+      "fixed_version": "3.0.13-1",
+      "severity": "CRITICAL",
+      "title": "openssl: denial of service via null dereference",
+      "primary_url": "https://avd.aquasec.com/nvd/cve-2024-0727",
+      "target": "registry.example.com/shop/api:1.5.0 (debian 12.5)"
+    },
+    {
+      "vulnerability_id": "CVE-2024-4068",
+      "package": "braces",
+      "installed_version": "3.0.2",
+      "fixed_version": "3.0.3",
+      "severity": "HIGH",
+      "title": "braces: fails to limit the number of characters it can handle",
+      "target": "app/package-lock.json"
+    },
+    {
+      "vulnerability_id": "CVE-2022-0001",
+      "package": "libfoo",
+      "installed_version": "1.0.5",
+      "fixed_version": "1.1",
+      "severity": "LOW",
+      "target": "registry.example.com/shop/api:1.5.0 (debian 12.5)"
+    }
+  ],
+  "fixed": [
+    {
+      "vulnerability_id": "GHSA-35jh-r3h4-6jhm",
+      "package": "lodash",
+      "installed_version": "4.17.20",
+      "fixed_version": "4.17.21",
+      "severity": "CRITICAL",
+      "title": "Command Injection in lodash",
+      "primary_url": "https://github.com/advisories/GHSA-35jh-r3h4-6jhm",
+      "target": "app/package-lock.json"
+    },
+    {
+      "vulnerability_id": "CVE-2023-4911",
+      "package": "libc6",
+      "installed_version": "2.36-9",
+      "fixed_version": "2.36-9+deb12u3",
+      "severity": "HIGH",
+      "title": "glibc: buffer overflow in ld.so leading to privilege escalation",
+      "primary_url": "https://avd.aquasec.com/nvd/cve-2023-4911",
+      "target": "registry.example.com/shop/api:1.4.0 (debian 12.2)"
+    },
+    {
+      "vulnerability_id": "CVE-2022-0001",
+      "package": "libfoo",
+      "installed_version": "1.0",
+      "fixed_version": "1.1",
+      "severity": "LOW",
+      "target": "registry.example.com/shop/api:1.4.0 (debian 12.2)"
+    }
+  ],
+  "unchanged": [
+    {
+      "vulnerability_id": "CVE-2023-5678",
+      "package": "openssl",
+      "installed_version": "3.0.11-1",
+      "severity": "MEDIUM",
+      "title": "openssl: Excessive time spent in DH check / generation",
+      "target": "registry.example.com/shop/api:1.5.0 (debian 12.5)"
+    },
+    {
+      "vulnerability_id": "CVE-2021-9999",
+      "package": "zlib1g",
+      "installed_version": "1:1.2.13",
+      "severity": "UNKNOWN",
+      "target": "registry.example.com/shop/api:1.5.0 (debian 12.5)"
+    }
+  ]
+}

@@ -29,15 +29,39 @@ var scheduler *cron.Cron
 var currentEntryID cron.EntryID
 var lastArchivalTime time.Time
 var archivalMu sync.Mutex
+var schedMu sync.Mutex
+
+// cronParser accepts the standard 5-field syntax (what the UI documents and
+// stores by default), an optional leading seconds field, and descriptors such
+// as "@hourly".
+var cronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+
+// ensureScheduler lazily creates and starts the cron runner. Callers must hold
+// schedMu.
+func ensureScheduler() {
+	if scheduler == nil {
+		scheduler = cron.New(cron.WithParser(cronParser))
+		scheduler.Start()
+	}
+}
+
+// loadLastArchivalTime resumes from the persisted end of the last archived
+// window, defaulting to the past hour on a first run.
+func loadLastArchivalTime() time.Time {
+	var s db.Setting
+	if err := db.GormDB.First(&s, 1).Error; err == nil && s.ArchivalLastRun != nil && !s.ArchivalLastRun.IsZero() {
+		return *s.ArchivalLastRun
+	}
+	return time.Now().Add(-1 * time.Hour)
+}
 
 // InitScheduler starts the archival background process
 func InitScheduler() {
-	if scheduler == nil {
-		scheduler = cron.New(cron.WithSeconds())
-		scheduler.Start()
-	}
+	schedMu.Lock()
+	ensureScheduler()
+	schedMu.Unlock()
 	archivalMu.Lock()
-	lastArchivalTime = time.Now().Add(-1 * time.Hour) // Initial window: last hour
+	lastArchivalTime = loadLastArchivalTime()
 	archivalMu.Unlock()
 	ReloadSchedule()
 }
@@ -48,6 +72,10 @@ func ReloadSchedule() {
 	if err := db.GormDB.First(&settings, 1).Error; err != nil {
 		return
 	}
+
+	schedMu.Lock()
+	defer schedMu.Unlock()
+	ensureScheduler()
 
 	if currentEntryID != 0 {
 		scheduler.Remove(currentEntryID)
@@ -77,6 +105,9 @@ func ReloadSchedule() {
 func RunArchival(s db.Setting) error {
 	archivalMu.Lock()
 	defer archivalMu.Unlock()
+	if lastArchivalTime.IsZero() {
+		lastArchivalTime = loadLastArchivalTime()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
@@ -116,6 +147,7 @@ func RunArchival(s db.Setting) error {
 	}
 
 	lastArchivalTime = windowEnd
+	db.GormDB.Model(&db.Setting{}).Where("id = ?", 1).Update("archival_last_run", windowEnd)
 	return nil
 }
 

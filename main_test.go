@@ -90,7 +90,7 @@ func TestGeneratedHandlers(t *testing.T) {
 	handleGETContainersIdInspect(cli)(c)
 	handlePOSTContainersIdAction(cli)(c)
 	handlePOSTContainersIdScan(cli)(c)
-	handleGETImagesScans()(c)
+	handleGETImagesScans(cli)(c)
 	handleGETContainersIdLogsDownload(cli)(c)
 	handleGETContainersIdLogs(cli)(c)
 	handleGETContainersIdLogsCount(cli)(c)

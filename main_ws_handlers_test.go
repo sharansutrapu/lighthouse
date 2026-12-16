@@ -521,6 +521,14 @@ func TestHandleGETWsShellId_PreUpgradeBranches(t *testing.T) {
 			handler:  inspectHandler("target", "alpine", false), wantStatus: http.StatusForbidden,
 		},
 		{
+			name: "hostile: non-admin cannot open a shell in the LightHouse container", id: "c1", allowShell: true, canShellInDB: true,
+			token: func(t *testing.T) string {
+				return issueTestAccessToken(t, &UserClaims{ID: 74, IsAdmin: false, PasswordVersion: 1, PasswordChanged: true})
+			},
+			seedUser: &db.User{ID: 74, Username: "wsUser74", Email: "wsuser74@test", IsActive: true, IsRestrictedAccess: true, AllowedContainers: ".*", PasswordVersion: 1, PasswordChanged: true, CanShell: true},
+			handler:  inspectHandler("lighthouse", "lighthouse:latest", false), wantStatus: http.StatusNotFound,
+		},
+		{
 			name: "hostile: invalid shell requested", id: "c1", shellQuery: "/bin/evil", token: adminToken, allowShell: true, canShellInDB: true,
 			handler: inspectHandler("target", "alpine", false), wantStatus: http.StatusBadRequest,
 		},
@@ -566,6 +574,39 @@ func TestHandleGETWsShellId_PreUpgradeBranches(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, rec.Code)
 		})
 	}
+}
+
+// The shell permission can come from the user's team as well as the user row,
+// consistent with every other permission and with the file explorer.
+func TestHandleGETWsShellId_TeamShellPermission(t *testing.T) {
+	assert.NoError(t, db.InitDB(":memory:"))
+	team := db.Team{ID: 7, Name: "ops", CanShell: true}
+	assert.NoError(t, db.GormDB.Create(&team).Error)
+	teamID := team.ID
+	assert.NoError(t, db.GormDB.Create(&db.User{ID: 8801, Username: "teamshell", Email: "teamshell@test", IsActive: true, IsRestrictedAccess: true, AllowedContainers: ".*", PasswordVersion: 1, PasswordChanged: true, TeamID: &teamID}).Error)
+	assert.NoError(t, db.GormDB.Create(&db.User{ID: 8802, Username: "noshell", Email: "noshell@test", IsActive: true, IsRestrictedAccess: true, AllowedContainers: ".*", PasswordVersion: 1, PasswordChanged: true}).Error)
+	patternGeneration.Add(1)
+	origAllowShell := AllowShell
+	AllowShell = true
+	t.Cleanup(func() { AllowShell = origAllowShell })
+
+	cli := mockDockerClientWithRoundTripper(t, inspectHandler("target", "alpine", false))
+	run := func(userID int) int {
+		token := issueTestAccessToken(t, &UserClaims{ID: userID, PasswordVersion: 1, PasswordChanged: true})
+		req := httptest.NewRequest(http.MethodGet, "/ws/shell/c1", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		c := echo.New().NewContext(req, rec)
+		c.SetParamNames("id")
+		c.SetParamValues("c1")
+		assert.NoError(t, handleGETWsShellId(cli)(c))
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusForbidden, run(8802), "no shell permission anywhere")
+	// Authorization passes; the plain-HTTP request then fails the WebSocket
+	// upgrade with 400, which is distinguishable from the 403 of a denial.
+	assert.Equal(t, http.StatusBadRequest, run(8801), "team shell permission must be honoured")
 }
 
 func TestHandleGETWsShellId_UpgradeFailsAfterAuthorization(t *testing.T) {

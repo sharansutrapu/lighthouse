@@ -26,7 +26,7 @@
           </button>
           <button
             v-if="activeSection === 'alerts' && isAdmin"
-            @click="openNewAlertModal"
+            @click="alertsManagerRef?.openCreateModal()"
             class="page-btn primary"
           >
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="3">

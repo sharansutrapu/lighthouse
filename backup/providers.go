@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,10 +11,12 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 )
 
-// StorageProvider is the interface for uploading backups
+// StorageProvider is the interface for uploading backups. Backups themselves
+// need the richer ObjectStore (list, download, delete); archival only uploads.
 type StorageProvider interface {
 	Upload(ctx context.Context, bucket, objectName, filePath string) error
 }
@@ -52,6 +55,38 @@ func (s *S3Provider) Upload(ctx context.Context, bucket, objectName, filePath st
 		ContentType: "application/gzip",
 	})
 	return err
+}
+
+// List returns the objects in bucket whose key starts with prefix.
+func (s *S3Provider) List(ctx context.Context, bucket, prefix string) ([]ObjectInfo, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var out []ObjectInfo
+	for obj := range s.client.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if obj.Err != nil {
+			return nil, obj.Err
+		}
+		out = append(out, ObjectInfo{Key: obj.Key, Size: obj.Size, ModTime: obj.LastModified})
+		if len(out) >= maxListObjects {
+			break
+		}
+	}
+	return out, nil
+}
+
+// Delete removes one object.
+func (s *S3Provider) Delete(ctx context.Context, bucket, key string) error {
+	return s.client.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{})
+}
+
+// Download copies one object to dst.
+func (s *S3Provider) Download(ctx context.Context, bucket, key, dst string) error {
+	obj, err := s.client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return err
+	}
+	defer obj.Close()
+	return writeDownload(dst, obj)
 }
 
 // GCSProvider implements StorageProvider for Google Cloud Storage
@@ -96,6 +131,40 @@ func (g *GCSProvider) Upload(ctx context.Context, bucket, objectName, filePath s
 	return wc.Close()
 }
 
+// List returns the objects in bucket whose key starts with prefix.
+func (g *GCSProvider) List(ctx context.Context, bucket, prefix string) ([]ObjectInfo, error) {
+	it := g.client.Bucket(bucket).Objects(ctx, &storage.Query{Prefix: prefix})
+	var out []ObjectInfo
+	for {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ObjectInfo{Key: attrs.Name, Size: attrs.Size, ModTime: attrs.Updated})
+		if len(out) >= maxListObjects {
+			return out, nil
+		}
+	}
+}
+
+// Delete removes one object.
+func (g *GCSProvider) Delete(ctx context.Context, bucket, key string) error {
+	return g.client.Bucket(bucket).Object(key).Delete(ctx)
+}
+
+// Download copies one object to dst.
+func (g *GCSProvider) Download(ctx context.Context, bucket, key, dst string) error {
+	r, err := g.client.Bucket(bucket).Object(key).NewReader(ctx)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return writeDownload(dst, r)
+}
+
 // AzureProvider implements StorageProvider for Azure Blob Storage
 type AzureProvider struct {
 	client *azblob.Client
@@ -125,4 +194,51 @@ func (a *AzureProvider) Upload(ctx context.Context, containerName, objectName, f
 
 	_, err = a.client.UploadFile(ctx, containerName, objectName, f, nil)
 	return err
+}
+
+// List returns the blobs in containerName whose name starts with prefix.
+func (a *AzureProvider) List(ctx context.Context, containerName, prefix string) ([]ObjectInfo, error) {
+	pager := a.client.NewListBlobsFlatPager(containerName, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
+	var out []ObjectInfo
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range page.Segment.BlobItems {
+			if item == nil || item.Name == nil {
+				continue
+			}
+			info := ObjectInfo{Key: *item.Name}
+			if item.Properties != nil {
+				if item.Properties.ContentLength != nil {
+					info.Size = *item.Properties.ContentLength
+				}
+				if item.Properties.LastModified != nil {
+					info.ModTime = *item.Properties.LastModified
+				}
+			}
+			out = append(out, info)
+			if len(out) >= maxListObjects {
+				return out, nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// Delete removes one blob.
+func (a *AzureProvider) Delete(ctx context.Context, containerName, blobName string) error {
+	_, err := a.client.DeleteBlob(ctx, containerName, blobName, nil)
+	return err
+}
+
+// Download copies one blob to dst.
+func (a *AzureProvider) Download(ctx context.Context, containerName, blobName, dst string) error {
+	resp, err := a.client.DownloadStream(ctx, containerName, blobName, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return writeDownload(dst, resp.Body)
 }

@@ -24,8 +24,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// defaultSecretKey is the fallback JWT signing key used only outside
-// production; initSecretKey refuses to start in production with this value.
+// defaultSecretKey is the placeholder JWT signing key that earlier releases and
+// the example compose file shipped. It is public, so initSecretKey treats it as
+// "no key configured" and never signs with it.
 const defaultSecretKey = "secret-key-change-this"
 
 func requireSystemHealthAccess() echo.MiddlewareFunc {
@@ -78,23 +79,39 @@ const (
 	maxContainerPatternLen = 256
 )
 
-// initSecretKey loads SECRET_KEY from the environment into the package-level
-// SECRET_KEY used to sign/verify all JWTs. It refuses to boot in production
-// with the insecure default, and warns loudly everywhere else.
+// initSecretKey loads the key used to sign and verify every JWT into the
+// package-level SECRET_KEY.
+//
+// A real SECRET_KEY from the environment is used as-is. If it is unset, or is
+// one of the well-known placeholders that ship in examples (which anyone could
+// use to forge an admin session), a random key is generated instead and
+// persisted next to the database so sessions survive restarts. When no
+// location is writable the key lives in memory only.
 func initSecretKey() {
-	key := os.Getenv("SECRET_KEY")
-	if key == "" {
-		key = defaultSecretKey
-	}
-	SECRET_KEY = []byte(key)
-
-	if key == defaultSecretKey {
-		env := os.Getenv("ENV")
-		if env == "production" || os.Getenv("GO_ENV") == "production" {
-			log.Fatalf("SECRET_KEY must be set in production")
+	key := strings.TrimSpace(os.Getenv("SECRET_KEY"))
+	if key != "" && !isPlaceholderSecretKey(key) {
+		if len(key) < minSecretKeyLen {
+			log.Printf("WARNING: SECRET_KEY is shorter than %d characters; use a long random value (for example `openssl rand -hex 32`).", minSecretKeyLen)
 		}
-		log.Println("WARNING: Using default SECRET_KEY. Set the SECRET_KEY environment variable before deploying.")
+		SECRET_KEY = []byte(key)
+		return
 	}
+	if key != "" {
+		log.Println("WARNING: SECRET_KEY is a well-known placeholder and is being ignored; a random signing key is used instead.")
+	}
+
+	if path := secretKeyFilePath(); path != "" {
+		generated, err := loadOrCreateSecretKey(path)
+		if err == nil {
+			SECRET_KEY = generated
+			log.Printf("Using the generated signing key stored in %s (set SECRET_KEY to override).", path)
+			return
+		}
+		log.Printf("WARNING: could not persist a generated signing key at %s: %v", path, err)
+	}
+
+	SECRET_KEY = ephemeralSecretKey()
+	log.Println("WARNING: SECRET_KEY is not set and no key file is writable; using a random signing key that is lost on restart, so every session ends when LightHouse restarts. Set SECRET_KEY to keep sessions.")
 }
 
 // initWSUpgrader wires the shared websocket.Upgrader's CheckOrigin callback
@@ -544,24 +561,25 @@ func clampStaffActionPermissions(canStart, canStop, canRestart, canDelete, canSh
 
 // staffContainerActionQuery returns the fixed, parameterized SQL used to
 // check a non-admin user's per-action permission flag (never built from
-// user input, so `action` cannot cause SQL injection).
+// user input, so `action` cannot cause SQL injection). The flag may be set on
+// the user or inherited from their team, like every other permission.
 func staffContainerActionQuery(action string) string {
 	switch action {
 	case "start":
-		return "SELECT can_start FROM users WHERE id = ? AND is_active = ?"
+		return "SELECT (COALESCE(u.can_start, 0) OR COALESCE(t.can_start, 0)) FROM users u LEFT JOIN teams t ON t.id = u.team_id WHERE u.id = ? AND u.is_active = ?"
 	case "stop":
-		return "SELECT can_stop FROM users WHERE id = ? AND is_active = ?"
+		return "SELECT (COALESCE(u.can_stop, 0) OR COALESCE(t.can_stop, 0)) FROM users u LEFT JOIN teams t ON t.id = u.team_id WHERE u.id = ? AND u.is_active = ?"
 	case "restart":
-		return "SELECT can_restart FROM users WHERE id = ? AND is_active = ?"
+		return "SELECT (COALESCE(u.can_restart, 0) OR COALESCE(t.can_restart, 0)) FROM users u LEFT JOIN teams t ON t.id = u.team_id WHERE u.id = ? AND u.is_active = ?"
 	case "remove":
-		return "SELECT can_delete FROM users WHERE id = ? AND is_active = ?"
+		return "SELECT (COALESCE(u.can_delete, 0) OR COALESCE(t.can_delete, 0)) FROM users u LEFT JOIN teams t ON t.id = u.team_id WHERE u.id = ? AND u.is_active = ?"
 	default:
 		return ""
 	}
 }
 
-// staffHasContainerActionPermission reports whether userID's account has the
-// can_* flag required for action.
+// staffHasContainerActionPermission reports whether userID's account (or its
+// team) has the can_* flag required for action.
 func staffHasContainerActionPermission(action string, userID int) (bool, error) {
 	query := staffContainerActionQuery(action)
 	if query == "" {
@@ -614,6 +632,9 @@ func signUserToken(claims *UserClaims, tokenType string, ttl time.Duration) (str
 	c.TokenType = tokenType
 	now := time.Now()
 	c.RegisteredClaims = jwt.RegisteredClaims{
+		// A unique id keeps two tokens issued within the same second distinct,
+		// which refresh-token rotation relies on to tell old from new.
+		ID:        identityNewUUID(),
 		ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 		IssuedAt:  jwt.NewNumericDate(now),
 	}
@@ -621,8 +642,9 @@ func signUserToken(claims *UserClaims, tokenType string, ttl time.Duration) (str
 	return token.SignedString(SECRET_KEY)
 }
 
-// issueTokenPair signs a fresh access+refresh JWT pair for claims, returned
-// to the client on login, OAuth callback, and token refresh.
+// issueTokenPair signs a stateless access+refresh JWT pair that is not tied to a
+// server-side session, the form every token had before sessions existed.
+// Interactive sign-ins use identityStartSession instead.
 func issueTokenPair(claims *UserClaims) (string, string, error) {
 	access, err := signUserToken(claims, tokenTypeAccess, accessTokenTTL)
 	if err != nil {
@@ -641,6 +663,13 @@ func issueTokenPair(claims *UserClaims) (string, string, error) {
 // though the JWT itself is still "valid" and unexpired — every request is
 // re-authorized against current DB state, not just the token's snapshot.
 func refreshClaimsFromDB(claims *UserClaims) error {
+	return refreshClaimsFromDBOpts(claims, true)
+}
+
+// refreshClaimsFromDBOpts is refreshClaimsFromDB with the password-version
+// check optional: callers that already validated the session when the request
+// arrived (MCP tool calls) only need the current permissions.
+func refreshClaimsFromDBOpts(claims *UserClaims, checkPasswordVersion bool) error {
 	var u db.User
 	// Preload Team so we can merge team-level permissions
 	if err := db.GormDB.Preload("Team").First(&u, claims.ID).Error; err != nil {
@@ -649,7 +678,13 @@ func refreshClaimsFromDB(claims *UserClaims) error {
 		}
 		return fmt.Errorf("database error: %v", err)
 	}
+	return applyUserToClaims(&u, claims, checkPasswordVersion)
+}
 
+// applyUserToClaims overwrites claims with the permissions and status of u,
+// which must have been loaded with its Team preloaded. It is the shared core of
+// refreshClaimsFromDBOpts and of code that has just loaded the user itself.
+func applyUserToClaims(u *db.User, claims *UserClaims, checkPasswordVersion bool) error {
 	active := u.IsActive
 	dbPwdVersion := u.PasswordVersion
 	if u.PasswordVersion == 0 {
@@ -662,6 +697,11 @@ func refreshClaimsFromDB(claims *UserClaims) error {
 	canRestart := u.CanRestart
 	canDelete := u.CanDelete
 	canShell := u.CanShell
+	canViewHealth := u.CanViewSystemHealth
+	canRunScans := u.CanRunScans
+	canCreateDeployments := u.CanCreateDeployments
+	canEditDeployments := u.CanEditDeployments
+	canDeleteDeployments := u.CanDeleteDeployments
 	isRestricted := u.IsRestrictedAccess
 	allowedContainers := u.AllowedContainers
 	changed := u.PasswordChanged
@@ -673,6 +713,11 @@ func refreshClaimsFromDB(claims *UserClaims) error {
 		canRestart = canRestart || u.Team.CanRestart
 		canDelete = canDelete || u.Team.CanDelete
 		canShell = canShell || u.Team.CanShell
+		canViewHealth = canViewHealth || u.Team.CanViewSystemHealth
+		canRunScans = canRunScans || u.Team.CanRunScans
+		canCreateDeployments = canCreateDeployments || u.Team.CanCreateDeployments
+		canEditDeployments = canEditDeployments || u.Team.CanEditDeployments
+		canDeleteDeployments = canDeleteDeployments || u.Team.CanDeleteDeployments
 		if u.Team.AllowedContainers != "" {
 			if allowedContainers == "" || allowedContainers == ".*" {
 				allowedContainers = u.Team.AllowedContainers
@@ -685,16 +730,24 @@ func refreshClaimsFromDB(claims *UserClaims) error {
 	if !active {
 		return fmt.Errorf("account deactivated")
 	}
-	if claims.PasswordVersion != dbPwdVersion {
+	if checkPasswordVersion && claims.PasswordVersion != dbPwdVersion {
 		return fmt.Errorf("session invalidated")
 	}
 
+	if claims.Username == "" {
+		claims.Username = u.Username
+	}
 	claims.IsAdmin = isAdmin
 	claims.CanStart = canStart
 	claims.CanStop = canStop
 	claims.CanRestart = canRestart
 	claims.CanDelete = canDelete
 	claims.CanShell = canShell
+	claims.CanViewSystemHealth = canViewHealth
+	claims.CanRunScans = canRunScans
+	claims.CanCreateDeployments = canCreateDeployments
+	claims.CanEditDeployments = canEditDeployments
+	claims.CanDeleteDeployments = canDeleteDeployments
 	claims.IsRestrictedAccess = isRestricted
 	claims.AllowedContainers = allowedContainers
 	claims.IsActive = active
@@ -743,7 +796,23 @@ func validateUserToken(tokenStr string) (*UserClaims, error) {
 	if claims.TokenType == tokenTypeRefresh {
 		return nil, fmt.Errorf("invalid token")
 	}
-	return validateUserClaims(claims, true)
+	claims, err = validateUserClaims(claims, true)
+	if err != nil {
+		return nil, err
+	}
+	if claims.SessionID != "" {
+		active, err := sessionIsActive(claims.SessionID, claims.ID, time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("database error: %v", err)
+		}
+		if !active {
+			return nil, fmt.Errorf("session revoked")
+		}
+	}
+	if mfaEnrolmentRequiredFor(claims) {
+		return nil, fmt.Errorf("mfa enrolment required")
+	}
+	return claims, nil
 }
 
 // validateRefreshToken parses and validates a refresh token for use on
@@ -791,6 +860,10 @@ func wsAuthError(c echo.Context, err error) error {
 		msg = "Session invalidated"
 	case "password change required":
 		msg = "Password change required"
+	case "session revoked":
+		msg = "Session expired or revoked"
+	case "mfa enrolment required":
+		msg = "Multi-factor authentication enrolment required"
 	}
 	return c.JSON(http.StatusUnauthorized, map[string]string{"error": msg})
 }

@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"path"
 	"regexp"
 	"runtime"
 	"strings"
@@ -285,6 +285,8 @@ func registerMCPRoutes(r *echo.Group, cli *client.Client) {
 	mcpServer.AddTool(mcp.NewTool("get_system_diagnostics",
 		mcp.WithDescription("Get LightHouse runtime performance telemetry: active goroutines, memory allocation, GC pauses, open WebSockets, and adaptive polling cadence."),
 	), mcpGetSystemDiagnosticsHandler(cli))
+
+	mountFeatureMCP(mcpServer, cli)
 
 	// Create SSE server
 	sseServer := server.NewSSEServer(mcpServer,
@@ -718,6 +720,7 @@ func mcpDeleteContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		if _, err := cli.ContainerRemove(removeCtx, container.Container.ID, client.ContainerRemoveOptions{Force: force}); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to delete container: %v", err)), nil
 		}
+		newBinContainer(container.Container).Save(claims.ID, claims.Username)
 
 		logAudit(claims.ID, claims.Username, "DELETE", container.Container.ID, "Success", "Container removed via MCP")
 		return mcp.NewToolResultText("Container deleted successfully"), nil
@@ -987,6 +990,12 @@ func mcpExecuteContainerCommandHandler(cli *client.Client) server.ToolHandlerFun
 
 		execCtx, execCancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 		defer execCancel()
+
+		// Recorded before the command runs as well as after it succeeds: the out-of-band
+		// exec detection matches an exec to LightHouse's audit log by its start time, and
+		// a command may run for up to two minutes. The command line stays in the
+		// completion entry only.
+		logAudit(claims.ID, claims.Username, "EXEC", container.Container.ID, "Started", "Executing a command via MCP")
 
 		exitCode, stdoutStr, stderrStr, err := mcpExecCommandRunner(execCtx, cli, container.Container.ID, command)
 		if err != nil {
@@ -2112,12 +2121,12 @@ func mcpGetGitopsHistoryHandler() server.ToolHandlerFunc {
 // mcpListClusterNodesHandler implements "list_cluster_nodes"
 func mcpListClusterNodesHandler() server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !claims.CanViewSystemHealth {
 			return mcp.NewToolResultError("Unauthorized: User lacks View System Health permission"), nil
 		}
@@ -2158,12 +2167,12 @@ func mcpListClusterNodesHandler() server.ToolHandlerFunc {
 // mcpGetNodeDetailsHandler implements "get_node_details"
 func mcpGetNodeDetailsHandler() server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !claims.CanViewSystemHealth {
 			return mcp.NewToolResultError("Unauthorized: User lacks View System Health permission"), nil
 		}
@@ -2234,12 +2243,12 @@ func mcpListAlertRulesHandler() server.ToolHandlerFunc {
 // mcpGetAlertHistoryHandler implements "get_alert_history"
 func mcpGetAlertHistoryHandler() server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !claims.CanViewSystemHealth {
 			return mcp.NewToolResultError("Unauthorized: User lacks View System Health permission"), nil
 		}
@@ -2262,8 +2271,8 @@ func mcpGetAlertHistoryHandler() server.ToolHandlerFunc {
 			q = q.Where("container_name = ?", containerFilter)
 		}
 
-		var history []db.AlertHistory
-		if err := q.Limit(limit).Find(&history).Error; err != nil {
+		history, err := alertHistoryVisibleTo(q, claims, limit)
+		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to query alert history: %v", err)), nil
 		}
 
@@ -2313,12 +2322,12 @@ func mcpGetAuditLogsHandler() server.ToolHandlerFunc {
 // mcpGetSystemInfoHandler implements "get_system_info"
 func mcpGetSystemInfoHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !claims.CanViewSystemHealth {
 			return mcp.NewToolResultError("Unauthorized: User lacks View System Health permission"), nil
 		}
@@ -2365,9 +2374,22 @@ func mcpGetSystemInfoHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpListStacksHandler implements "list_stacks"
 func mcpListStacksHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !hasAnyDeploymentPermission(caller) {
+			return mcpPermissionDenied("deployment permission required to list stacks"), nil
+		}
 		var stacks []db.Stack
 		if err := db.GormDB.Find(&stacks).Error; err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to fetch stacks: %v", err)), nil
+		}
+		if !caller.IsAdmin && !caller.CanEditDeployments {
+			// .env content holds secrets; only editors may read it.
+			for i := range stacks {
+				stacks[i].EnvContent = ""
+			}
 		}
 		b, _ := json.MarshalIndent(stacks, "", "  ")
 		return mcp.NewToolResultText(string(b)), nil
@@ -2377,6 +2399,13 @@ func mcpListStacksHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpDeployStackHandler implements "deploy_stack"
 func mcpDeployStackHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanCreateDeployments {
+			return mcpPermissionDenied("create-deployments permission required to deploy stacks"), nil
+		}
 		stackName := getMCPStringParam(request, "stack_name")
 		if stackName == "" {
 			return mcp.NewToolResultError("stack_name is required"), nil
@@ -2391,9 +2420,12 @@ func mcpDeployStackHandler(cli *client.Client) server.ToolHandlerFunc {
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
 		if err != nil {
 			db.GormDB.Model(&stack).Update("status", "failed")
+			mcpAudit(caller, "DEPLOY_FAILED", "Stack:"+stack.Name, "Failed", "deploy failed")
 			return mcp.NewToolResultError(fmt.Sprintf("Deploy failed: %s", string(out))), nil
 		}
 		db.GormDB.Model(&stack).Update("status", "running")
+		recordStackDeploy(stack, caller.ID, caller.Username)
+		mcpAudit(caller, "DEPLOY", "Stack:"+stack.Name, "Success", "stack deployed")
 		return mcp.NewToolResultText(fmt.Sprintf("Stack %s successfully deployed:\n%s", stack.Name, string(out))), nil
 	}
 }
@@ -2401,6 +2433,13 @@ func mcpDeployStackHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpStopStackHandler implements "stop_stack"
 func mcpStopStackHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanStop {
+			return mcpPermissionDenied("stop permission required to stop stacks"), nil
+		}
 		stackName := getMCPStringParam(request, "stack_name")
 		var stack db.Stack
 		if err := db.GormDB.Where("name = ? OR id = ?", stackName, stackName).First(&stack).Error; err != nil {
@@ -2414,6 +2453,7 @@ func mcpStopStackHandler(cli *client.Client) server.ToolHandlerFunc {
 			return mcp.NewToolResultError(fmt.Sprintf("Stop failed: %s", string(out))), nil
 		}
 		db.GormDB.Model(&stack).Update("status", "stopped")
+		mcpAudit(caller, "STOP", "Stack:"+stack.Name, "Success", "stack stopped")
 		return mcp.NewToolResultText(fmt.Sprintf("Stack %s stopped successfully", stack.Name)), nil
 	}
 }
@@ -2421,6 +2461,13 @@ func mcpStopStackHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpCreateContainerHandler implements "create_container"
 func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanCreateDeployments && !caller.CanStart {
+			return mcpPermissionDenied("create-deployments or start permission required to create containers"), nil
+		}
 		if !CanStart {
 			return mcp.NewToolResultError("Host server policy forbids container start operations (ALLOW_START=false)"), nil
 		}
@@ -2463,6 +2510,7 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		if start {
 			_, _ = cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{})
 		}
+		mcpAudit(caller, "CREATE_CONTAINER", "Container:"+name, "Success", fmt.Sprintf("created from image %s (started: %t)", imageName, start))
 		return mcp.NewToolResultText(fmt.Sprintf("Container %s created successfully with ID %s (started: %t)", name, resp.ID[:12], start)), nil
 	}
 }
@@ -2470,10 +2518,22 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpUpdateContainerResourcesHandler implements "update_container_resources"
 func mcpUpdateContainerResourcesHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanStart {
+			return mcpPermissionDenied("start permission required to change container resources"), nil
+		}
 		id := getMCPStringParam(request, "container_id")
 		if id == "" {
 			return mcp.NewToolResultError("container_id is required"), nil
 		}
+		ref, aerr := resolveVisibleContainer(ctx, cli, caller.ID, caller.IsAdmin, false, id)
+		if aerr != nil {
+			return mcp.NewToolResultError("Unauthorized access to this container"), nil
+		}
+		id = ref.ID
 		upCfg := container.Resources{}
 		if mem := getMCPIntParam(request, "memory_mb", 0); mem > 0 {
 			upCfg.Memory = int64(mem) * 1024 * 1024
@@ -2489,23 +2549,39 @@ func mcpUpdateContainerResourcesHandler(cli *client.Client) server.ToolHandlerFu
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to update container resources: %v", err)), nil
 		}
 		b, _ := json.Marshal(resp)
-		return mcp.NewToolResultText(fmt.Sprintf("Container %s resources updated: %s", id, string(b))), nil
+		mcpAudit(caller, "RESOURCE_TUNING", "Container:"+ref.Name, "Success", "container resources updated")
+		return mcp.NewToolResultText(fmt.Sprintf("Container %s resources updated: %s", ref.Name, string(b))), nil
 	}
 }
 
 // mcpReadContainerFileHandler implements "read_container_file"
 func mcpReadContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
 		id := getMCPStringParam(request, "container_id")
-		filePath := getMCPStringParam(request, "path")
-		if id == "" || filePath == "" {
+		rawPath := getMCPStringParam(request, "path")
+		if id == "" || rawPath == "" {
 			return mcp.NewToolResultError("container_id and path are required"), nil
 		}
-		result, err := cli.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{
+		filePath, err := normalizeContainerPath(rawPath)
+		if err != nil {
+			return mcp.NewToolResultError("Invalid path"), nil
+		}
+		target, aerr := authorizeContainerFilesFor(ctx, cli, caller, id, false)
+		if aerr != nil {
+			if aerr.Audit {
+				mcpAudit(caller, "FILE_READ", "Container:"+id, "Forbidden", aerr.Message)
+			}
+			return mcp.NewToolResultError(aerr.Message), nil
+		}
+		result, err := cli.CopyFromContainer(ctx, target.ID, client.CopyFromContainerOptions{
 			SourcePath: filePath,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Failed reading path: %v", err)), nil
+			return mcp.NewToolResultError("File not found or unreadable"), nil
 		}
 		defer result.Content.Close()
 		if result.Stat.Mode.IsDir() {
@@ -2522,6 +2598,7 @@ func mcpReadContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 			}
 			if !header.FileInfo().IsDir() {
 				data, _ := io.ReadAll(io.LimitReader(tarReader, 2*1024*1024))
+				mcpAudit(caller, "FILE_READ", "Container:"+target.Name+" File:"+filePath, "Success", fmt.Sprintf("read %d bytes", len(data)))
 				return mcp.NewToolResultText(string(data)), nil
 			}
 		}
@@ -2532,17 +2609,35 @@ func mcpReadContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpWriteContainerFileHandler implements "write_container_file"
 func mcpWriteContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
 		if !AllowShell {
 			return mcp.NewToolResultError("Host server policy forbids container file writes (ALLOW_SHELL=false)"), nil
 		}
 		id := getMCPStringParam(request, "container_id")
-		filePath := getMCPStringParam(request, "path")
+		rawPath := getMCPStringParam(request, "path")
 		content := getMCPStringParam(request, "content")
-		if id == "" || filePath == "" {
+		if id == "" || rawPath == "" {
 			return mcp.NewToolResultError("container_id and path are required"), nil
 		}
-		dir := filepath.Dir(filePath)
-		base := filepath.Base(filePath)
+		if len(content) > maxFileEditBytes {
+			return mcp.NewToolResultError("Content is too large to write"), nil
+		}
+		filePath, err := normalizeContainerPath(rawPath)
+		if err != nil || filePath == "/" {
+			return mcp.NewToolResultError("Invalid path"), nil
+		}
+		target, aerr := authorizeContainerFilesFor(ctx, cli, caller, id, false)
+		if aerr != nil {
+			if aerr.Audit {
+				mcpAudit(caller, "FILE_WRITE", "Container:"+id, "Forbidden", aerr.Message)
+			}
+			return mcp.NewToolResultError(aerr.Message), nil
+		}
+		dir := path.Dir(filePath)
+		base := path.Base(filePath)
 		var tarBuf bytes.Buffer
 		tw := tar.NewWriter(&tarBuf)
 		_ = tw.WriteHeader(&tar.Header{
@@ -2552,20 +2647,28 @@ func mcpWriteContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 		})
 		_, _ = tw.Write([]byte(content))
 		_ = tw.Close()
-		_, err := cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{
+		_, err = cli.CopyToContainer(ctx, target.ID, client.CopyToContainerOptions{
 			DestinationPath: dir,
 			Content:         &tarBuf,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Failed to copy file to container: %v", err)), nil
+			return mcp.NewToolResultError("Failed to copy file to container"), nil
 		}
-		return mcp.NewToolResultText(fmt.Sprintf("Successfully wrote %d bytes to %s in container %s", len(content), filePath, id)), nil
+		mcpAudit(caller, "FILE_WRITE", "Container:"+target.Name+" File:"+filePath, "Success", fmt.Sprintf("wrote %d bytes", len(content)))
+		return mcp.NewToolResultText(fmt.Sprintf("Successfully wrote %d bytes to %s in container %s", len(content), filePath, target.Name)), nil
 	}
 }
 
 // mcpListRegistriesHandler implements "list_registries"
 func mcpListRegistriesHandler() server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanStart && !caller.CanCreateDeployments {
+			return mcpPermissionDenied("deployment or start permission required to list registries"), nil
+		}
 		var registries []db.Registry
 		db.GormDB.Find(&registries)
 		var views []RegistryView
@@ -2587,6 +2690,13 @@ func mcpListRegistriesHandler() server.ToolHandlerFunc {
 // mcpGetDiskUsageHandler implements "get_disk_usage"
 func mcpGetDiskUsageHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanViewSystemHealth && !caller.CanDelete {
+			return mcpPermissionDenied("system-health or delete permission required to view disk usage"), nil
+		}
 		usage, err := cli.DiskUsage(ctx, client.DiskUsageOptions{})
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed getting disk usage: %v", err)), nil
@@ -2613,6 +2723,13 @@ func mcpGetDiskUsageHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpPruneSystemHandler implements "prune_system"
 func mcpPruneSystemHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanDelete {
+			return mcpPermissionDenied("delete permission required to prune system resources"), nil
+		}
 		if !CanDelete {
 			return mcp.NewToolResultError("Host server policy forbids resource deletion (ALLOW_DELETE=false)"), nil
 		}
@@ -2637,6 +2754,9 @@ func mcpPruneSystemHandler(cli *client.Client) server.ToolHandlerFunc {
 				totalReclaimed += r.Report.SpaceReclaimed
 			}
 		}
+		mcpAudit(caller, "SYSTEM_PRUNE", "System", "Success", fmt.Sprintf("containers=%t images=%t volumes=%t build_cache=%t reclaimed=%d bytes",
+			getMCPBoolParam(request, "prune_containers"), getMCPBoolParam(request, "prune_images"),
+			getMCPBoolParam(request, "prune_volumes"), getMCPBoolParam(request, "prune_build_cache"), totalReclaimed))
 		return mcp.NewToolResultText(fmt.Sprintf("System prune complete. Reclaimed %d bytes of disk space.", totalReclaimed)), nil
 	}
 }
@@ -2644,6 +2764,13 @@ func mcpPruneSystemHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpGetContainerEfficiencyHandler implements "get_container_efficiency"
 func mcpGetContainerEfficiencyHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanViewSystemHealth {
+			return mcpPermissionDenied("system-health permission required to view container efficiency"), nil
+		}
 		if cli == nil {
 			return mcp.NewToolResultError("Docker client unavailable"), nil
 		}
@@ -2691,6 +2818,9 @@ func mcpGetContainerEfficiencyHandler(cli *client.Client) server.ToolHandlerFunc
 			name := ""
 			if len(ctr.Names) > 0 {
 				name = strings.TrimPrefix(ctr.Names[0], "/")
+			}
+			if !isMCPContainerAuthorized(caller.ID, caller.IsAdmin, name, ctr.Image) {
+				continue
 			}
 
 			st, hasStat := statsCopy[ctr.ID]
@@ -2793,6 +2923,13 @@ func mcpGetContainerEfficiencyHandler(cli *client.Client) server.ToolHandlerFunc
 // mcpGetSystemDiagnosticsHandler implements "get_system_diagnostics"
 func mcpGetSystemDiagnosticsHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		caller, denied := mcpCaller(ctx)
+		if denied != nil {
+			return denied, nil
+		}
+		if !caller.IsAdmin && !caller.CanViewSystemHealth {
+			return mcpPermissionDenied("system-health permission required to view diagnostics"), nil
+		}
 		var memStats runtime.MemStats
 		runtime.ReadMemStats(&memStats)
 

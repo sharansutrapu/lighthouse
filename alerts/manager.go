@@ -1,20 +1,21 @@
-// Package alerts contains the Alerting and Notification Engine for LightHouse.
-// It maintains an in-memory rule cache backed by SQLite, subscribes to the
-// Docker daemon event stream, lazily spawns per-container log-tailer goroutines,
-// and dispatches notifications through the delivery adapters in delivery.go.
 // Package alerts implements LightHouse's alerting engine: it evaluates alert
-// rules against Docker events and resource metrics, applies per-rule cooldowns
-// to avoid notification floods, and dispatches matched alerts to configured
-// channels (email, Slack, Microsoft Teams, Google Chat, generic webhooks).
+// rules against Docker events, log lines and resource metrics, applies per-rule
+// cooldowns and burst grouping to avoid notification floods, suppresses alerts
+// during maintenance windows and silences, files them into incidents, and
+// dispatches what is left to the configured channels (email, Slack, Microsoft
+// Teams, Google Chat, generic webhooks, ntfy, Telegram, Discord, Pushover) with
+// a delivery record per destination. It subscribes to the Docker daemon event
+// stream, lazily spawns per-container log tailers, and on a hub also watches
+// the containers and nodes that spokes report.
 package alerts
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"regexp"
+	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,8 +25,6 @@ import (
 
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/client"
-	"github.com/shirou/gopsutil/v3/disk"
-	"github.com/shirou/gopsutil/v3/mem"
 )
 
 // ─── AlertManager ────────────────────────────────────────────────────────────
@@ -34,6 +33,7 @@ import (
 //   - an in-memory rules cache (rulesMu / rules)
 //   - a rate-limit map to enforce per-rule cooldowns (ltMu / lastTriggered)
 //   - a registry of live log-tailer goroutines keyed by container ID (tailsMu / activeTails)
+//   - the record of what fired, so recoveries only follow real alerts (state.go)
 //   - a root context whose cancellation propagates to every child goroutine
 type AlertManager struct {
 	cli *client.Client
@@ -55,10 +55,6 @@ type AlertManager struct {
 	scanThrottleMu sync.Mutex
 	activeScans    map[string]time.Time
 
-	// downStateMu guards the downState map
-	downStateMu sync.Mutex
-	downState   map[string]bool
-
 	// tailsMu guards the activeTails map.
 	tailsMu     sync.Mutex
 	activeTails map[string]context.CancelFunc // containerID → cancel
@@ -68,6 +64,36 @@ type AlertManager struct {
 	groupedDebounce map[string]*ContainerDebounceGroup
 	deliveryWG      sync.WaitGroup
 	stopped         bool
+
+	// firedMu guards fired: what fired per target, awaiting a recovery.
+	firedMu    sync.Mutex
+	fired      map[string]map[firedKey]*firedState
+	firedCount int
+
+	// killMu guards recentKill: kill/stop requests, to tell a deliberate stop
+	// from a crash.
+	killMu     sync.Mutex
+	recentKill map[string]time.Time
+
+	// labelsMu guards labels: container labels seen on events, for silences.
+	labelsMu sync.Mutex
+	labels   map[string]labelEntry
+
+	// incidentMu serialises incident bookkeeping.
+	incidentMu sync.Mutex
+
+	// remoteMu guards the previous inventory seen from spokes.
+	remoteMu    sync.Mutex
+	remoteSeen  map[string]remoteSeen
+	remoteNodes map[string]bool
+
+	// nodeMu guards nodeOffline: spokes already reported offline.
+	nodeMu      sync.Mutex
+	nodeOffline map[string]bool
+
+	// lastPrune is when the retention of the alert tables last ran; only the
+	// housekeeping loop touches it.
+	lastPrune time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -79,16 +105,36 @@ type TriggeredRule struct {
 	AlertType string
 	Details   string
 	Count     int
+	Meta      alertMeta
 }
 
-// ContainerDebounceGroup tracks all alerts triggered for a specific container in a short window.
+// alertMeta carries what an alert knows beyond its text.
+type alertMeta struct {
+	// NodeID is the spoke the alert is about; empty for this node.
+	NodeID string
+	// ExitCode is the exit code of a container exit.
+	ExitCode *int
+	// Cause says why the alert can end later (see state.go); empty when it has
+	// no natural end, as for a matched log line.
+	Cause string
+}
+
+// ContainerDebounceGroup tracks all alerts triggered for a specific target in a short window.
 type ContainerDebounceGroup struct {
 	Triggers map[int64]*TriggeredRule
-	Timer    *time.Timer
+	// Recoveries are kept apart from Triggers so a recovery in the same window
+	// never merges into the alert it ends.
+	Recoveries map[firedKey]*TriggeredRule
+	Timer      *time.Timer
+	Container  string
+	NodeID     string
 }
 
 // Global is the singleton alert manager for the platform.
 var Global *AlertManager
+
+// panicHook is told about every recovered panic; tests use it.
+var panicHook func(name string, recovered interface{})
 
 // NewAlertManager creates a ready-to-run AlertManager.
 // Call Start() to begin background processing.
@@ -100,7 +146,6 @@ func NewAlertManager(cli *client.Client) *AlertManager {
 		lastTriggered:   make(map[string]time.Time),
 		startedAt:       make(map[string]time.Time),
 		activeScans:     make(map[string]time.Time),
-		downState:       make(map[string]bool),
 		activeTails:     make(map[string]context.CancelFunc),
 		groupedDebounce: make(map[string]*ContainerDebounceGroup),
 		ctx:             ctx,
@@ -109,7 +154,52 @@ func NewAlertManager(cli *client.Client) *AlertManager {
 	return Global
 }
 
-// Start loads rules from the database and spins up the two background loops.
+// context returns the manager's root context; a manager built without one
+// (a bare struct in a test) gets a background context.
+func (am *AlertManager) context() context.Context {
+	if am.ctx != nil {
+		return am.ctx
+	}
+	return context.Background()
+}
+
+// safely runs fn and recovers from a panic, so one bad event, line or delivery
+// can never take the process down. It reports whether fn returned normally.
+func (am *AlertManager) safely(name string, fn func()) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[Alerts] panic in %s recovered: %v\n%s", name, r, debug.Stack())
+			if panicHook != nil {
+				panicHook(name, r)
+			}
+			ok = false
+		}
+	}()
+	fn()
+	return true
+}
+
+// superviseBackoff is how long a crashed background loop waits before restarting.
+var superviseBackoff = 5 * time.Second
+
+// supervise runs a background loop on its own goroutine and restarts it after a
+// panic until the manager is stopped.
+func (am *AlertManager) supervise(name string, fn func()) {
+	go func() {
+		for {
+			if am.safely(name, fn) {
+				return
+			}
+			select {
+			case <-am.context().Done():
+				return
+			case <-time.After(superviseBackoff):
+			}
+		}
+	}()
+}
+
+// Start loads rules from the database and spins up the background loops.
 // It is safe to call Start only once.
 func (am *AlertManager) Start() {
 	am.ReloadRules()
@@ -117,10 +207,11 @@ func (am *AlertManager) Start() {
 		am.TriggerSystemAlert("audit", fmt.Sprintf("Action: %s\nResource: %s\nStatus: %s\n%s", action, resource, status, details))
 	}
 	if am.cli != nil {
-		go am.listenToDockerEvents()
-		go am.syncLogTailersLoop()
-		go am.checkMetricsLoop()
+		am.supervise("docker-events", am.listenToDockerEvents)
+		am.supervise("log-tailers", am.syncLogTailersLoop)
 	}
+	am.supervise("metrics", am.checkMetricsLoop)
+	am.supervise("housekeeping", am.housekeepingLoop)
 }
 
 // Stop shuts down all background goroutines cleanly. The root context is
@@ -173,10 +264,16 @@ func (am *AlertManager) ReloadRules() {
 			EnableGChat:            dbR.EnableGChat,
 			EnableGenericWebhook:   dbR.EnableGenericWebhook,
 			EnableEmail:            dbR.EnableEmail,
+			EnableNtfy:             dbR.EnableNtfy,
+			EnableTelegram:         dbR.EnableTelegram,
+			EnableDiscord:          dbR.EnableDiscord,
+			EnablePushover:         dbR.EnablePushover,
 			EmailAddress:           dbR.EmailAddress,
 			MetricCPUThreshold:     dbR.MetricCpuThreshold,
 			MetricMemThreshold:     dbR.MetricMemThreshold,
+			MetricMemUnit:          dbR.MetricMemUnit,
 			MetricStorageThreshold: dbR.MetricStorageThreshold,
+			ExitCodeFilter:         dbR.ExitCodeFilter,
 		}
 		// Compile regex patterns once at load time so hot-paths
 		// (per-event, per-log-line) don't recompile them repeatedly.
@@ -203,7 +300,32 @@ func (am *AlertManager) ReloadRules() {
 	log.Printf("[Alerts] Rules reloaded — %d active rule(s)", len(newRules))
 
 	// Adjust log tailers to reflect the new rule set immediately.
-	go am.syncLogTailers()
+	go am.safely("sync-log-tailers", am.syncLogTailers)
+}
+
+// snapshotRules returns the active rules without holding the lock, so callers
+// can trigger alerts (which take other locks) while iterating.
+func (am *AlertManager) snapshotRules() []*AlertRule {
+	am.rulesMu.RLock()
+	defer am.rulesMu.RUnlock()
+	rules := make([]*AlertRule, 0, len(am.rules))
+	for _, r := range am.rules {
+		rules = append(rules, r)
+	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
+	return rules
+}
+
+func (am *AlertManager) rulesByID() map[int64]*AlertRule {
+	return rulesIndex(am.snapshotRules())
+}
+
+func rulesIndex(rules []*AlertRule) map[int64]*AlertRule {
+	byID := make(map[int64]*AlertRule, len(rules))
+	for _, r := range rules {
+		byID[r.ID] = r
+	}
+	return byID
 }
 
 // ─── Docker Event Listener ────────────────────────────────────────────────────
@@ -256,7 +378,7 @@ func (am *AlertManager) runEventLoop() {
 			if msg.Type != events.ContainerEventType {
 				continue
 			}
-			am.processContainerEvent(msg)
+			am.safely("container-event", func() { am.processContainerEvent(msg) })
 
 		case err, ok := <-errs:
 			if !ok {
@@ -326,9 +448,16 @@ func (am *AlertManager) TriggerContainerEvent(eventType string, containerName st
 	}
 }
 
-// processContainerEvent evaluates a single Docker event against every enabled
-// rule that (a) targets the container via ContainerPattern and (b) lists the
-// event action in EventTypes.
+// containerEvent is a container lifecycle event, from the local Docker daemon
+// or inferred from a spoke's inventory.
+type containerEvent struct {
+	Name   string
+	Action string
+	Attrs  map[string]string
+	NodeID string // empty for this node
+}
+
+// processContainerEvent handles one Docker event from the local daemon.
 func (am *AlertManager) processContainerEvent(msg events.Message) { //nolint:gocritic
 	containerName := strings.TrimPrefix(msg.Actor.Attributes["name"], "/")
 	if containerName == "" && msg.Actor.ID != "" {
@@ -342,86 +471,131 @@ func (am *AlertManager) processContainerEvent(msg events.Message) { //nolint:goc
 	// When a container starts, re-sync log tailers so we begin scanning the
 	// new container's log stream immediately.
 	if action == "start" {
-		go am.syncLogTailers()
+		go am.safely("sync-log-tailers", am.syncLogTailers)
 
 		am.startedAtMu.Lock()
+		if am.startedAt == nil {
+			am.startedAt = make(map[string]time.Time)
+		}
 		am.startedAt[containerName] = time.Now()
 		am.startedAtMu.Unlock()
 
-		// Check for auto-scan
-		go func() {
-			var settings db.Setting
-			if err := db.GormDB.First(&settings).Error; err == nil {
-				if settings.AutoScanEnabled {
-					if img, ok := msg.Actor.Attributes["image"]; ok && img != "" {
-						am.scanThrottleMu.Lock()
-						lastScan, scanned := am.activeScans[img]
-						if scanned && time.Since(lastScan) < 30*time.Minute {
-							am.scanThrottleMu.Unlock()
-							return // skip, scanned recently
-						}
-						am.activeScans[img] = time.Now()
-						am.scanThrottleMu.Unlock()
-
-						log.Printf("[Alerts] Auto-scanning image %s for started container %s", img, containerName)
-						// The scanner has built-in deduplication for recent scans (1h cache),
-						// but we'll fire it off here.
-						_, _ = scanner.ExecuteAndSaveScan(context.Background(), am.cli, img)
-					}
-				}
-			}
-		}()
+		go am.safely("auto-scan", func() { am.autoScan(msg, containerName) })
 	}
 
-	am.rulesMu.RLock()
-	defer am.rulesMu.RUnlock()
+	am.noteLabels(containerName, msg.Actor.Attributes)
+	am.dispatchContainerEvent(containerEvent{Name: containerName, Action: action, Attrs: msg.Actor.Attributes})
+}
 
-	var recovered bool
-	if action == "start" {
-		am.downStateMu.Lock()
-		recovered = am.downState[containerName]
-		if recovered {
-			delete(am.downState, containerName)
-		}
-		am.downStateMu.Unlock()
+// autoScan scans the image of a started container when auto-scan is enabled.
+func (am *AlertManager) autoScan(msg events.Message, containerName string) {
+	var settings db.Setting
+	if err := db.GormDB.First(&settings).Error; err != nil || !settings.AutoScanEnabled {
+		return
+	}
+	img, ok := msg.Actor.Attributes["image"]
+	if !ok || img == "" {
+		return
+	}
+	am.scanThrottleMu.Lock()
+	if am.activeScans == nil {
+		am.activeScans = make(map[string]time.Time)
+	}
+	lastScan, scanned := am.activeScans[img]
+	if scanned && time.Since(lastScan) < 30*time.Minute {
+		am.scanThrottleMu.Unlock()
+		return // skip, scanned recently
+	}
+	am.activeScans[img] = time.Now()
+	am.scanThrottleMu.Unlock()
+
+	log.Printf("[Alerts] Auto-scanning image %s for started container %s", img, containerName)
+	// The scanner has built-in deduplication for recent scans (1h cache),
+	// but we'll fire it off here.
+	_, _ = scanner.ExecuteAndSaveScan(context.Background(), am.cli, img)
+}
+
+// eventMatches reports whether a rule's event token matches a Docker action;
+// "health_status" matches every health change and the "unhealthy"/"healthy"
+// shorthands match one.
+func eventMatches(token, action string) bool {
+	return token == action ||
+		(token == "health_status" && strings.HasPrefix(action, "health_status")) ||
+		(token == "unhealthy" && action == "health_status: unhealthy") ||
+		(token == "healthy" && action == "health_status: healthy") ||
+		(strings.HasPrefix(token, "health_status") && action == token)
+}
+
+// exitFilterAllows applies a rule's exit-code filter to a "die" event. With
+// "nonzero", clean exits and exits that follow a requested stop or kill are not
+// crashes and do not alert.
+func (am *AlertManager) exitFilterAllows(rule *AlertRule, target string, exitCode *int) bool {
+	if rule.ExitCodeFilter != db.ExitCodeNonzero {
+		return true
+	}
+	if exitCode != nil && *exitCode == 0 {
+		return false
+	}
+	return !am.recentlyKilled(target)
+}
+
+// dispatchContainerEvent evaluates one container event against every rule: it
+// recovers what had fired when the container is back, then raises the alerts
+// the event itself calls for.
+func (am *AlertManager) dispatchContainerEvent(ev containerEvent) {
+	target := groupKey(ev.NodeID, ev.Name)
+	rules := am.snapshotRules()
+	action := ev.Action
+	exitCode := parseExitCode(ev.Attrs)
+
+	if action == "kill" && ev.Attrs["signal"] != "0" {
+		am.noteKill(target)
 	}
 
-	for _, rule := range am.rules {
-		if rule.EventTypes == "" {
+	switch action {
+	case "start":
+		am.recoverFired(rulesIndex(rules), target, ev.Name, ev.NodeID,
+			"Container started successfully after a crash/downtime.", causeDown, causeUnhealthy)
+	case "health_status: healthy":
+		am.recoverFired(rulesIndex(rules), target, ev.Name, ev.NodeID, "Container is healthy again.", causeUnhealthy)
+	}
+
+	for _, rule := range rules {
+		if rule.EventTypes == "" || !rule.matchesContainer(ev.Name) {
 			continue
 		}
-
-		if !rule.matchesContainer(containerName) {
-			continue
-		}
-
-		if action == "start" && recovered {
-			am.triggerAlert(rule, containerName, "recovery", "Container started successfully after a crash/downtime.")
-			continue
-		}
-
-		// Walk the comma-separated event list; support "health_status" prefix
-		// and exact status matching (e.g. action "health_status: unhealthy").
-		for _, ev := range splitTrim(rule.EventTypes, ",") {
-			matched := ev == action ||
-				(ev == "health_status" && strings.HasPrefix(action, "health_status")) ||
-				(ev == "unhealthy" && action == "health_status: unhealthy") ||
-				(ev == "healthy" && action == "health_status: healthy") ||
-				(strings.HasPrefix(ev, "health_status") && action == ev)
-
-			if matched {
-				if action == "die" || action == "oom" || action == "kill" || action == "stop" || strings.Contains(action, "unhealthy") {
-					am.downStateMu.Lock()
-					am.downState[containerName] = true
-					am.downStateMu.Unlock()
-				}
-
-				details := "Docker event: " + action
-				if exitCode, ok := msg.Actor.Attributes["exitCode"]; ok && exitCode != "" {
-					details += " (exit code " + exitCode + ")"
-				}
-				am.triggerAlert(rule, containerName, "event", details)
+		for _, token := range splitTrim(rule.EventTypes, ",") {
+			if !eventMatches(token, action) {
+				continue
 			}
+			if action == "die" && !am.exitFilterAllows(rule, target, exitCode) {
+				break
+			}
+
+			details := "Docker event: " + action
+			if exitCode != nil {
+				details += fmt.Sprintf(" (exit code %d)", *exitCode)
+			}
+			meta := alertMeta{NodeID: ev.NodeID, ExitCode: exitCode}
+			if isDownAction(action) {
+				meta.Cause = causeDown
+				if strings.Contains(action, "unhealthy") {
+					meta.Cause = causeUnhealthy
+				}
+			}
+			am.triggerAlertMeta(rule, ev.Name, "event", details, meta)
+			break // one alert per rule per event, however many tokens match
+		}
+	}
+}
+
+// recoverFired raises a recovery for every rule that fired for target with one
+// of the given causes. Whether it is actually sent is decided at delivery: only
+// a fire that was notified is worth a recovery.
+func (am *AlertManager) recoverFired(rules map[int64]*AlertRule, target, container, nodeID, details string, causes ...string) {
+	for _, fk := range am.firedFor(target, causes...) {
+		if rule := rules[fk.RuleID]; rule != nil {
+			am.triggerAlertMeta(rule, container, "recovery", details, alertMeta{NodeID: nodeID, Cause: fk.Cause})
 		}
 	}
 }
@@ -445,6 +619,13 @@ func (am *AlertManager) syncLogTailersLoop() {
 			am.syncLogTailers()
 		}
 	}
+}
+
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 // syncLogTailers reconciles the set of active log-tailer goroutines with the
@@ -498,7 +679,7 @@ func (am *AlertManager) syncLogTailers() {
 	// Cancel tailers for containers that are no longer needed.
 	for id, cancel := range am.activeTails {
 		if _, needed := needTailer[id]; !needed {
-			log.Printf("[Alerts] Stopping log tailer for container %s", id[:12])
+			log.Printf("[Alerts] Stopping log tailer for container %s", shortID(id))
 			cancel()
 			delete(am.activeTails, id)
 		}
@@ -509,90 +690,9 @@ func (am *AlertManager) syncLogTailers() {
 		if _, active := am.activeTails[id]; !active {
 			tailCtx, tailCancel := context.WithCancel(am.ctx)
 			am.activeTails[id] = tailCancel
-			log.Printf("[Alerts] Starting log tailer for container %s (%s)", id[:12], name)
-			go am.tailContainerLogs(tailCtx, id, name)
+			log.Printf("[Alerts] Starting log tailer for container %s (%s)", shortID(id), name)
+			go am.safely("log-tailer "+name, func() { am.tailContainerLogs(tailCtx, id, name) })
 		}
-	}
-}
-
-// tailContainerLogs reads the live log stream for a single container and
-// matches every line against the log-pattern rules that target it.
-//
-// The goroutine exits cleanly when:
-//   - tailCtx is cancelled (Stop(), rule deletion, container stop detected)
-//   - the Docker log stream returns io.EOF (container exited)
-//   - any unrecoverable read error occurs
-func (am *AlertManager) tailContainerLogs(tailCtx context.Context, containerID, containerName string) {
-	if am.cli == nil {
-		return
-	}
-	// Remove ourselves from the active-tailers map when we exit so that
-	// syncLogTailers can spawn a replacement if the container restarts.
-	defer func() {
-		am.tailsMu.Lock()
-		delete(am.activeTails, containerID)
-		am.tailsMu.Unlock()
-	}()
-
-	logResult, err := am.cli.ContainerLogs(tailCtx, containerID, client.ContainerLogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     true,
-		// Tail "0" means "start from now" — we never alert on historical lines.
-		Tail: "0",
-	})
-	if err != nil {
-		// Context cancelled = clean shutdown; anything else is worth logging.
-		if tailCtx.Err() == nil {
-			log.Printf("[Alerts] tailContainerLogs(%s): ContainerLogs error: %v", containerName, err)
-		}
-		return
-	}
-	defer logResult.Close()
-
-	// Docker multiplexes stdout and stderr into a single stream with an 8-byte
-	// frame header: [stream_type(1)] [padding(3)] [size(4 big-endian)].
-	// This is the same demux logic used by the main WebSocket log handler.
-	header := make([]byte, 8)
-
-	for {
-		// Check context first so a cancelled tailer exits without blocking on Read.
-		select {
-		case <-tailCtx.Done():
-			return
-		default:
-		}
-
-		_, err := io.ReadFull(logResult, header)
-		if err != nil {
-			if err != io.EOF && err != io.ErrUnexpectedEOF && tailCtx.Err() == nil {
-				log.Printf("[Alerts] tailContainerLogs(%s): header read error: %v", containerName, err)
-			}
-			return
-		}
-
-		frameSize := uint32(header[4])<<24 | uint32(header[5])<<16 |
-			uint32(header[6])<<8 | uint32(header[7])
-
-		if frameSize == 0 {
-			continue
-		}
-
-		payload := make([]byte, frameSize)
-		_, err = io.ReadFull(logResult, payload)
-		if err != nil {
-			if err != io.EOF && err != io.ErrUnexpectedEOF && tailCtx.Err() == nil {
-				log.Printf("[Alerts] tailContainerLogs(%s): payload read error: %v", containerName, err)
-			}
-			return
-		}
-
-		line := strings.TrimRight(string(payload), "\r\n")
-		if line == "" {
-			continue
-		}
-
-		am.evaluateLogLine(containerName, line)
 	}
 }
 
@@ -614,11 +714,7 @@ func (am *AlertManager) evaluateLogLine(containerName, line string) {
 		}
 
 		// Truncate very long lines so the notification stays readable.
-		detail := line
-		if len(detail) > 500 {
-			detail = detail[:500] + "…"
-		}
-		am.triggerAlert(rule, containerName, "log", detail)
+		am.triggerAlert(rule, containerName, "log", clipText(line, 500))
 	}
 }
 
@@ -626,297 +722,132 @@ func (am *AlertManager) evaluateLogLine(containerName, line string) {
 
 var groupingWindow = 30 * time.Second
 
-// triggerAlert enqueues an alert into the container's 30-second grouping
-// window. The per-rule cooldown is evaluated at the time the window fires
-// (delivery), not at the time the alert triggers. This ensures:
-//   - alerts arriving during the window are always counted (Count++)
-//   - the cooldown clock starts only when the digest is actually sent
+// SetGroupingWindow changes how long alerts for one target are collected into a
+// single notification and returns the previous value. Tests of the components
+// that raise alerts use it to see the result without a 30-second wait.
+func SetGroupingWindow(d time.Duration) time.Duration {
+	prev := groupingWindow
+	groupingWindow = d
+	return prev
+}
+
+// triggerAlert enqueues an alert into the target's 30-second grouping window.
 func (am *AlertManager) triggerAlert(rule *AlertRule, containerName, alertType, details string) {
+	am.triggerAlertMeta(rule, containerName, alertType, details, alertMeta{})
+}
+
+// triggerAlertMeta enqueues an alert into the target's grouping window. The
+// per-rule cooldown is evaluated at the time the window fires (delivery), not
+// at the time the alert triggers. This ensures:
+//   - alerts arriving during the window are always counted (Count++), so a
+//     burst of identical alerts is one alert with a count
+//   - the cooldown clock starts only when the digest is actually sent
+func (am *AlertManager) triggerAlertMeta(rule *AlertRule, containerName, alertType, details string, meta alertMeta) {
+	details = RedactSecrets(details)
+
 	am.debounceMu.Lock()
 	defer am.debounceMu.Unlock()
 	if am.stopped {
 		return
 	}
+	if am.groupedDebounce == nil {
+		am.groupedDebounce = make(map[string]*ContainerDebounceGroup)
+	}
 
-	group, ok := am.groupedDebounce[containerName]
+	key := groupKey(meta.NodeID, containerName)
+	recovery := alertType == "recovery"
+	if !recovery && meta.Cause != "" {
+		am.noteFire(key, rule.ID, meta.Cause)
+	}
+
+	group, ok := am.groupedDebounce[key]
 	if !ok {
 		group = &ContainerDebounceGroup{
-			Triggers: make(map[int64]*TriggeredRule),
+			Triggers:  make(map[int64]*TriggeredRule),
+			Container: containerName,
+			NodeID:    meta.NodeID,
 		}
-		am.groupedDebounce[containerName] = group
+		am.groupedDebounce[key] = group
 
 		// Grouping window. After it fires we evaluate cooldowns and deliver.
 		group.Timer = time.AfterFunc(groupingWindow, func() {
-			am.debounceMu.Lock()
-			g, exists := am.groupedDebounce[containerName]
-			if !exists || am.stopped {
-				am.debounceMu.Unlock()
-				return
-			}
-			am.deliveryWG.Add(1)
-			defer am.deliveryWG.Done()
-			// Snapshot and clear the group before releasing the lock so new
-			// triggers for the same container can immediately start a fresh window.
-			var toDeliver []TriggeredRule
-			for _, tr := range g.Triggers {
-				toDeliver = append(toDeliver, *tr)
-			}
-			delete(am.groupedDebounce, containerName)
-			am.debounceMu.Unlock()
-
-			// Now evaluate cooldowns at delivery time (not at trigger time).
-			// This is the correct place to stamp lastTriggered — after grouping,
-			// right before sending.
-			var filtered []TriggeredRule
-			for _, tr := range toDeliver {
-				if am.checkCooldown(tr.Rule.ID, containerName, tr.Rule.CooldownSeconds) {
-					filtered = append(filtered, tr)
-				}
-			}
-			if len(filtered) > 0 {
-				am.deliverGroup(containerName, filtered)
-			}
+			am.safely("grouping-window", func() { am.flushGroup(key) })
 		})
 	}
 
-	tr, exists := group.Triggers[rule.ID]
-	if !exists {
-		group.Triggers[rule.ID] = &TriggeredRule{
-			Rule:      rule,
-			AlertType: alertType,
-			Details:   details,
-			Count:     1,
+	var existing *TriggeredRule
+	if recovery {
+		if group.Recoveries == nil {
+			group.Recoveries = make(map[firedKey]*TriggeredRule)
 		}
+		existing = group.Recoveries[firedKey{rule.ID, meta.Cause}]
 	} else {
-		tr.Count++
+		existing = group.Triggers[rule.ID]
+	}
+	if existing != nil {
+		existing.Count++
 		// Keep most recent details so the digest shows the latest occurrence.
-		tr.Details = details
+		existing.Details = details
+		if meta.ExitCode != nil {
+			existing.Meta.ExitCode = meta.ExitCode
+		}
+		return
+	}
+	tr := &TriggeredRule{Rule: rule, AlertType: alertType, Details: details, Count: 1, Meta: meta}
+	if recovery {
+		group.Recoveries[firedKey{rule.ID, meta.Cause}] = tr
+	} else {
+		group.Triggers[rule.ID] = tr
 	}
 }
 
-// deliverGroup persists the alerts to history and dispatches a consolidated notification.
-func (am *AlertManager) deliverGroup(containerName string, triggers []TriggeredRule) {
-	var combinedDetails strings.Builder
-	var ruleNames []string
+// flushGroup ends a grouping window: it applies the cooldowns to the alerts
+// that accumulated and delivers what remains.
+func (am *AlertManager) flushGroup(key string) {
+	am.debounceMu.Lock()
+	g, exists := am.groupedDebounce[key]
+	if !exists || am.stopped {
+		am.debounceMu.Unlock()
+		return
+	}
+	am.deliveryWG.Add(1)
+	defer am.deliveryWG.Done()
+	// Snapshot and clear the group before releasing the lock so new
+	// triggers for the same target can immediately start a fresh window.
+	fires := make([]TriggeredRule, 0, len(g.Triggers))
+	for _, tr := range g.Triggers {
+		fires = append(fires, *tr)
+	}
+	recoveries := make([]TriggeredRule, 0, len(g.Recoveries))
+	for _, tr := range g.Recoveries {
+		recoveries = append(recoveries, *tr)
+	}
+	container := g.Container
+	delete(am.groupedDebounce, key)
+	am.debounceMu.Unlock()
 
-	// Union of delivery channels
-	var sendSlack, sendMSTeams, sendGChat, sendWebhook, sendEmail bool
-	emailSet := make(map[string]bool)
+	sort.Slice(fires, func(i, j int) bool { return fires[i].Rule.ID < fires[j].Rule.ID })
+	sort.Slice(recoveries, func(i, j int) bool { return recoveries[i].Rule.ID < recoveries[j].Rule.ID })
 
-	// Keep track of the inserted history records to update their delivery status later
-	var historyRecords []db.AlertHistory
+	// A maintenance window mutes the digest: deliverGroup records it as
+	// suppressed and notifies nobody. Muted alerts do not start the rule
+	// cooldowns, so the first real alert after the window is not held back.
+	muted := maintenanceActive(container)
 
-	for _, tr := range triggers {
-		// Persist each alert individually in history
-		history := db.AlertHistory{
-			RuleID:        func(i uint) *uint { return &i }(uint(tr.Rule.ID)),
-			RuleName:      tr.Rule.Name,
-			ContainerName: containerName,
-			AlertType:     tr.AlertType,
-			Details:       tr.Details,
-		}
-		if err := db.GormDB.Create(&history).Error; err != nil {
-			log.Printf("[Alerts] Failed to record alert_history for rule %d: %v", tr.Rule.ID, err)
-		} else {
-			historyRecords = append(historyRecords, history)
-		}
-
-		// Aggregate info for digest payload
-		ruleNames = append(ruleNames, tr.Rule.Name)
-
-		enrichedDetails := tr.Details
-		if tr.Count > 1 {
-			enrichedDetails = fmt.Sprintf("%s (x%d occurrences)", tr.Details, tr.Count)
-		}
-		combinedDetails.WriteString(fmt.Sprintf("[%s] %s\n", tr.Rule.Name, enrichedDetails))
-
-		// OR delivery methods
-		if tr.Rule.EnableSlack {
-			sendSlack = true
-		}
-		if tr.Rule.EnableMSTeams {
-			sendMSTeams = true
-		}
-		if tr.Rule.EnableGChat {
-			sendGChat = true
-		}
-		if tr.Rule.EnableGenericWebhook {
-			sendWebhook = true
-		}
-		if tr.Rule.EnableEmail {
-			sendEmail = true
-			if tr.Rule.EmailAddress != "" {
-				emailSet[tr.Rule.EmailAddress] = true
-			}
+	// Now evaluate cooldowns at delivery time (not at trigger time).
+	// This is the correct place to stamp lastTriggered — after grouping,
+	// right before sending. Recoveries have no cooldown of their own: each one
+	// follows a notified alert and happens once.
+	var batch []TriggeredRule
+	for _, tr := range fires {
+		if muted || am.checkCooldown(tr.Rule.ID, key, tr.Rule.CooldownSeconds) {
+			batch = append(batch, tr)
 		}
 	}
-
-	var setting db.Setting
-	if err := db.GormDB.First(&setting, 1).Error; err != nil {
-		log.Printf("[Alerts] Failed to fetch setting: %v", err)
+	batch = append(batch, recoveries...)
+	if len(batch) > 0 {
+		am.deliverGroup(container, batch)
 	}
-
-	if sendEmail && setting.AlertsEmailAddress != "" {
-		emailSet[setting.AlertsEmailAddress] = true
-	}
-
-	var teams []db.Team
-	db.GormDB.Find(&teams)
-
-	slackURLs := make(map[string]bool)
-	msteamsURLs := make(map[string]bool)
-	gchatURLs := make(map[string]bool)
-	genericURLs := make(map[string]bool)
-
-	if sendSlack && setting.SlackWebhookUrl != "" {
-		slackURLs[setting.SlackWebhookUrl] = true
-	}
-	if sendMSTeams && setting.MSTeamsWebhookUrl != "" {
-		msteamsURLs[setting.MSTeamsWebhookUrl] = true
-	}
-	if sendGChat && setting.GChatWebhookUrl != "" {
-		gchatURLs[setting.GChatWebhookUrl] = true
-	}
-	if sendWebhook && setting.GenericWebhookUrl != "" {
-		genericURLs[setting.GenericWebhookUrl] = true
-	}
-
-	for _, team := range teams {
-		if team.AllowedContainers != "" {
-			matched, err := regexp.MatchString(team.AllowedContainers, containerName)
-			if err == nil && matched {
-				if sendSlack && team.SlackWebhookUrl != "" {
-					slackURLs[team.SlackWebhookUrl] = true
-				}
-				if sendMSTeams && team.MSTeamsWebhookUrl != "" {
-					msteamsURLs[team.MSTeamsWebhookUrl] = true
-				}
-				if sendGChat && team.GChatWebhookUrl != "" {
-					gchatURLs[team.GChatWebhookUrl] = true
-				}
-				if sendWebhook && team.GenericWebhookUrl != "" {
-					genericURLs[team.GenericWebhookUrl] = true
-				}
-				if sendEmail && team.AlertsEmailAddress != "" {
-					emailSet[team.AlertsEmailAddress] = true
-				}
-			}
-		}
-	}
-
-	digestPayload := NotificationPayload{
-		RuleName:      strings.Join(ruleNames, ", "),
-		ContainerName: containerName,
-		Type:          "digest",
-		Details:       combinedDetails.String(),
-		Timestamp:     time.Now().UTC().Format(time.RFC3339),
-	}
-
-	func() {
-		var statusMsgs []string
-		var channels []string
-		var channelsMu sync.Mutex
-
-		deliverCh := func(channelType, url string, enabled bool) {
-			if !enabled {
-				return
-			}
-			channelsMu.Lock()
-			channels = append(channels, channelType)
-			channelsMu.Unlock()
-
-			cfgMap := map[string]string{"url": url}
-			cfgBytes, _ := json.Marshal(cfgMap)
-			if err := DeliverNotification(channelType, string(cfgBytes), digestPayload); err != nil {
-				log.Printf("[Alerts] Delivery failed for digest (%s): %v", channelType, err)
-				channelsMu.Lock()
-				statusMsgs = append(statusMsgs, fmt.Sprintf("%s Failed: %v", channelType, err))
-				channelsMu.Unlock()
-			} else {
-				channelsMu.Lock()
-				statusMsgs = append(statusMsgs, fmt.Sprintf("%s Success", channelType))
-				channelsMu.Unlock()
-			}
-		}
-
-		var wg sync.WaitGroup
-		for url := range slackURLs {
-			wg.Add(1)
-			go func(u string) { defer wg.Done(); deliverCh("slack", u, sendSlack) }(url)
-		}
-		for url := range msteamsURLs {
-			wg.Add(1)
-			go func(u string) { defer wg.Done(); deliverCh("msteams", u, sendMSTeams) }(url)
-		}
-		for url := range gchatURLs {
-			wg.Add(1)
-			go func(u string) { defer wg.Done(); deliverCh("gchat", u, sendGChat) }(url)
-		}
-		for url := range genericURLs {
-			wg.Add(1)
-			go func(u string) { defer wg.Done(); deliverCh("generic_webhook", u, sendWebhook) }(url)
-		}
-
-		if sendEmail && len(emailSet) > 0 {
-			if setting.SmtpHost == "" {
-				log.Printf("[Alerts] Cannot send email: SMTP Host not configured")
-				channelsMu.Lock()
-				channels = append(channels, "email")
-				statusMsgs = append(statusMsgs, "Email Failed: SMTP Host not configured")
-				channelsMu.Unlock()
-			} else {
-				var toAddr string
-				var ccAddrs []string
-
-				if setting.AlertsEmailAddress != "" {
-					toAddr = setting.AlertsEmailAddress
-				}
-
-				for e := range emailSet {
-					if toAddr == "" {
-						toAddr = e
-					} else if e != toAddr {
-						ccAddrs = append(ccAddrs, e)
-					}
-				}
-
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					channelsMu.Lock()
-					channels = append(channels, "email")
-					channelsMu.Unlock()
-
-					err := DeliverEmail(setting.SmtpHost, setting.SmtpPort, setting.SmtpUser, setting.SmtpPass, toAddr, ccAddrs, digestPayload)
-
-					channelsMu.Lock()
-					if err != nil {
-						log.Printf("[Alerts] Email delivery failed for digest: %v", err)
-						statusMsgs = append(statusMsgs, fmt.Sprintf("Email Failed: %v", err))
-					} else {
-						statusMsgs = append(statusMsgs, "Email Success")
-					}
-					channelsMu.Unlock()
-				}()
-			}
-		}
-
-		wg.Wait()
-
-		for _, history := range historyRecords {
-			if len(statusMsgs) > 0 {
-				db.GormDB.Model(&history).Updates(map[string]interface{}{
-					"delivery_status":  strings.Join(statusMsgs, " | "),
-					"delivery_channel": strings.Join(channels, " | "),
-				})
-			} else {
-				db.GormDB.Model(&history).Updates(map[string]interface{}{
-					"delivery_status":  "Not Delivered (No Channels Enabled)",
-					"delivery_channel": "None",
-				})
-			}
-		}
-	}()
 }
 
 // checkCooldown returns true if the rule may fire right now (i.e., its cooldown
@@ -926,6 +857,9 @@ func (am *AlertManager) deliverGroup(containerName string, triggers []TriggeredR
 func (am *AlertManager) checkCooldown(ruleID int64, containerName string, cooldownSeconds int) bool {
 	am.ltMu.Lock()
 	defer am.ltMu.Unlock()
+	if am.lastTriggered == nil {
+		am.lastTriggered = make(map[string]time.Time)
+	}
 
 	key := fmt.Sprintf("%d-%s", ruleID, containerName)
 	last, seen := am.lastTriggered[key]
@@ -936,14 +870,10 @@ func (am *AlertManager) checkCooldown(ruleID int64, containerName string, cooldo
 	return true
 }
 
-// ─── Metric Deviation Tracking ────────────────────────────────────────────────
+// ─── Background loops ────────────────────────────────────────────────────────
 
-// checkMetricsLoop periodically queries the stats table for baseline deviations
-// according to user thresholds (e.g. MetricCPUThreshold, MetricMemThreshold).
+// checkMetricsLoop periodically evaluates the metric thresholds of the rules.
 func (am *AlertManager) checkMetricsLoop() {
-	if am.cli == nil {
-		return
-	}
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
@@ -952,141 +882,43 @@ func (am *AlertManager) checkMetricsLoop() {
 		case <-am.ctx.Done():
 			return
 		case <-ticker.C:
-			am.evaluateMetrics()
+			am.safely("evaluate-metrics", am.evaluateMetrics)
 		}
 	}
 }
 
-// evaluateMetrics checks every enabled rule's CPU/memory/storage thresholds
-// against the latest known container and system stats, firing alerts for any
-// rule that crosses its configured threshold (subject to its cooldown).
-func (am *AlertManager) evaluateMetrics() {
-	am.rulesMu.RLock()
-	activeRules := make([]*AlertRule, 0, len(am.rules))
-	for _, r := range am.rules {
-		if r.Enabled && (r.MetricCPUThreshold > 0 || r.MetricMemThreshold > 0) {
-			activeRules = append(activeRules, r)
-		}
-	}
-	am.rulesMu.RUnlock()
+// housekeepingLoop watches what spokes report (every few seconds) and, once a
+// minute, prunes bookkeeping and resolves quiet incidents.
+func (am *AlertManager) housekeepingLoop() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
 
-	if len(activeRules) == 0 {
-		return
-	}
-
-	// For baseline tracking, we need the 1-hour average and current reading.
-	// Query the most recent stats per container.
-	var stats []db.Stat
-	err := db.GormDB.Where("timestamp >= ?", time.Now().Add(-2*time.Minute)).
-		Order("timestamp DESC").Find(&stats).Error
-	if err != nil {
-		log.Printf("[Alerts] evaluateMetrics: failed to query recent stats: %v", err)
-		return
-	}
-
-	recentStats := make(map[string]db.Stat)
-	seen := make(map[string]bool)
-	for _, stat := range stats {
-		if !seen[stat.ContainerID] {
-			recentStats[stat.ContainerID] = stat
-			seen[stat.ContainerID] = true
-		}
-	}
-
-	// For each container in recentStats, check against applicable rules
-	// For resolving container_id to name: we can get names from am.cli if needed,
-	// but container_id in DB is usually the ID.
-	// To map container_id to name, let's fetch containers.
-	if am.cli == nil {
-		return
-	}
-	listResult, err := am.cli.ContainerList(am.ctx, client.ContainerListOptions{All: true})
-	if err != nil {
-		return
-	}
-
-	idToName := make(map[string]string)
-	for _, c := range listResult.Items {
-		if len(c.Names) > 0 {
-			name := strings.TrimPrefix(c.Names[0], "/")
-			idToName[c.ID[:12]] = name // short ID
-			idToName[c.ID] = name      // full ID
-		}
-	}
-
-	for cid, current := range recentStats {
-		cName, ok := idToName[cid]
-		if !ok {
-			// Container no longer exists or we don't have its name.
-			// Skip its stats.
-			continue
-		}
-
-		for _, rule := range activeRules {
-			if !rule.matchesContainer(cName) {
-				continue
-			}
-
-			// Grace Period check: if the container started within the last 2 minutes, skip metrics.
-			am.startedAtMu.Lock()
-			startT, hasStart := am.startedAt[cName]
-			am.startedAtMu.Unlock()
-			if hasStart && time.Since(startT) < 2*time.Minute {
-				continue
-			}
-
-			// CPU Check: percentage (0-100)
-			if rule.MetricCPUThreshold > 0 && current.CPU > rule.MetricCPUThreshold {
-				details := fmt.Sprintf("High CPU Detected: %.2f%% (Threshold: %.2f%%)", current.CPU, rule.MetricCPUThreshold)
-				am.triggerAlert(rule, cName, "metric_cpu", details)
-			}
-
-			// Memory Check: supports both percentage of memory limit (threshold <= 100)
-			// and absolute MB threshold (threshold > 100).
-			if rule.MetricMemThreshold > 0 {
-				currentMemMB := float64(current.Memory) / 1024 / 1024
-				ruleMemMB := float64(rule.MetricMemThreshold)
-				var triggered bool
-				var details string
-
-				// When threshold is <= 100, evaluate against container memory limit (or host memory if unlimited)
-				if rule.MetricMemThreshold <= 100 {
-					var containerLimit uint64
-					if am.cli != nil {
-						if insp, err := am.cli.ContainerInspect(am.ctx, cid, client.ContainerInspectOptions{}); err == nil && insp.Container.HostConfig != nil && insp.Container.HostConfig.Memory > 0 {
-							containerLimit = uint64(insp.Container.HostConfig.Memory)
-						}
-					}
-					if containerLimit == 0 {
-						if vmStat, err := memVirtualMemory(); err == nil && vmStat.Total > 0 {
-							containerLimit = vmStat.Total
-						}
-					}
-					if containerLimit > 0 {
-						memPercent := (float64(current.Memory) / float64(containerLimit)) * 100.0
-						if memPercent > float64(rule.MetricMemThreshold) {
-							triggered = true
-							details = fmt.Sprintf("High Memory Detected: %.1f%% used (Threshold: %d%%)", memPercent, rule.MetricMemThreshold)
-						}
-					}
-				}
-
-				// If not triggered via percentage, check if absolute MB usage exceeds threshold
-				if !triggered && currentMemMB > ruleMemMB {
-					triggered = true
-					details = fmt.Sprintf("High Memory Detected: %.0f MB (Threshold: %.0f MB)", currentMemMB, ruleMemMB)
-				}
-
-				if triggered {
-					am.triggerAlert(rule, cName, "metric_mem", details)
-				}
+	ticks := 0
+	for {
+		select {
+		case <-am.ctx.Done():
+			return
+		case <-ticker.C:
+			ticks++
+			am.safely("remote-state", func() {
+				am.observeRemote()
+				am.checkNodes(time.Now())
+			})
+			if ticks%4 == 0 {
+				am.safely("housekeeping", am.housekeep)
 			}
 		}
 	}
+}
 
-	// Storage check — evaluated against the host disk, matches rules
-	// with ContainerPattern == "system" (or any pattern matching "system").
-	am.evaluateStorageMetrics(activeRules)
+func (am *AlertManager) housekeep() {
+	now := time.Now()
+	am.pruneState(now)
+	am.sweepIncidents(now)
+	if now.Sub(am.lastPrune) >= pruneInterval {
+		am.lastPrune = now
+		pruneAlertTables(now)
+	}
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -1102,54 +934,3 @@ func splitTrim(s, sep string) []string {
 	}
 	return out
 }
-
-// evaluateStorageMetrics checks disk usage percentage against rules that have
-// MetricStorageThreshold > 0 and whose ContainerPattern matches "system".
-func (am *AlertManager) evaluateStorageMetrics(activeRules []*AlertRule) {
-	var storageRules []*AlertRule
-	for _, r := range activeRules {
-		if r.MetricStorageThreshold > 0 && r.matchesContainer("system") {
-			storageRules = append(storageRules, r)
-		}
-	}
-	if len(storageRules) == 0 {
-		return
-	}
-
-	// Get disk usage for root partition.
-	usage, err := diskUsage("/")
-	if err != nil {
-		log.Printf("[Alerts] evaluateStorageMetrics: failed to get disk usage: %v", err)
-		return
-	}
-	diskPercent := usage.UsedPercent // already a percentage 0-100
-
-	// Also check system memory usage as a percentage.
-	vmStat, err := memVirtualMemory()
-	if err != nil {
-		log.Printf("[Alerts] evaluateStorageMetrics: failed to get memory: %v", err)
-		return
-	}
-	memPercent := vmStat.UsedPercent
-
-	for _, rule := range storageRules {
-		if rule.MetricStorageThreshold > 0 && diskPercent > float64(rule.MetricStorageThreshold) {
-			details := fmt.Sprintf("Low Disk Space: %.1f%% used (Threshold: %d%%)",
-				diskPercent, rule.MetricStorageThreshold)
-			am.triggerAlert(rule, "system", "metric_storage", details)
-		}
-		// Also re-evaluate system memory as percent if the rule has MetricMemThreshold.
-		// (System memory rules use ContainerPattern "system" and MetricMemThreshold.)
-		if rule.MetricMemThreshold > 0 && memPercent > float64(rule.MetricMemThreshold) {
-			details := fmt.Sprintf("High System Memory: %.1f%% used (Threshold: %d%%)",
-				memPercent, rule.MetricMemThreshold)
-			am.triggerAlert(rule, "system", "metric_mem", details)
-		}
-	}
-}
-
-// Variables for mocking in tests
-var (
-	diskUsage        = disk.Usage
-	memVirtualMemory = mem.VirtualMemory
-)

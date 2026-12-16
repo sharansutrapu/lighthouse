@@ -2,21 +2,16 @@ package cluster
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v4"
-	"lighthouse/alerts"
-	"lighthouse/db"
 )
 
 // WSConn is the subset of *websocket.Conn methods used by the hub/spoke
@@ -50,17 +45,27 @@ type Hub struct {
 	PendingRequests     map[string]chan RPCResponse
 	PendingRequestNodes map[string]string
 	CommandResults      map[string]CommandResult // container_id -> most recent dispatched command outcome
+
+	reg     *nodeRegistry // what the hub remembers about its nodes; see registry.go
+	regOnce sync.Once
 }
 
 var requestSequence uint64
 
 // NodeStatus is the read-only topology snapshot exposed by the Hub API.
 type NodeStatus struct {
-	ID             string    `json:"id"`
-	Connected      bool      `json:"connected"`
-	LastSeen       time.Time `json:"last_seen"`
-	ContainerCount int       `json:"container_count"`
-	Capabilities   []string  `json:"capabilities"`
+	ID             string            `json:"id"`
+	Connected      bool              `json:"connected"`
+	LastSeen       time.Time         `json:"last_seen"`
+	ContainerCount int               `json:"container_count"`
+	Capabilities   []string          `json:"capabilities"`
+	DisplayName    string            `json:"display_name,omitempty"`
+	Labels         map[string]string `json:"labels"`
+	Maintenance    bool              `json:"maintenance"`
+	Version        string            `json:"version,omitempty"`
+	LastIP         string            `json:"last_ip,omitempty"`
+	AuthMethod     string            `json:"auth_method,omitempty"`
+	Policy         map[string]bool   `json:"policy,omitempty"`
 }
 
 // CommandResult is the outcome of a command dispatched to a Spoke, reported
@@ -93,104 +98,11 @@ var GlobalHub = &Hub{
 	CommandResults:      make(map[string]CommandResult),
 }
 
-// RegisterHubRoutes attaches the WebSocket endpoint
+// RegisterHubRoutes attaches the spoke WebSocket endpoint. hubToken is the
+// legacy shared credential; enrolled per-node tokens are checked against the
+// database (see authenticateSpoke).
 func RegisterHubRoutes(e *echo.Echo, hubToken string) {
-	e.GET("/api/spoke/connect", func(c echo.Context) error {
-		token := strings.TrimSpace(strings.TrimPrefix(c.Request().Header.Get("Authorization"), "Bearer "))
-		if token == "" {
-			// Query authentication remains temporarily supported so a hub can be
-			// upgraded before its spokes during a rolling deployment.
-			token = c.QueryParam("token")
-		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(hubToken)) != 1 {
-			return c.String(http.StatusUnauthorized, "Invalid token")
-		}
-		nodeID := c.QueryParam("node_id")
-		if nodeID == "" {
-			return c.String(http.StatusBadRequest, "node_id required")
-		}
-
-		ws, err := upgraderFunc(c.Response(), c.Request())
-		if err != nil {
-			return err
-		}
-		defer ws.Close()
-
-		GlobalHub.Lock()
-		previousWS := GlobalHub.Spokes[nodeID]
-		var supersededRequests []chan RPCResponse
-		var supersededStreams []WSConn
-		if previousWS != nil && previousWS != ws {
-			supersededStreams = GlobalHub.detachStreamsLocked(nodeID)
-			for requestID, requestNodeID := range GlobalHub.PendingRequestNodes {
-				if requestNodeID == nodeID {
-					supersededRequests = append(supersededRequests, GlobalHub.PendingRequests[requestID])
-					delete(GlobalHub.PendingRequests, requestID)
-					delete(GlobalHub.PendingRequestNodes, requestID)
-				}
-			}
-		}
-		GlobalHub.Spokes[nodeID] = ws
-		GlobalHub.SpokeLastSeen[nodeID] = time.Now()
-		delete(GlobalHub.SpokeCapabilities, nodeID)
-		GlobalHub.Unlock()
-		if previousWS != nil && previousWS != ws {
-			_ = previousWS.Close()
-		}
-		for _, stream := range supersededStreams {
-			_ = stream.Close()
-		}
-		for _, responseChan := range supersededRequests {
-			select {
-			case responseChan <- RPCResponse{Error: "spoke reconnected"}:
-			default:
-			}
-		}
-
-		log.Printf("[Hub] Spoke %s connected", nodeID)
-
-		for {
-			_, msg, err := ws.ReadMessage()
-			if err != nil {
-				log.Printf("[Hub] Spoke %s disconnected: %v", nodeID, err)
-				var pending []chan RPCResponse
-				var streams []WSConn
-				GlobalHub.Lock()
-				if GlobalHub.Spokes[nodeID] == ws {
-					streams = GlobalHub.detachStreamsLocked(nodeID)
-					delete(GlobalHub.Spokes, nodeID)
-					delete(GlobalHub.SpokeContainers, nodeID)
-					GlobalHub.SpokeLastSeen[nodeID] = time.Now()
-					for requestID, requestNodeID := range GlobalHub.PendingRequestNodes {
-						if requestNodeID == nodeID {
-							pending = append(pending, GlobalHub.PendingRequests[requestID])
-							delete(GlobalHub.PendingRequests, requestID)
-							delete(GlobalHub.PendingRequestNodes, requestID)
-						}
-					}
-				}
-				GlobalHub.Unlock()
-				for _, stream := range streams {
-					_ = stream.Close()
-				}
-				for _, responseChan := range pending {
-					select {
-					case responseChan <- RPCResponse{Error: "spoke disconnected"}:
-					default:
-					}
-				}
-				break
-			}
-			GlobalHub.RLock()
-			current := GlobalHub.Spokes[nodeID]
-			GlobalHub.RUnlock()
-			if current != ws {
-				break
-			}
-			handleSpokeMessage(nodeID, msg)
-		}
-		return nil
-	})
+	e.GET("/api/spoke/connect", spokeConnectHandler(hubToken))
 }
 
 // handleSpokeMessage processes multiplexed data from Spokes
@@ -200,189 +112,93 @@ func handleSpokeMessage(nodeID string, msg []byte) {
 		ContainerID string          `json:"container_id,omitempty"`
 		ExecID      string          `json:"exec_id,omitempty"`
 		RequestID   string          `json:"request_id,omitempty"`
+		Hash        string          `json:"hash,omitempty"`
 		Data        json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(msg, &payload); err != nil {
 		return
 	}
 
-	GlobalHub.Lock()
-	GlobalHub.SpokeLastSeen[nodeID] = time.Now()
-	GlobalHub.Unlock()
+	touchSpoke(nodeID)
 
 	switch payload.Type {
 	case "capabilities":
-		var announcement struct {
-			Capabilities []string `json:"capabilities"`
-		}
-		if err := json.Unmarshal(payload.Data, &announcement); err != nil {
-			return
-		}
-		capabilities := make(map[string]bool, len(announcement.Capabilities))
-		for _, capability := range announcement.Capabilities {
-			if capability != "" {
-				capabilities[capability] = true
-			}
-		}
-		GlobalHub.Lock()
-		GlobalHub.SpokeCapabilities[nodeID] = capabilities
-		GlobalHub.Unlock()
-
+		handleCapabilities(nodeID, payload.Data)
 	case "containers":
-		var containers []map[string]interface{}
-		if err := json.Unmarshal(payload.Data, &containers); err != nil {
-			return
-		}
-		GlobalHub.Lock()
-		GlobalHub.SpokeContainers[nodeID] = containers
-		GlobalHub.Unlock()
-
+		handleInventory(nodeID, payload.Data, payload.Hash)
+	case "containers_unchanged":
+		handleInventoryUnchanged(nodeID, payload.Data)
 	case "stat", "container_stat":
-		var stat db.Stat
-		if err := json.Unmarshal(payload.Data, &stat); err != nil || string(payload.Data) == "null" {
-			return
-		}
-		stat.ID = 0
-		stat.NodeID = nodeID
-		if err := db.GormDB.Create(&stat).Error; err != nil {
-			log.Printf("[Hub] Failed to save container metrics from %s: %v", nodeID, err)
-		}
-
+		handleContainerStat(nodeID, payload.Data)
+	case "live_stats":
+		handleLiveStats(nodeID, payload.Data)
 	case "system_stat":
-		var stat db.SystemStat
-		if err := json.Unmarshal(payload.Data, &stat); err != nil || string(payload.Data) == "null" {
-			return
-		}
-		stat.ID = 0
-		stat.NodeID = nodeID
-		if err := db.GormDB.Create(&stat).Error; err != nil {
-			log.Printf("[Hub] Failed to save system metrics from %s: %v", nodeID, err)
-		}
-
+		handleSystemStat(nodeID, payload.Data)
 	case "scan_result":
-		var result struct {
-			ContainerID   string          `json:"container_id"`
-			ContainerName string          `json:"container_name"`
-			Image         string          `json:"image"`
-			Result        json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(payload.Data, &result); err != nil || result.Image == "" {
-			return
-		}
-		db.GormDB.Create(&db.ImageScanResult{Image: result.Image, Result: string(result.Result)})
-		if alerts.Global != nil && strings.Contains(string(result.Result), `"Severity":"CRITICAL"`) {
-			alerts.Global.TriggerContainerEvent("vulnerability_found", result.ContainerName, "CRITICAL vulnerabilities found during remote scan of image: "+result.Image)
-		}
-
+		handleScanResult(nodeID, payload.Data)
+	case "audit":
+		handleSpokeAudit(nodeID, payload.Data)
 	case "exec_output", "exec_error", "exec_end":
-		var output struct {
-			ExecID string `json:"exec_id"`
-			Data   string `json:"data,omitempty"`
-			Error  string `json:"error,omitempty"`
-		}
-		if err := json.Unmarshal(payload.Data, &output); err != nil {
-			return
-		}
-		if output.ExecID == "" {
-			output.ExecID = payload.ExecID
-		}
-		GlobalHub.RLock()
-		uiWs, ok := GlobalHub.ExecStreams[output.ExecID]
-		owner := GlobalHub.ExecStreamNodes[output.ExecID]
-		GlobalHub.RUnlock()
-		if !ok || (owner != "" && owner != nodeID) {
-			return
-		}
-		if payload.Type == "exec_output" {
-			_ = uiWs.WriteMessage(websocket.TextMessage, []byte(output.Data))
-		} else if payload.Type == "exec_error" {
-			_ = uiWs.WriteMessage(websocket.TextMessage, []byte("\r\n[LightHouse] "+output.Error+"\r\n"))
-		} else {
-			_ = uiWs.Close()
-			UnregisterExecStream(output.ExecID)
-		}
-
+		handleExecMessage(nodeID, payload.Type, payload.ExecID, payload.Data)
 	case "log_output", "log_error", "log_end":
-		var output struct {
-			StreamID string `json:"stream_id"`
-			Data     string `json:"data"`
-			Error    string `json:"error,omitempty"`
-		}
-		if err := json.Unmarshal(payload.Data, &output); err != nil || output.StreamID == "" {
-			return
-		}
-		GlobalHub.RLock()
-		uiWs, ok := GlobalHub.LogStreams[output.StreamID]
-		owner := GlobalHub.LogStreamNodes[output.StreamID]
-		GlobalHub.RUnlock()
-		if !ok || (owner != "" && owner != nodeID) {
-			return
-		}
-		if payload.Type == "log_output" {
-			_ = uiWs.WriteMessage(websocket.TextMessage, []byte(output.Data))
-		} else if payload.Type == "log_error" {
-			_ = uiWs.WriteMessage(websocket.TextMessage, []byte("\r\n[LightHouse] "+output.Error+"\r\n"))
-		} else {
-			_ = uiWs.Close()
-			UnregisterLogStream(output.StreamID)
-		}
-
+		handleLogMessage(nodeID, payload.Type, payload.Data)
 	case "response":
-		var response RPCResponse
-		if err := json.Unmarshal(payload.Data, &response); err != nil {
-			return
-		}
-		if response.RequestID == "" {
-			response.RequestID = payload.RequestID
-		}
-		GlobalHub.RLock()
-		responseChan := GlobalHub.PendingRequests[response.RequestID]
-		requestNodeID := GlobalHub.PendingRequestNodes[response.RequestID]
-		GlobalHub.RUnlock()
-		if responseChan != nil && requestNodeID == nodeID {
-			select {
-			case responseChan <- response:
-			default:
-			}
-		}
-
+		handleResponse(nodeID, payload.RequestID, payload.Data)
 	case "command_result":
-		var result struct {
-			Action      string `json:"action"`
-			ContainerID string `json:"container_id"`
-			Status      string `json:"status"`
-			Error       string `json:"error,omitempty"`
-		}
-		if err := json.Unmarshal(payload.Data, &result); err != nil {
-			return
-		}
-		if result.Status == "failed" {
-			log.Printf("[Hub] Spoke %s reported command %q failed for container %s: %s", nodeID, result.Action, result.ContainerID, result.Error)
-			if alerts.Global != nil {
-				alerts.Global.TriggerSystemAlert("spoke_command_failed", fmt.Sprintf("Spoke %s: %s on container %s failed: %s", nodeID, result.Action, result.ContainerID, result.Error))
-			}
-		}
-		GlobalHub.Lock()
-		GlobalHub.CommandResults[result.ContainerID] = CommandResult{Action: result.Action, Status: result.Status, Error: result.Error}
-		GlobalHub.Unlock()
+		handleCommandResult(nodeID, payload.Data)
 	}
 }
 
-// SnapshotSpokes returns a stable, sorted copy of the Hub's known spoke state.
+// touchSpoke records that a message just arrived from a spoke. The deferred
+// unlock keeps a crash in here from leaving the hub locked.
+func touchSpoke(nodeID string) {
+	GlobalHub.Lock()
+	defer GlobalHub.Unlock()
+	GlobalHub.SpokeLastSeen[nodeID] = time.Now()
+}
+
+// SnapshotSpokes returns a stable, sorted copy of the Hub's known spoke state:
+// every node seen by this process plus every node remembered by the registry,
+// so a node that is offline (or the whole fleet after a hub restart) still
+// appears with its last-seen time.
 func SnapshotSpokes() []NodeStatus {
+	known := KnownNodes()
+
 	GlobalHub.RLock()
 	defer GlobalHub.RUnlock()
 
-	nodes := make([]NodeStatus, 0, len(GlobalHub.SpokeLastSeen))
-	for nodeID, lastSeen := range GlobalHub.SpokeLastSeen {
+	registered := make(map[string]NodeInfo, len(known))
+	for _, info := range known {
+		registered[info.ID] = info
+	}
+	nodes := make([]NodeStatus, 0, len(GlobalHub.SpokeLastSeen)+len(known))
+	add := func(nodeID string, lastSeen time.Time) {
 		_, connected := GlobalHub.Spokes[nodeID]
+		info := registered[nodeID]
+		delete(registered, nodeID)
+		if info.Labels == nil {
+			info.Labels = map[string]string{}
+		}
 		nodes = append(nodes, NodeStatus{
 			ID:             nodeID,
 			Connected:      connected,
 			LastSeen:       lastSeen,
 			ContainerCount: len(GlobalHub.SpokeContainers[nodeID]),
 			Capabilities:   spokeCapabilitiesLocked(nodeID),
+			DisplayName:    info.DisplayName,
+			Labels:         info.Labels,
+			Maintenance:    info.Maintenance,
+			Version:        info.Version,
+			LastIP:         info.LastIP,
+			AuthMethod:     info.AuthMethod,
+			Policy:         info.Policy,
 		})
+	}
+	for nodeID, lastSeen := range GlobalHub.SpokeLastSeen {
+		add(nodeID, lastSeen)
+	}
+	for nodeID, info := range registered {
+		add(nodeID, info.LastSeenAt)
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 	return nodes
@@ -420,63 +236,40 @@ func SpokeSupports(nodeID, capability string) bool {
 	return false
 }
 
-// FindSpokeContainer resolves a full or short Docker container ID to its
-// connected spoke and returns the fields required for authorization.
-func FindSpokeContainer(containerID string) (nodeID, name, image string, found bool) {
-	GlobalHub.RLock()
-	defer GlobalHub.RUnlock()
-	for currentNodeID, containers := range GlobalHub.SpokeContainers {
-		for _, container := range containers {
-			id, _ := container["ID"].(string)
-			if id == "" {
-				id, _ = container["Id"].(string)
-			}
-			if id == "" {
-				continue
-			}
-			if id != containerID && !strings.HasPrefix(id, containerID) && !strings.HasPrefix(containerID, id) {
-				continue
-			}
-			name = id
-			if names, ok := container["Names"].([]interface{}); ok && len(names) > 0 {
-				name, _ = names[0].(string)
-			}
-			name = strings.TrimPrefix(name, "/")
-			image, _ = container["Image"].(string)
-			return currentNodeID, name, image, true
-		}
-	}
-	return "", "", "", false
-}
-
-// RegisterLogStream binds a browser WebSocket to one remote stream ID.
+// RegisterLogStream binds a browser WebSocket to one remote stream ID. The
+// connection is wrapped in a bounded writer so a slow browser cannot stall the
+// spoke's read loop (see streamSink).
 func RegisterLogStream(streamID string, ws WSConn) {
 	GlobalHub.Lock()
-	GlobalHub.LogStreams[streamID] = ws
+	GlobalHub.LogStreams[streamID] = wrapSink(ws)
 	GlobalHub.Unlock()
 }
 
 // RegisterExecStream binds a browser terminal WebSocket to one remote exec ID.
 func RegisterExecStream(execID string, ws WSConn) {
 	GlobalHub.Lock()
-	GlobalHub.ExecStreams[execID] = ws
+	GlobalHub.ExecStreams[execID] = wrapSink(ws)
 	GlobalHub.Unlock()
 }
 
 // UnregisterExecStream releases a browser terminal binding.
 func UnregisterExecStream(execID string) {
 	GlobalHub.Lock()
+	stream := GlobalHub.ExecStreams[execID]
 	delete(GlobalHub.ExecStreams, execID)
 	delete(GlobalHub.ExecStreamNodes, execID)
 	GlobalHub.Unlock()
+	releaseStream(stream)
 }
 
 // UnregisterLogStream releases a browser WebSocket binding.
 func UnregisterLogStream(streamID string) {
 	GlobalHub.Lock()
+	stream := GlobalHub.LogStreams[streamID]
 	delete(GlobalHub.LogStreams, streamID)
 	delete(GlobalHub.LogStreamNodes, streamID)
 	GlobalHub.Unlock()
+	releaseStream(stream)
 }
 
 func (hub *Hub) detachStreamsLocked(nodeID string) []WSConn {
@@ -581,6 +374,17 @@ func SendLogStop(nodeID, streamID string) error {
 	return writeToSpoke(nodeID, map[string]string{
 		"type":      "log_stop",
 		"stream_id": streamID,
+	})
+}
+
+// SendStatsStart asks a spoke to relay Docker's live stats for one container.
+// Samples arrive as newline-delimited JSON on the stream, exactly like log
+// output, and the stream is stopped with SendLogStop.
+func SendStatsStart(nodeID, streamID, containerID string) error {
+	return sendStreamStart(nodeID, streamID, false, map[string]string{
+		"type":         "stats_start",
+		"stream_id":    streamID,
+		"container_id": containerID,
 	})
 }
 

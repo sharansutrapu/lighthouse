@@ -77,6 +77,7 @@ func processProjects() {
 		if err != nil {
 			log.Printf("[GitOps] Project %s sync failed: %v", p.Name, err)
 			alerts.Global.TriggerSystemAlert("gitops_failed", fmt.Sprintf("GitOps Project %s sync failed: %v", p.Name, err))
+			alerts.Global.TriggerContainerEvent("deployment_failed", p.Name, fmt.Sprintf("GitOps project %s failed to deploy: %v", p.Name, err))
 		}
 	}
 }
@@ -131,16 +132,13 @@ func processProject(p db.GitProject) error {
 		if p.AuthToken != "" {
 			// Use GIT_ASKPASS to inject credentials without embedding the
 			// token in the URL, which would expose it in git output / logs.
-			// We write a tiny helper script that echoes the token as the
-			// password; git calls it when credentials are required.
-			askPassScript := filepath.Join(workDir, "git-askpass.sh")
-			askPassContent := "#!/bin/sh\nexec printf '%s\\n' \"$GIT_AUTH_TOKEN\"\n"
-			if err := os.WriteFile(askPassScript, []byte(askPassContent), 0700); err == nil {
-				defer os.Remove(askPassScript)
+			if askPass, cleanupAskPass, err := writeAskPassHelper(); err == nil {
+				defer cleanupAskPass()
 				env = append(env,
-					"GIT_ASKPASS="+askPassScript,
+					"GIT_ASKPASS="+askPass,
 					"GIT_AUTH_TOKEN="+p.AuthToken,
 					"GIT_USERNAME=oauth2",
+					"GIT_TERMINAL_PROMPT=0",
 				)
 			}
 		}

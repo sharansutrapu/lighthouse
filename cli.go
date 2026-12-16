@@ -38,6 +38,24 @@ func dispatchCLI(args []string) (exit bool, exitCode int) {
 			return true, 1
 		}
 		return true, 0
+	case "secrets":
+		if err := runSecretsCLI(args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "lighthouse secrets: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+	case "restore":
+		if err := runRestoreCLI(args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "lighthouse restore: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+	case "reset-mfa":
+		if err := runResetMFACLI(args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "lighthouse reset-mfa: %v\n", err)
+			return true, 1
+		}
+		return true, 0
 	case "version", "-v", "--version":
 		printVersion()
 		return true, 0
@@ -152,6 +170,24 @@ Environment variables configure auth, permissions, and ports. See README.md.`)
 Reset a user password in the SQLite database. Invalidates existing sessions.
 Requires DB_PATH to point at the on-disk database (not :memory:).`)
 			return
+		case "secrets":
+			fmt.Println(secretsUsage + `
+
+The master key comes from LIGHTHOUSE_MASTER_KEY (64 hex characters or base64 of 32 bytes),
+else the key file MASTER_KEY_FILE, else master.key beside the database (created on first start).
+LIGHTHOUSE_MASTER_KEY_PREVIOUS lists older keys that must stay readable.`)
+			return
+		case "restore":
+			fmt.Println(restoreUsage)
+			return
+		case "reset-mfa":
+			fmt.Println(`lighthouse reset-mfa <username>
+
+Remove a user's two-factor authentication (authenticator and recovery codes),
+sign them out everywhere and clear any sign-in lockout. Use it when the
+authenticator and the recovery codes are lost and no administrator can reset it.
+Requires DB_PATH to point at the on-disk database (not :memory:).`)
+			return
 		}
 	}
 
@@ -163,6 +199,9 @@ Usage:
 Commands:
   server          Run full dashboard with embedded web UI (default)
   reset-password  Reset a user password in SQLite
+  secrets         Inspect, migrate, rotate or export the key that encrypts stored secrets
+  restore         Verify a backup and stage it to replace the database at the next start
+  reset-mfa       Remove a user's two-factor authentication
   config          Print effective non-secret configuration
   version         Print version
   help            Show this help
@@ -171,6 +210,9 @@ Examples:
   lighthouse
   lighthouse server
   lighthouse reset-password admin 'NewSecurePass1'
+  lighthouse secrets status
+  lighthouse restore latest --dry-run
+  lighthouse reset-mfa admin
   lighthouse config
 
 Install globally:
@@ -179,6 +221,7 @@ Install globally:
 
 Docker:
   docker exec lighthouse lighthouse reset-password admin 'NewSecurePass1'
+  docker exec lighthouse lighthouse reset-mfa admin
 `)
 }
 

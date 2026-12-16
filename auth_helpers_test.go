@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,23 +16,91 @@ import (
 )
 
 func TestInitSecretKey(t *testing.T) {
-	// Test empty env
-	os.Setenv("SECRET_KEY", "")
+	t.Setenv("DB_PATH", ":memory:") // never persist from unit tests
+	t.Setenv("SECRET_KEY_FILE", "")
+
+	// Unset: a random in-memory key, never the published placeholder, stable per process.
+	t.Setenv("SECRET_KEY", "")
 	initSecretKey()
-	if string(SECRET_KEY) != defaultSecretKey {
-		t.Errorf("Expected %s, got %s", defaultSecretKey, SECRET_KEY)
+	first := string(SECRET_KEY)
+	if first == defaultSecretKey || len(first) < minSecretKeyLen {
+		t.Errorf("expected a random key of at least %d characters, got %q", minSecretKeyLen, first)
+	}
+	initSecretKey()
+	if string(SECRET_KEY) != first {
+		t.Errorf("repeated initialisation must keep the same key")
 	}
 
-	// Test set env
-	os.Setenv("SECRET_KEY", "mysecret")
+	// Well-known placeholders are ignored.
+	for _, placeholder := range []string{defaultSecretKey, "generate-a-secure-random-string", "CHANGE-ME"} {
+		t.Setenv("SECRET_KEY", placeholder)
+		initSecretKey()
+		if string(SECRET_KEY) == placeholder || len(SECRET_KEY) < minSecretKeyLen {
+			t.Errorf("placeholder %q must not be used as the signing key, got %q", placeholder, SECRET_KEY)
+		}
+	}
+
+	// A real key is used as-is.
+	t.Setenv("SECRET_KEY", "mysecret")
 	initSecretKey()
 	if string(SECRET_KEY) != "mysecret" {
 		t.Errorf("Expected mysecret, got %s", SECRET_KEY)
 	}
 
 	// Reset
-	os.Setenv("SECRET_KEY", "")
+	t.Setenv("SECRET_KEY", "")
 	initSecretKey()
+}
+
+func TestInitSecretKey_PersistsGeneratedKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "secret.key")
+	t.Setenv("SECRET_KEY", "")
+	t.Setenv("SECRET_KEY_FILE", path)
+
+	initSecretKey()
+	first := string(SECRET_KEY)
+	if len(first) < minSecretKeyLen || first == defaultSecretKey {
+		t.Fatalf("expected a generated key, got %q", first)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("key file was not written: %v", err)
+	}
+	if strings.TrimSpace(string(data)) != first {
+		t.Errorf("persisted key differs from the active key")
+	}
+
+	// A restart (same file) keeps the same key.
+	SECRET_KEY = nil
+	initSecretKey()
+	if string(SECRET_KEY) != first {
+		t.Errorf("the key must survive a restart")
+	}
+
+	// A corrupt key file is reported rather than overwritten.
+	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateSecretKey(path); err == nil {
+		t.Errorf("a too-short key file must be rejected")
+	}
+	if after, _ := os.ReadFile(path); string(after) != "short" {
+		t.Errorf("an existing key file must never be overwritten")
+	}
+}
+
+func TestGeneratePassword(t *testing.T) {
+	a, err := generatePassword(20)
+	if err != nil || len(a) != 20 {
+		t.Fatalf("unexpected result %q, %v", a, err)
+	}
+	b, _ := generatePassword(20)
+	if a == b {
+		t.Errorf("two generated passwords must differ")
+	}
+	if strings.ContainsAny(a, "0OIl1") {
+		t.Errorf("look-alike characters must be excluded: %q", a)
+	}
 }
 
 func TestSystemHealthAccessUsesCurrentDatabasePermissions(t *testing.T) {
@@ -804,6 +873,44 @@ func TestStaffHasContainerActionPermission(t *testing.T) {
 	}
 	if can {
 		t.Errorf("expected false for invalid action")
+	}
+}
+
+// A permission granted through the user's team must count, matching how the
+// UI and every other permission check treat teams.
+func TestStaffHasContainerActionPermission_TeamInherited(t *testing.T) {
+	setupAuthTestDB(t)
+	defer teardownAuthTestDB()
+
+	team := db.Team{Name: "ops", CanRestart: true}
+	if err := db.GormDB.Create(&team).Error; err != nil {
+		t.Fatal(err)
+	}
+	teamID := team.ID
+	member := db.User{Username: "member", Email: "member@example.com", IsActive: true, TeamID: &teamID}
+	loner := db.User{Username: "loner", Email: "loner@example.com", IsActive: true}
+	for _, u := range []*db.User{&member, &loner} {
+		if err := db.GormDB.Create(u).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		user   db.User
+		action string
+		want   bool
+	}{
+		{member, "restart", true},
+		{member, "stop", false},
+		{loner, "restart", false},
+	} {
+		got, err := staffHasContainerActionPermission(tc.action, int(tc.user.ID))
+		if err != nil {
+			t.Fatalf("%s/%s: %v", tc.user.Username, tc.action, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s/%s = %v, want %v", tc.user.Username, tc.action, got, tc.want)
+		}
 	}
 }
 

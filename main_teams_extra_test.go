@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -115,13 +116,14 @@ func TestHandlePUTTeamsId_RoleTemplateBranches(t *testing.T) {
 	})
 }
 
-func TestHandleGETTeams_MasksWebhookURLs(t *testing.T) {
+func TestHandleGETTeams_NeverReturnsWebhookURLs(t *testing.T) {
 	assert.NoError(t, db.InitDB(":memory:"))
 	db.GormDB.Create(&db.Team{
 		Name: "team-with-hooks", SlackWebhookUrl: "https://hooks.slack.com/real",
 		MSTeamsWebhookUrl: "https://real.webhook.office.com", GChatWebhookUrl: "https://chat.googleapis.com/real",
 		GenericWebhookUrl: "https://api.real.com/hook",
 	})
+	db.GormDB.Create(&db.Team{Name: "team-without-hooks"})
 
 	e := echo.New()
 	req := httptest.NewRequest(http.MethodGet, "/teams", nil)
@@ -136,7 +138,19 @@ func TestHandleGETTeams_MasksWebhookURLs(t *testing.T) {
 	assert.NotContains(t, body, "real.webhook.office.com")
 	assert.NotContains(t, body, "chat.googleapis.com/real")
 	assert.NotContains(t, body, "api.real.com/hook")
-	assert.Contains(t, body, "********")
+	assert.NotContains(t, body, "********", "the mask round trip is gone")
+
+	var teams []map[string]interface{}
+	assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &teams))
+	byName := map[string]map[string]interface{}{}
+	for _, tm := range teams {
+		byName[tm["name"].(string)] = tm
+	}
+	for _, field := range []string{"slack_webhook_url", "msteams_webhook_url", "gchat_webhook_url", "generic_webhook_url"} {
+		assert.Equal(t, "", byName["team-with-hooks"][field], "the old field stays, empty, for compatibility")
+		assert.Equal(t, true, byName["team-with-hooks"]["has_"+field])
+		assert.Equal(t, false, byName["team-without-hooks"]["has_"+field])
+	}
 }
 
 func TestHandlePUTTeamsId_MaskedWebhooksArePreserved(t *testing.T) {

@@ -237,6 +237,19 @@
         </router-link>
 
         <router-link
+          v-for="item in featureNavMain"
+          :key="item.key"
+          :to="item.to"
+          class="nav-link"
+          :class="{ active: isFeatureActive(item) }"
+          :data-tooltip="isSidebarCollapsed ? item.label : null"
+        >
+          <AppIcon :name="item.icon || ''" :elements="item.elements || null" />
+          {{ item.label }}
+          <span v-if="featureBadge(item)" class="nav-badge">{{ featureBadge(item) }}</span>
+        </router-link>
+
+        <router-link
           v-if="sharedState.currentUser?.is_admin"
           to="/health"
           class="nav-link"
@@ -266,6 +279,18 @@
             <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
           </svg>
           Control Center
+        </router-link>
+        <router-link
+          v-for="item in featureNavAdmin"
+          :key="item.key"
+          :to="item.to"
+          class="nav-link"
+          :class="{ active: isFeatureActive(item) }"
+          :data-tooltip="isSidebarCollapsed ? item.label : null"
+        >
+          <AppIcon :name="item.icon || ''" :elements="item.elements || null" />
+          {{ item.label }}
+          <span v-if="featureBadge(item)" class="nav-badge">{{ featureBadge(item) }}</span>
         </router-link>
         <div
           class="menu-divider"
@@ -593,9 +618,25 @@ import { secureStorage } from "../utils/storage";
 import { createAuthenticatedWebSocket } from "../utils/wsAuth";
 import { apiFetch, apiStatus } from "../utils/apiFetch";
 import McpConfigModal from "./McpConfigModal.vue";
+import AppIcon from "./AppIcon.vue";
+import { featureNav } from "../features/registry";
+import { visibleNav, isActive as isNavItemActive } from "../features/nav";
 
 const route = useRoute();
 const router = useRouter();
+
+// Sidebar entries contributed by feature modules (src/features/*), filtered by
+// each entry's own visibility predicate.
+const featureNavMain = computed(() => visibleNav(featureNav, "main", sharedState.currentUser, sharedState));
+const featureNavAdmin = computed(() => visibleNav(featureNav, "admin", sharedState.currentUser, sharedState));
+const isFeatureActive = (item) => isNavItemActive(item, route.path);
+const featureBadge = (item) => {
+  try {
+    return typeof item.badge === "function" ? item.badge(sharedState) || null : null;
+  } catch {
+    return null;
+  }
+};
 const showUserMenu = ref(false);
 const isMobileMenuOpen = ref(false);
 const isMobileSearchOpen = ref(false);

@@ -27,6 +27,16 @@
           Alert History
           <span class="tab-count" v-if="history.length">{{ history.length }}</span>
         </button>
+        <!-- Tabs contributed by features through the "alerts-tab" slot (incidents, silences, channels) -->
+        <button
+          v-for="t in extraTabs"
+          :key="t.key"
+          class="tab-btn"
+          :class="{ active: activeTab === t.tab.id }"
+          @click="activeTab = t.tab.id"
+        >
+          {{ t.tab.label }}
+        </button>
       </div>
 
       <div class="toolbar-right">
@@ -137,17 +147,14 @@
                     </svg>
                     <code>{{ rule.log_pattern }}</code>
                   </div>
-                  <div v-if="rule.metric_cpu_threshold > 0" class="crit-chip warning">
-                    <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="3">
+                  <div v-for="chip in metricChips(rule)" :key="chip.key" class="crit-chip warning">
+                    <svg v-if="chip.key === 'cpu'" viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="3">
                       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
                     </svg>
-                    <code>CPU &gt; {{ rule.metric_cpu_threshold }}%</code>
-                  </div>
-                  <div v-if="rule.metric_mem_threshold > 0" class="crit-chip warning">
-                    <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="3">
+                    <svg v-else-if="chip.key === 'mem'" viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="3">
                       <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
                     </svg>
-                    <code>Mem &gt; {{ rule.metric_mem_threshold }}MB</code>
+                    <code>{{ chip.text }}</code>
                   </div>
                 </div>
               </td>
@@ -227,17 +234,18 @@
               </td>
               <td>
                 <code class="resource-code">{{ entry.container_name }}</code>
+                <span v-if="isHubMode && entry.node_id" class="node-chip" :title="`Node ${entry.node_id}`">{{ entry.node_id }}</span>
               </td>
               <td>
                 <span :class="['alert-type-badge', entry.alert_type]">
                   <span class="type-dot"/>
-                  {{ entry.alert_type === 'event' ? '⚡ Crash Event' : '📄 Log Match' }}
+                  {{ alertTypeLabel(entry.alert_type) }}
                 </span>
               </td>
               <td>
                 <div class="delivery-status">
                   <span class="delivery-channel" v-if="entry.delivery_channel">{{ entry.delivery_channel }}</span>
-                  <span class="delivery-msg" :title="entry.delivery_status">{{ entry.delivery_status || 'Pending' }}</span>
+                  <span class="delivery-msg" :class="{ suppressed: isSuppressed(entry) }" :title="entry.delivery_status">{{ entry.delivery_status || 'Pending' }}</span>
                 </div>
               </td>
               <td class="message-cell">
@@ -273,6 +281,11 @@
         </table>
       </div>
     </div>
+
+    <!-- ── Tabs contributed by features (slot "alerts-tab": incidents, silences, channels) ── -->
+    <template v-for="t in extraTabs" :key="t.key">
+      <component :is="t.component" v-if="activeTab === t.tab.id" />
+    </template>
 
     <!-- ────────────────────────────────────────────────────────────────────── -->
     <!-- View Details Modal                                                     -->
@@ -363,6 +376,7 @@
                       class="premium-input mono"
                       placeholder="^nginx-.*$  or  .*  for all containers"
                     />
+                    <span class="field-hint">Use <code>system</code> to watch the host itself (CPU, memory, disk) instead of containers.</span>
                   </div>
                 </section>
 
@@ -409,6 +423,15 @@
                         <strong>🛑 Container Stop</strong>
                         <span>Container stopped normally</span>
                       </label>
+                    </div>
+
+                    <div v-if="form.events.die" class="input-group" style="margin-bottom: 1rem;">
+                      <label class="label-caps" for="rule-exit-filter">When a container dies</label>
+                      <select id="rule-exit-filter" v-model="form.exit_code_filter" class="premium-input">
+                        <option value="any">Alert on every exit</option>
+                        <option value="nonzero">Only crashes: exit code other than 0, and not after a stop or kill request</option>
+                      </select>
+                      <span class="field-hint">Docker also reports “die” for clean exits and deliberate stops; “only crashes” ignores those.</span>
                     </div>
 
                     <label class="label-caps">System, Security & Delivery Triggers</label>
@@ -458,6 +481,11 @@
                         <strong>⚠️ Backup Failed</strong>
                         <span>Automated backup failed</span>
                       </label>
+                      <label class="choice-chip" :class="{ 'critical active': form.events.node_offline }">
+                        <input type="checkbox" v-model="form.events.node_offline" style="display:none"/>
+                        <strong>🔌 Node Offline</strong>
+                        <span>Hub: a node stayed disconnected</span>
+                      </label>
                     </div>
                   </div>
 
@@ -492,19 +520,54 @@
                       />
                     </div>
                     <div class="input-group">
-                      <label class="label-caps">
-                        Memory Threshold (MB)
-                        <span class="label-hint">(0 to disable)</span>
+                      <label class="label-caps" for="rule-storage-threshold">
+                        Disk Usage Threshold (%)
+                        <span class="label-hint">(host rules, 0 to disable)</span>
                       </label>
                       <input
-                        v-model.number="form.metric_mem_threshold"
+                        id="rule-storage-threshold"
+                        v-model.number="form.metric_storage_threshold"
                         type="number"
                         min="0"
+                        max="100"
                         class="premium-input"
-                        placeholder="e.g. 512"
+                        placeholder="e.g. 90"
                       />
                     </div>
+                    <div class="input-group span-all">
+                      <label class="label-caps" for="rule-mem-threshold">
+                        Memory Threshold
+                        <span class="label-hint">(0 to disable)</span>
+                      </label>
+                      <div class="threshold-row">
+                        <input
+                          id="rule-mem-threshold"
+                          v-model.number="form.metric_mem_threshold"
+                          type="number"
+                          min="0"
+                          class="premium-input"
+                          :placeholder="form.metric_mem_unit === 'mb' ? 'e.g. 512' : 'e.g. 85'"
+                        />
+                        <select
+                          v-model="form.metric_mem_unit"
+                          class="premium-input unit-select"
+                          aria-label="Memory threshold unit"
+                          @change="memUnitTouched = true"
+                        >
+                          <option v-for="u in MEM_UNITS" :key="u.value" :value="u.value">{{ u.label }}</option>
+                        </select>
+                      </div>
+                      <span class="field-hint">{{ memUnitHint }}</span>
+                    </div>
                   </div>
+                  <p class="field-hint">
+                    Disk usage is only checked for rules whose container pattern is <code>system</code>, on the node LightHouse
+                    runs on. On a hub, metric rules also cover containers on connected nodes (CPU, and memory in MB). Memory in
+                    % of the limit and disk usage are only checked on the hub itself, because nodes do not report them. Crashes
+                    and health changes on a node are read from its container list every few seconds: a container that crashes
+                    and restarts between two reports is missed, and a deliberate stop can only be told from a crash by its exit
+                    code. “Node Offline” fires once a node has been disconnected for about 90 seconds.
+                  </p>
                 </section>
 
                 <!-- Section 3: Destinations -->
@@ -542,7 +605,21 @@
                       <span class="check-dot" :class="{ on: form.enable_email }"/>
                       Email
                     </label>
+                    <label
+                      v-for="c in NEW_CHANNEL_FLAGS"
+                      :key="c.flag"
+                      class="check-pill focusable"
+                      :class="{ active: form[c.flag] }"
+                    >
+                      <input type="checkbox" v-model="form[c.flag]" class="pill-input"/>
+                      <span class="check-dot" :class="{ on: form[c.flag] }"/>
+                      {{ c.label }}
+                    </label>
                   </div>
+                  <p class="field-hint">
+                    Webhooks and email use the destinations under Settings. ntfy, Telegram, Discord and Pushover are set up
+                    in the Channels tab, where each can be tested.
+                  </p>
 
                 </section>
 
@@ -677,6 +754,16 @@
                 <span class="check-dot" :class="{ on: bulkForm.enable_email }"/>
                 Email
               </label>
+              <label
+                v-for="c in NEW_CHANNEL_FLAGS"
+                :key="c.flag"
+                class="check-pill focusable"
+                :class="{ active: bulkForm[c.flag] }"
+              >
+                <input type="checkbox" v-model="bulkForm[c.flag]" class="pill-input"/>
+                <span class="check-dot" :class="{ on: bulkForm[c.flag] }"/>
+                {{ c.label }}
+              </label>
             </div>
 
             <div class="modal-actions" style="margin-top: 2rem">
@@ -734,6 +821,8 @@
                   <span style="font-size: 0.85rem; color: #a1a1aa;">Channel: {{ viewDetailsEntry.delivery_channel || 'None' }}</span>
                 </div>
               </div>
+              <!-- Slot "alert-history-detail": node, deliveries per destination and the silence shortcut -->
+              <FeatureSlot name="alert-history-detail" :context="{ entry: viewDetailsEntry }" />
             </div>
             <div class="modal-card-footer">
               <button @click="showDetailsModal = false" class="btn-primary" style="margin-left: auto;">Close</button>
@@ -751,10 +840,27 @@
 // (die/oom/restart/etc.) and/or log-line patterns, then route notifications
 // to Slack/Teams/Google Chat/generic webhook/email, with per-rule cooldown
 // throttling. Also supports bulk channel updates across multiple rules.
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { apiFetch } from '../utils/apiFetch';
 import { secureStorage } from '../utils/storage';
-import { showToast } from '../utils/sharedState';
+import { showToast, sharedState } from '../utils/sharedState';
+import FeatureSlot from '../features/FeatureSlot.vue';
+import { featureSlots } from '../features/registry';
+import { visibleSlots } from '../features/nav';
+import {
+  MEM_UNITS,
+  NEW_CHANNEL_FLAGS,
+  alertTypeLabel,
+  anyChannelEnabled,
+  extraEventTokens,
+  isSuppressed,
+  isSystemPattern,
+  joinEventTypes,
+  memUnitOf,
+  metricChips,
+  ruleFormFields,
+  validateRuleExtras,
+} from '../features/alerting/helpers';
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
@@ -767,6 +873,10 @@ const authHeaders = () => ({
 // ── State ─────────────────────────────────────────────────────────────────────
 
 const activeTab   = ref('rules');
+// Tabs other features add next to Rules and History (slot "alerts-tab").
+const extraTabs = computed(() => visibleSlots(featureSlots, 'alerts-tab', sharedState.currentUser, sharedState));
+// The node an alert is about is only worth showing where there is more than one.
+const isHubMode = computed(() => sharedState.deploymentMode === 'hub');
 const loading     = ref(false);
 const saving      = ref(false);
 const rules       = ref([]);
@@ -827,6 +937,10 @@ const bulkForm = ref({
   enable_gchat: false,
   enable_generic_webhook: false,
   enable_email: false,
+  enable_ntfy: false,
+  enable_telegram: false,
+  enable_discord: false,
+  enable_pushover: false,
 });
 
 // toggleSelectAllRules selects/deselects every rule for the bulk-channel-update action.
@@ -858,8 +972,11 @@ const emptyForm = () => ({
     backup_success: false,
     backup_failed: false,
     deployment_failed: false,
-    image_pull_error: false
+    image_pull_error: false,
+    node_offline: false
   },
+  // Event types the editor has no checkbox for; kept so a save never drops them.
+  extra_events: [],
   log_pattern: '',
   cooldown_seconds: 300,
   enable_slack: false,
@@ -867,12 +984,33 @@ const emptyForm = () => ({
   enable_gchat: false,
   enable_generic_webhook: false,
   enable_email: false,
+  enable_ntfy: false,
+  enable_telegram: false,
+  enable_discord: false,
+  enable_pushover: false,
   metric_cpu_threshold: 0,
   metric_mem_threshold: 0,
+  metric_mem_unit: 'mb',
+  metric_storage_threshold: 0,
+  exit_code_filter: 'any',
   enabled: true,
 });
 
 const form = ref(emptyForm());
+
+// A rule for the host ("system") reads memory as a percentage unless the unit
+// was chosen by hand.
+const memUnitTouched = ref(false);
+watch(() => form.value.container_pattern, (pattern) => {
+  if (!memUnitTouched.value) form.value.metric_mem_unit = isSystemPattern(pattern) ? 'percent' : 'mb';
+});
+
+const memUnitHint = computed(() => {
+  if (form.value.metric_mem_unit === 'mb') return 'Memory in use, in megabytes.';
+  return isSystemPattern(form.value.container_pattern)
+    ? 'Percent of the host’s memory.'
+    : 'Percent of the container’s memory limit (the host’s memory when it has none).';
+});
 
 // ── Computed ──────────────────────────────────────────────────────────────────
 
@@ -882,6 +1020,7 @@ const filteredHistory = computed(() => {
   return history.value.filter(h =>
     h.container_name?.toLowerCase().includes(q) ||
     h.rule_name?.toLowerCase().includes(q) ||
+    h.node_id?.toLowerCase().includes(q) ||
     h.details?.toLowerCase().includes(q)
   );
 });
@@ -949,6 +1088,7 @@ const fetchHistory = async () => {
 const openCreateModal = () => {
   editingRule.value = null;
   form.value = emptyForm();
+  memUnitTouched.value = false;
   formError.value = '';
   showModal.value = true;
 };
@@ -983,7 +1123,9 @@ const openEditModal = (rule) => {
       backup_failed: evList.includes('backup_failed'),
       deployment_failed: evList.includes('deployment_failed'),
       image_pull_error: evList.includes('image_pull_error'),
+      node_offline: evList.includes('node_offline'),
     },
+    extra_events: extraEventTokens(rule.event_types, Object.keys(emptyForm().events)),
     log_pattern: rule.log_pattern || '',
     cooldown_seconds: rule.cooldown_seconds ?? 300,
     enable_slack: !!rule.enable_slack,
@@ -991,10 +1133,18 @@ const openEditModal = (rule) => {
     enable_gchat: !!rule.enable_gchat,
     enable_generic_webhook: !!rule.enable_generic_webhook,
     enable_email: !!rule.enable_email,
+    enable_ntfy: !!rule.enable_ntfy,
+    enable_telegram: !!rule.enable_telegram,
+    enable_discord: !!rule.enable_discord,
+    enable_pushover: !!rule.enable_pushover,
     metric_cpu_threshold: rule.metric_cpu_threshold || 0,
     metric_mem_threshold: rule.metric_mem_threshold || 0,
+    metric_mem_unit: memUnitOf(rule),
+    metric_storage_threshold: rule.metric_storage_threshold || 0,
+    exit_code_filter: rule.exit_code_filter === 'nonzero' ? 'nonzero' : 'any',
     enabled: rule.enabled !== false,
   };
+  memUnitTouched.value = true;
   formError.value = '';
   showModal.value = true;
 };
@@ -1002,13 +1152,9 @@ const openEditModal = (rule) => {
 const closeModal = () => { showModal.value = false; };
 
 // Build event_types string from checkboxes
-// buildEventTypes serializes the checked event checkboxes into the
-// comma-separated string the API expects.
-const buildEventTypes = () =>
-  Object.entries(form.value.events)
-    .filter(([, v]) => v)
-    .map(([k]) => k)
-    .join(',');
+// buildEventTypes serializes the checked event checkboxes (and the event types
+// the editor has no checkbox for) into the comma-separated string the API expects.
+const buildEventTypes = () => joinEventTypes(form.value.events, form.value.extra_events);
 
 // validate checks the rule form has a name, pattern, at least one delivery
 // channel, and at least one trigger condition (event or log pattern).
@@ -1019,13 +1165,13 @@ const validate = () => {
   if (form.value.enable_email) {
     // Rely on global alerts_email_address configured in Settings.
   }
-  if (!form.value.enable_slack && !form.value.enable_msteams && !form.value.enable_gchat && !form.value.enable_generic_webhook && !form.value.enable_email) {
+  if (!anyChannelEnabled(form.value)) {
     return 'Select at least one delivery method.';
   }
-  const hasEvent = Object.values(form.value.events).some(Boolean);
+  const hasEvent = Object.values(form.value.events).some(Boolean) || form.value.extra_events.length > 0;
   const hasLog   = !!form.value.log_pattern.trim();
   if (!hasEvent && !hasLog) return 'Select at least one Docker event or provide a log pattern.';
-  return '';
+  return validateRuleExtras(form.value);
 };
 
 // saveRule creates or updates the rule (POST vs PUT based on editingRule).
@@ -1048,6 +1194,7 @@ const saveRule = async () => {
     body.append('enable_email',      String(form.value.enable_email));
     body.append('metric_cpu_threshold', String(form.value.metric_cpu_threshold));
     body.append('metric_mem_threshold', String(form.value.metric_mem_threshold));
+    for (const [field, value] of Object.entries(ruleFormFields(form.value))) body.append(field, value);
     body.append('enabled',           String(form.value.enabled));
 
     const isEdit = !!editingRule.value;
@@ -1133,6 +1280,10 @@ const bulkUpdateChannels = async () => {
         enable_gchat: bulkForm.value.enable_gchat,
         enable_generic_webhook: bulkForm.value.enable_generic_webhook,
         enable_email: bulkForm.value.enable_email,
+        enable_ntfy: bulkForm.value.enable_ntfy,
+        enable_telegram: bulkForm.value.enable_telegram,
+        enable_discord: bulkForm.value.enable_discord,
+        enable_pushover: bulkForm.value.enable_pushover,
       })
     });
     if (res.ok) {
@@ -1173,7 +1324,8 @@ const formatEventName = (ev) => {
     'gitops_failed': 'GitOps Sync Failed',
     'deployment_failed': 'Deployment Failed',
     'backup_success': 'Backup Success',
-    'backup_failed': 'Backup Failed'
+    'backup_failed': 'Backup Failed',
+    'node_offline': 'Node Offline'
   };
   return map[ev] || ev;
 };
@@ -1215,6 +1367,7 @@ defineExpose({ openCreateModal });
 /* ── Tab switcher ── */
 .tab-switcher {
   display: flex;
+  flex-wrap: wrap;
   padding: 0.3rem;
   background: var(--bg-subtle);
   border-radius: 14px;
@@ -1442,7 +1595,34 @@ defineExpose({ openCreateModal });
 }
 .alert-type-badge.event { background: rgba(var(--error-rgb), 0.1); color: var(--error); }
 .alert-type-badge.log   { background: rgba(var(--warning-rgb), 0.1); color: var(--warning); }
+.alert-type-badge.recovery { background: rgba(var(--success-rgb), 0.1); color: var(--success); }
+.alert-type-badge.metric_cpu,
+.alert-type-badge.metric_mem,
+.alert-type-badge.metric_storage { background: rgba(var(--warning-rgb), 0.1); color: var(--warning); }
 .type-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.node-chip {
+  margin-left: 0.4rem;
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 0.15rem 0.45rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-dim);
+}
+.delivery-msg.suppressed { color: var(--text-mute); font-style: italic; }
+
+/* ── Rule editor additions ── */
+.field-hint { display: block; font-size: 0.74rem; font-weight: 500; line-height: 1.45; color: var(--text-mute); }
+.field-hint code { font-family: var(--font-mono); font-size: 0.72rem; color: var(--accent); }
+.threshold-row { display: flex; gap: 0.5rem; }
+.threshold-row .premium-input { flex: 1; min-width: 0; }
+.threshold-row .unit-select { flex: 0 0 6.75rem; padding-left: 0.7rem; padding-right: 0.4rem; }
+.span-all { grid-column: 1 / -1; }
+/* Channel pills the keyboard can reach: the checkbox is hidden visually, not removed. */
+.pill-input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.check-pill.focusable { position: relative; }
+.check-pill.focusable:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ── Modal ── */
 .modal-overlay {

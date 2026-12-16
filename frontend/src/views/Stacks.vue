@@ -257,6 +257,7 @@
             ></textarea>
           </div>
         </div>
+        <FeatureSlot name="stack-detail" :context="{ stack: selectedStack }" />
       </div>
     </div>
 
@@ -308,6 +309,7 @@
         </div>
         <div class="modal-body console-body">
           <pre class="terminal-output"><code>{{ executionModal.output }}</code></pre>
+          <FeatureSlot name="stack-run-error" :context="{ explanation: executionModal.explanation }" />
         </div>
         <div class="modal-actions">
           <button class="modal-btn confirm primary" @click="executionModal.open = false">Close</button>
@@ -320,6 +322,7 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { apiFetch } from "../utils/apiFetch";
+import FeatureSlot from "../features/FeatureSlot.vue";
 
 const stacks = ref([]);
 const loading = ref(false);
@@ -461,6 +464,7 @@ const runAction = async (stk, action) => {
       executionModal.value.status = "error";
       executionModal.value.title = `Stack ${action.toUpperCase()} Failed`;
       executionModal.value.output = data.output || data.error || "Execution failed";
+      executionModal.value.explanation = data.explanation || null;
     }
   } catch (err) {
     executionModal.value.status = "error";

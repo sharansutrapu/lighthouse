@@ -37,6 +37,8 @@
       <div class="hero-mesh" aria-hidden="true"></div>
     </section>
 
+    <FeatureSlot name="dashboard-top" />
+
     <!-- Metrics -->
     <section v-if="initialLoading" class="metrics-bento animate-slide-up" style="animation-delay: 0.05s">
       <article v-for="n in 4" :key="n" class="metric-card metric-card-skeleton">
@@ -407,6 +409,7 @@
 import { ref, computed, watch, onMounted } from "vue";
 import { showToast } from "../utils/sharedState";
 import AppIcon from "../components/AppIcon.vue";
+import FeatureSlot from "../features/FeatureSlot.vue";
 import ContainerTable from "../components/ContainerTable.vue";
 import DiskReclaimModal from "../components/DiskReclaimModal.vue";
 import { useContainers } from "../composables/useContainers";

@@ -31,7 +31,7 @@ func TestRegisterVolumeRoutes(t *testing.T) {
 			return nil, errors.New("unexpected request")
 		}
 		cli := mockDockerClientWithRoundTripper(t, handler)
-		_, _, c, rec := setupEchoWithClaimsHelper(nil)
+		_, _, c, rec := setupEchoWithClaimsHelper(&UserClaims{ID: 1, Username: "admin", IsAdmin: true})
 
 		c.Request().Method = http.MethodGet
 		c.Request().URL.Path = "/volumes"
@@ -41,13 +41,26 @@ func TestRegisterVolumeRoutes(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "vol1")
 	})
 
+	// GET /volumes without a verified caller is refused
+	t.Run("GetVolumes_Unauthenticated", func(t *testing.T) {
+		cli := mockDockerClientWithRoundTripper(t, func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("docker must not be reached")
+		})
+		_, _, c, rec := setupEchoWithClaimsHelper(nil)
+
+		c.Request().Method = http.MethodGet
+		c.Request().URL.Path = "/volumes"
+		assert.NoError(t, handleGETVolumes(cli)(c))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
 	// GET /volumes error
 	t.Run("GetVolumes_Error", func(t *testing.T) {
 		handler := func(req *http.Request) (*http.Response, error) {
 			return nil, errors.New("docker error")
 		}
 		cli := mockDockerClientWithRoundTripper(t, handler)
-		_, _, c, rec := setupEchoWithClaimsHelper(nil)
+		_, _, c, rec := setupEchoWithClaimsHelper(&UserClaims{ID: 1, Username: "admin", IsAdmin: true})
 
 		c.Request().Method = http.MethodGet
 		c.Request().URL.Path = "/volumes"

@@ -1,11 +1,26 @@
 import { reactive } from 'vue';
-import { secureStorage } from './storage.js';
+import { secureStorage, parseJwt } from './storage.js';
+import {
+  isAuthRequest,
+  hasRefreshToken,
+  refreshSession,
+  waitForRefresh,
+  accessTokenExpiresSoon,
+  notifySessionLost,
+} from './authRefresh.js';
 
 export const apiStatus = reactive({});
 const inventoryPaths = new Set(['/api/containers', '/api/images', '/api/volumes', '/api/networks']);
 const latestRequests = new Map();
 let requestSequence = 0;
-let statusToken = null;
+let statusKey = null;
+
+// sessionKey identifies the session behind a token, so refreshing the token
+// (same session, new string) does not look like a different user signing in.
+function sessionKey(token) {
+  const claims = parseJwt(token);
+  return claims?.sid ?? (claims?.id != null ? `user:${claims.id}` : token);
+}
 
 export function unavailableNodes(response) {
   try {
@@ -29,30 +44,49 @@ export async function getAPIError(response, fallback = 'Request failed.') {
 // the X-LightHouse-Client header (required by the backend's client-access
 // check) and the current session's Bearer token, without every call site
 // having to repeat that boilerplate.
+//
+// It also keeps the session alive: a request refused with 401 triggers one
+// refresh of the token pair (shared by every request in flight, which wait for
+// it) and is then retried once. If the refresh token is refused too, the
+// session is over and the registered handler signs the user out.
 export async function apiFetch(input, init = {}) {
   const request = input instanceof Request ? input : null;
+  const path = new URL(request?.url || input, globalThis.location?.origin || 'http://localhost').pathname;
+  const authRequest = isAuthRequest(path);
+
+  if (!authRequest) {
+    await waitForRefresh();
+    const current = secureStorage.getItem('token');
+    if (current && hasRefreshToken() && accessTokenExpiresSoon(current)) await refreshSession(current);
+  }
+
   const headers = new Headers(request?.headers);
   new Headers(init.headers || {}).forEach((value, key) => headers.set(key, value));
   if (!headers.has("X-LightHouse-Client")) {
     headers.set("X-LightHouse-Client", "web");
   }
   
-  const token = secureStorage.getItem('token');
+  let token = secureStorage.getItem('token');
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
   
-  if (token !== statusToken) {
-    for (const path of Object.keys(apiStatus)) delete apiStatus[path];
-    statusToken = token;
+  const key = token ? sessionKey(token) : null;
+  if (key !== statusKey) {
+    for (const trackedPath of Object.keys(apiStatus)) delete apiStatus[trackedPath];
+    statusKey = key;
   }
-  const path = new URL(request?.url || input, globalThis.location?.origin || 'http://localhost').pathname;
   const tracked = inventoryPaths.has(path) && (init.method || request?.method || 'GET').toUpperCase() === 'GET';
   const sequence = ++requestSequence;
   if (tracked) latestRequests.set(path, sequence);
   const isCurrent = () => tracked && latestRequests.get(path) === sequence && secureStorage.getItem('token') === token;
+  const retryInput = request ? request.clone() : input;
   try {
-    const response = await fetch(input, { ...init, headers });
+    let response = await fetch(input, { ...init, headers });
+    if (response.status === 401 && !authRequest) {
+      response = await recoverFromUnauthorized(response, token, headers, (retryHeaders) => fetch(retryInput, { ...init, headers: retryHeaders }));
+      token = secureStorage.getItem('token');
+    }
     if (isCurrent()) {
       apiStatus[path] = {
         unavailableNodes: unavailableNodes(response),
@@ -66,4 +100,24 @@ export async function apiFetch(input, init = {}) {
     }
     throw error;
   }
+}
+
+// recoverFromUnauthorized handles a 401 on a session request: refresh once and
+// retry with the new token. 'unavailable' (network trouble) keeps the session
+// and returns the original response; 'rejected' ends it.
+async function recoverFromUnauthorized(response, token, headers, resend) {
+  let outcome = 'rejected';
+  if (token && hasRefreshToken()) outcome = await refreshSession(token);
+  if (outcome === 'refreshed') {
+    const retryHeaders = new Headers(headers);
+    const sent = retryHeaders.get('Authorization');
+    if (!sent || sent === `Bearer ${token}`) {
+      retryHeaders.set('Authorization', `Bearer ${secureStorage.getItem('token')}`);
+    }
+    const retried = await resend(retryHeaders);
+    if (retried.status === 401) notifySessionLost();
+    return retried;
+  }
+  if (outcome === 'rejected') notifySessionLost();
+  return response;
 }

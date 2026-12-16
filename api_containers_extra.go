@@ -6,8 +6,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+	"lighthouse/alerts"
 )
 
 // RegisterContainerExtraRoutes registers Container Creation Wizard,
@@ -157,6 +159,12 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 					_, _ = io.Copy(io.Discard, reader)
 					_ = reader.Close()
 					createResp, err = cli.ContainerCreate(ctx, createOpts)
+				} else {
+					subject := req.Name
+					if subject == "" {
+						subject = req.Image
+					}
+					alerts.Global.TriggerContainerEvent("image_pull_error", subject, fmt.Sprintf("Failed to pull image %s: %v", req.Image, pullErr))
 				}
 			}
 		}
@@ -212,6 +220,20 @@ func handlePOSTContainersUpdate(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid update payload"})
 		}
 
+		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+		defer cancel()
+
+		// Same visibility rules as every other container action: a user with
+		// can_start must not be able to retune containers outside their scope.
+		target, accessErr := resolveVisibleContainer(ctx, cli, userClaims.ID, userClaims.IsAdmin, true, id)
+		if accessErr != nil {
+			if accessErr.Audit {
+				logAudit(userClaims.ID, userClaims.Username, "RESOURCE_TUNING", "Container:"+id, "Denied", accessErr.Message)
+			}
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		}
+		id = target.ID
+
 		resConfig := container.Resources{}
 		if req.MemoryMB > 0 {
 			resConfig.Memory = req.MemoryMB * 1024 * 1024
@@ -234,9 +256,6 @@ func handlePOSTContainersUpdate(cli *client.Client) echo.HandlerFunc {
 				Name: container.RestartPolicyMode(req.RestartPolicy),
 			}
 		}
-
-		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
-		defer cancel()
 
 		resp, err := cli.ContainerUpdate(ctx, id, updateOpts)
 		if err != nil {
@@ -264,96 +283,65 @@ type FileEntry struct {
 
 func handleGETContainerFiles(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		id := c.Param("id")
-		reqPath := c.QueryParam("path")
-		if reqPath == "" {
-			reqPath = "/"
+		target, claims, ok := authorizeContainerFileRequest(c, cli, "FILE_LIST")
+		if !ok {
+			return nil
 		}
-		reqPath = filepath.Clean(reqPath)
+		reqPath, err := normalizeContainerPath(c.QueryParam("path"))
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		if !target.Running {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "Container must be running to list directories"})
+		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 15*time.Second)
 		defer cancel()
 
-		// Execute ls -lap in container to get directory entries cleanly
-		cmd := []string{"sh", "-c", fmt.Sprintf("ls -lap %s 2>/dev/null || ls -la %s", reqPath, reqPath)}
-		execConfig := client.ExecCreateOptions{
-			Cmd:          cmd,
-			AttachStdout: true,
-			AttachStderr: true,
+		// The path is a separate argv element after "--": no shell is involved,
+		// so metacharacters in it are inert. Busybox builds without the -p flag
+		// fall back to plain -la.
+		output, code, err := execCapture(ctx, cli, target.ID, []string{"ls", "-lap", "--", reqPath}, maxFileListBytes)
+		if err != nil || code != 0 {
+			output, code, err = execCapture(ctx, cli, target.ID, []string{"ls", "-la", "--", reqPath}, maxFileListBytes)
 		}
-		execResult, err := cli.ExecCreate(ctx, id, execConfig)
-		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to inspect container path"})
-		}
-
-		attachResp, err := cli.ExecAttach(ctx, execResult.ID, client.ExecAttachOptions{})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to read path entries"})
 		}
-		defer attachResp.Close()
-
-		var outBuf bytes.Buffer
-		_, _ = io.Copy(&outBuf, attachResp.Reader)
-
-		lines := strings.Split(outBuf.String(), "\n")
-		var entries []FileEntry
-
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "total") {
-				continue
-			}
-			parts := strings.Fields(line)
-			if len(parts) < 9 {
-				continue
-			}
-			name := strings.Join(parts[8:], " ")
-			if name == "." || name == ".." || name == "./" || name == "../" {
-				continue
-			}
-			isDir := strings.HasPrefix(parts[0], "d") || strings.HasSuffix(name, "/")
-			name = strings.TrimSuffix(name, "/")
-
-			fullPath := filepath.Join(reqPath, name)
-			var size int64
-			fmt.Sscanf(parts[4], "%d", &size)
-
-			entries = append(entries, FileEntry{
-				Name:    name,
-				Path:    fullPath,
-				Size:    size,
-				Mode:    parts[0],
-				IsDir:   isDir,
-				ModTime: fmt.Sprintf("%s %s %s", parts[5], parts[6], parts[7]),
-			})
+		if code != 0 {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Path not found or not a readable directory"})
 		}
 
-		if entries == nil {
-			entries = []FileEntry{}
-		}
+		logAudit(claims.ID, claims.Username, "FILE_LIST", "Container:"+target.Name+" Path:"+reqPath, "Success", "Listed directory")
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"current_path": reqPath,
-			"entries":      entries,
+			"entries":      parseLsOutput(reqPath, output),
 		})
 	}
 }
 
 func handleGETContainerFileContent(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		id := c.Param("id")
-		filePath := c.QueryParam("path")
-		if filePath == "" {
+		target, claims, ok := authorizeContainerFileRequest(c, cli, "FILE_READ")
+		if !ok {
+			return nil
+		}
+		if c.QueryParam("path") == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "File path parameter required"})
+		}
+		filePath, err := normalizeContainerPath(c.QueryParam("path"))
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 15*time.Second)
 		defer cancel()
 
-		result, err := cli.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{
+		result, err := cli.CopyFromContainer(ctx, target.ID, client.CopyFromContainerOptions{
 			SourcePath: filePath,
 		})
 		if err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": fmt.Sprintf("File not found or unreadable: %v", err)})
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "File not found or unreadable"})
 		}
 		defer result.Content.Close()
 
@@ -379,10 +367,12 @@ func handleGETContainerFileContent(cli *client.Client) echo.HandlerFunc {
 				if readErr != nil {
 					return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed reading file data"})
 				}
+				logAudit(claims.ID, claims.Username, "FILE_READ", "Container:"+target.Name+" File:"+filePath, "Success", fmt.Sprintf("Read %d bytes", len(data)))
 				return c.JSON(http.StatusOK, map[string]interface{}{
-					"path":    filePath,
-					"size":    header.Size,
-					"content": string(data),
+					"path":      filePath,
+					"size":      header.Size,
+					"content":   string(data),
+					"truncated": header.Size > int64(len(data)),
 				})
 			}
 		}
@@ -393,13 +383,12 @@ func handleGETContainerFileContent(cli *client.Client) echo.HandlerFunc {
 
 func handlePUTContainerFileContent(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanShell {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		target, claims, ok := authorizeContainerFileRequest(c, cli, "FILE_WRITE")
+		if !ok {
+			return nil
 		}
 
-		id := c.Param("id")
+		id := target.ID
 		var req struct {
 			Path    string `json:"path"`
 			Content string `json:"content"`
@@ -407,12 +396,20 @@ func handlePUTContainerFileContent(cli *client.Client) echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil || req.Path == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Valid file path and content required"})
 		}
+		if len(req.Content) > maxFileEditBytes {
+			return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "File content is too large to edit in the browser"})
+		}
+		filePath, err := normalizeContainerPath(req.Path)
+		if err != nil || filePath == "/" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Valid file path and content required"})
+		}
+		req.Path = filePath
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 15*time.Second)
 		defer cancel()
 
-		dir := filepath.Dir(req.Path)
-		base := filepath.Base(req.Path)
+		dir := path.Dir(req.Path)
+		base := path.Base(req.Path)
 
 		// Create in-memory tar archive containing the file
 		var tarBuf bytes.Buffer
@@ -433,31 +430,37 @@ func handlePUTContainerFileContent(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed finalizing tar"})
 		}
 
-		_, err := cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{
+		_, err = cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{
 			DestinationPath: dir,
 			Content:         &tarBuf,
 		})
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed copying file to container: %v", err)})
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed copying file to container"})
 		}
 
-		logAudit(userClaims.ID, userClaims.Username, "FILE_WRITE", "Container:"+id+" File:"+req.Path, "Success", "Updated file content")
+		logAudit(claims.ID, claims.Username, "FILE_WRITE", "Container:"+target.Name+" File:"+req.Path, "Success", fmt.Sprintf("Updated file content (%d bytes)", len(req.Content)))
 		return c.JSON(http.StatusOK, map[string]string{"message": "File saved successfully"})
 	}
 }
 
 func handleGETContainerFileDownload(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		id := c.Param("id")
-		filePath := c.QueryParam("path")
-		if filePath == "" {
+		target, claims, ok := authorizeContainerFileRequest(c, cli, "FILE_DOWNLOAD")
+		if !ok {
+			return nil
+		}
+		if c.QueryParam("path") == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "File path parameter required"})
+		}
+		filePath, err := normalizeContainerPath(c.QueryParam("path"))
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 60*time.Second)
 		defer cancel()
 
-		result, err := cli.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{
+		result, err := cli.CopyFromContainer(ctx, target.ID, client.CopyFromContainerOptions{
 			SourcePath: filePath,
 		})
 		if err != nil {
@@ -465,8 +468,10 @@ func handleGETContainerFileDownload(cli *client.Client) echo.HandlerFunc {
 		}
 		defer result.Content.Close()
 
-		baseName := filepath.Base(filePath)
-		c.Response().Header().Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=\"%s.tar\"", baseName))
+		logAudit(claims.ID, claims.Username, "FILE_DOWNLOAD", "Container:"+target.Name+" File:"+filePath, "Success", fmt.Sprintf("Downloaded %d bytes", result.Stat.Size))
+
+		baseName := path.Base(filePath)
+		c.Response().Header().Set(echo.HeaderContentDisposition, mime.FormatMediaType("attachment", map[string]string{"filename": baseName + ".tar"}))
 		c.Response().Header().Set(echo.HeaderContentType, "application/x-tar")
 		c.Response().Header().Set("X-File-Size", fmt.Sprintf("%d", result.Stat.Size))
 		return c.Stream(http.StatusOK, "application/x-tar", result.Content)
@@ -475,21 +480,28 @@ func handleGETContainerFileDownload(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTContainerFileUpload(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanShell {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		target, claims, ok := authorizeContainerFileRequest(c, cli, "FILE_UPLOAD")
+		if !ok {
+			return nil
 		}
 
-		id := c.Param("id")
-		destDir := c.FormValue("dir")
-		if destDir == "" {
-			destDir = "/"
+		id := target.ID
+		destDir, err := normalizeContainerPath(c.FormValue("dir"))
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
 
+		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxFileUploadBytes+1<<20)
 		file, err := c.FormFile("file")
 		if err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Uploaded file is required"})
+		}
+		if file.Size > maxFileUploadBytes {
+			return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "Uploaded file is too large"})
+		}
+		fileName, err := sanitizeUploadName(file.Filename)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
 
 		src, err := file.Open()
@@ -502,7 +514,7 @@ func handlePOSTContainerFileUpload(cli *client.Client) echo.HandlerFunc {
 		tw := tar.NewWriter(&tarBuf)
 
 		hdr := &tar.Header{
-			Name: file.Filename,
+			Name: fileName,
 			Mode: 0644,
 			Size: file.Size,
 		}
@@ -524,10 +536,10 @@ func handlePOSTContainerFileUpload(cli *client.Client) echo.HandlerFunc {
 			Content:         &tarBuf,
 		})
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed uploading to container: %v", err)})
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed uploading to container"})
 		}
 
-		logAudit(userClaims.ID, userClaims.Username, "FILE_UPLOAD", "Container:"+id+" File:"+file.Filename, "Success", "Uploaded file to "+destDir)
+		logAudit(claims.ID, claims.Username, "FILE_UPLOAD", "Container:"+target.Name+" File:"+fileName, "Success", "Uploaded file to "+destDir)
 		return c.JSON(http.StatusOK, map[string]string{"message": "File uploaded successfully"})
 	}
 }

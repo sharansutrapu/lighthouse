@@ -13,8 +13,10 @@ import (
 
 // RegisterSystemPruneRoutes registers disk usage and system clean-up wizard endpoints.
 func RegisterSystemPruneRoutes(r *echo.Group, cli *client.Client) {
-	// GET /system/df - detailed disk usage and reclaimable space breakdown
-	r.GET("/system/df", handleGETSystemDiskUsage(cli))
+	// GET /system/df - detailed disk usage and reclaimable space breakdown.
+	// Its totals cover every workload on the host, so it needs the system
+	// health permission.
+	r.GET("/system/df", handleGETSystemDiskUsage(cli), requireSystemHealthAccess())
 
 	// POST /system/prune - execute multi-target prune operation
 	r.POST("/system/prune", handlePOSTSystemPrune(cli))

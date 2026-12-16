@@ -32,7 +32,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
+
 	"time"
 
 	"golang.org/x/oauth2"
@@ -152,6 +152,13 @@ type UserClaims struct {
 	PasswordChanged      bool   `json:"password_changed"`
 	PasswordVersion      int    `json:"password_version"`
 	TokenType            string `json:"token_type,omitempty"`
+	// SessionID ("sid") ties a token to a server-side UserSession; tokens issued
+	// before sessions existed have none and stay valid until they expire.
+	SessionID  string `json:"sid,omitempty"`
+	AuthMethod string `json:"amr,omitempty"`
+	// PAT is set only for requests authenticated with a personal access token
+	// and is never serialised.
+	PAT *patContext `json:"-"`
 	jwt.RegisteredClaims
 }
 
@@ -224,71 +231,20 @@ func getAuthorizedPatterns(userID int) []*regexp.Regexp {
 	if err := db.GormDB.Preload("Team").First(&user, userID).Error; err != nil {
 		return []*regexp.Regexp{regexp.MustCompile("^$")}
 	}
-	isRestricted := user.IsRestrictedAccess || (user.Team != nil)
-
-	allowedContainers := user.AllowedContainers
-	if user.Team != nil && user.Team.AllowedContainers != "" {
-		if allowedContainers == "" || allowedContainers == ".*" {
-			allowedContainers = user.Team.AllowedContainers
-		} else {
-			allowedContainers = allowedContainers + "," + user.Team.AllowedContainers
-		}
-	}
-	pattern := allowedContainers
-
-	if !isRestricted {
-		res := []*regexp.Regexp{regexp.MustCompile(".*")}
-		patternCache.Store(userID, cachedPattern{patterns: res, expiry: time.Now().Add(30 * time.Second), generation: generation})
-		return res
-	}
-
-	if pattern == "" {
-		res := []*regexp.Regexp{regexp.MustCompile("^$")}
-		patternCache.Store(userID, cachedPattern{patterns: res, expiry: time.Now().Add(30 * time.Second), generation: generation})
-		return res
-	}
-
-	rawPatterns := strings.Split(pattern, ",")
-	var finalPatterns []*regexp.Regexp
-	for _, p := range rawPatterns {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-
-		if strings.HasPrefix(p, "^") || strings.HasSuffix(p, "$") {
-			finalPatterns = appendValidatedPattern(finalPatterns, p)
-			continue
-		}
-
-		regP := strings.ReplaceAll(p, "*", ".*")
-		regP = strings.ReplaceAll(regP, "..*", ".*")
-
-		if !strings.ContainsAny(regP, "()[]{}|") {
-			if !strings.HasPrefix(regP, "^") {
-				regP = "^" + regP
-			}
-			if !strings.HasSuffix(regP, "$") {
-				regP = regP + "$"
-			}
-		}
-		finalPatterns = appendValidatedPattern(finalPatterns, regP)
-	}
-	patternCache.Store(userID, cachedPattern{patterns: finalPatterns, expiry: time.Now().Add(30 * time.Second), generation: generation})
-	return finalPatterns
+	// The merge, glob translation and anchoring rules live in
+	// buildVisibilityPatterns so the access explainer reports what runs here.
+	res := compileVisibilityPatterns(user.IsRestrictedAccess, user.AllowedContainers, user.Team)
+	patternCache.Store(userID, cachedPattern{patterns: res, expiry: time.Now().Add(30 * time.Second), generation: generation})
+	return res
 }
 
 // appendValidatedPattern compiles regP and appends it to patterns, silently
 // skipping (with a log line) anything too long or that fails to compile so a
 // single bad pattern can't break visibility filtering for the whole request.
 func appendValidatedPattern(patterns []*regexp.Regexp, regP string) []*regexp.Regexp {
-	if len(regP) > maxContainerPatternLen {
-		log.Printf("Skipping container pattern: exceeds %d characters", maxContainerPatternLen)
-		return patterns
-	}
-	compiled, err := regexp.Compile(regP)
-	if err != nil {
-		log.Printf("Skipping invalid container pattern: %v", err)
+	compiled, problem := checkVisibilityRegex(regP)
+	if problem != "" {
+		log.Printf("Skipping container pattern: %s", problem)
 		return patterns
 	}
 	return append(patterns, compiled)
@@ -354,8 +310,12 @@ func main() {
 		}
 	}
 
+	applyPendingRestoreAtStart(dbPath)
 	if err := db.InitDB(dbPath); err != nil {
 		log.Fatalf("Failed to init DB: %v", err)
+	}
+	if err := initVault(dbPath); err != nil {
+		log.Fatalf("Secrets vault: %v", err)
 	}
 
 	// Migrate any existing bad memory thresholds (from bytes to MB)
@@ -386,6 +346,7 @@ func main() {
 	}))
 	e.Use(middleware.Recover())
 	e.Use(securityHeadersMiddleware())
+	e.Use(bodyLimitMiddleware())
 	e.Use(middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
 		Skipper: func(c echo.Context) bool {
 			p := c.Request().URL.Path
@@ -442,14 +403,12 @@ func main() {
 	backup.InitScheduler()
 
 	// Start archival scheduler
-	archival.ReloadSchedule()
+	archival.InitScheduler()
 
-	// Setup scanner alert callback and start scheduler
-	scanner.AlertCallback = func(imageName string, resultBytes []byte) {
-		if strings.Contains(string(resultBytes), `"Severity":"CRITICAL"`) || strings.Contains(string(resultBytes), `"Severity": "CRITICAL"`) {
-			alerts.Global.TriggerContainerEvent("vulnerability_found", "auto-scanner", fmt.Sprintf("CRITICAL vulnerabilities found during scan of image: %s", imageName))
-		}
-	}
+	// Setup scanner alert callback and start scheduler. Scan notifications (one
+	// grouped alert per image and new CVE, attention items) live in the supply
+	// feature.
+	scanner.AlertCallback = supplyOnScanComplete
 	scanner.ReloadSchedule(cli)
 
 	gitops.StartManager()
@@ -469,10 +428,14 @@ func main() {
 		return
 	}
 
+	featureCtx, stopFeatures := context.WithCancel(context.Background())
+	defer stopFeatures()
+	startFeatureWorkers(featureCtx, cli)
+
 	if LighthouseMode == "hub" {
 		hubToken := os.Getenv("HUB_TOKEN")
-		if hubToken == "" {
-			log.Fatalf("Hub mode requires HUB_TOKEN")
+		if hubToken == "" && !cluster.RequireNodeTokens() {
+			log.Fatalf("Hub mode requires HUB_TOKEN (or HUB_REQUIRE_NODE_TOKENS=true to accept only enrolled per-node tokens)")
 		}
 		cluster.RegisterHubRoutes(e, hubToken)
 	}
@@ -490,7 +453,8 @@ func main() {
 	// Public configuration route
 	e.GET("/api/config", handleGETApiConfig())
 	e.GET("/health", handleGETHealth(cli))
-	e.GET("/metrics", handleGETMetrics(cli))
+	e.GET("/metrics", handleGETMetrics(cli), metricsTokenMiddleware())
+	mountFeaturePublicRoutes(e, cli)
 
 	// Restricted Group
 	r := e.Group("/api")
@@ -499,61 +463,13 @@ func main() {
 			return new(UserClaims)
 		},
 		SigningKey: SECRET_KEY,
-		Skipper: func(c echo.Context) bool {
-			auth := c.Request().Header.Get("Authorization")
-			if strings.HasPrefix(auth, "Bearer lh_pat_") {
-				tokenStr := strings.TrimPrefix(auth, "Bearer ")
-				var apiToken db.ApiToken
-				if err := db.GormDB.Where("token = ?", hashApiToken(tokenStr)).First(&apiToken).Error; err == nil {
-					db.GormDB.Model(&apiToken).Update("last_used", time.Now())
-					var u db.User
-					if err := db.GormDB.Preload("Team").First(&u, apiToken.UserID).Error; err == nil {
-						// Merge team permissions (same OR logic as login)
-						canStart := u.CanStart
-						canStop := u.CanStop
-						canRestart := u.CanRestart
-						canDelete := u.CanDelete
-						canShell := u.CanShell
-						allowedContainers := u.AllowedContainers
-						if u.Team != nil {
-							canStart = canStart || u.Team.CanStart
-							canStop = canStop || u.Team.CanStop
-							canRestart = canRestart || u.Team.CanRestart
-							canDelete = canDelete || u.Team.CanDelete
-							canShell = canShell || u.Team.CanShell
-							if u.Team.AllowedContainers != "" {
-								if allowedContainers == "" || allowedContainers == ".*" {
-									allowedContainers = u.Team.AllowedContainers
-								} else {
-									allowedContainers = allowedContainers + "," + u.Team.AllowedContainers
-								}
-							}
-						}
-						claims := &UserClaims{
-							ID:                 int(u.ID),
-							Username:           u.Username,
-							IsAdmin:            u.IsAdmin,
-							CanStart:           canStart,
-							CanStop:            canStop,
-							CanRestart:         canRestart,
-							CanDelete:          canDelete,
-							CanShell:           canShell,
-							IsRestrictedAccess: u.IsRestrictedAccess,
-							AllowedContainers:  allowedContainers,
-							IsActive:           u.IsActive,
-							PasswordChanged:    u.PasswordChanged,
-							PasswordVersion:    u.PasswordVersion,
-							TokenType:          "access",
-						}
-						mockToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-						c.Set("user", mockToken)
-						return true // Skip standard JWT validation
-					}
-				}
-			}
-			return false
-		},
+		// Personal access tokens (lh_pat_...) are authenticated by patAuthSkipper
+		// (feat_identity_pat.go); everything else is a JWT.
+		Skipper: patAuthSkipper,
 	}))
+
+	// Reject tokens that belong to a revoked or expired session.
+	r.Use(identitySessionGate())
 
 	// Password change enforcement & session validation middleware
 	r.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -598,6 +514,9 @@ func main() {
 		}
 	})
 
+	// Identity policy: personal access token scopes and forced MFA enrolment.
+	r.Use(identityPolicyGates()...)
+
 	RegisterImageRoutes(r, cli)
 	RegisterVolumeRoutes(r, cli)
 	RegisterNetworkRoutes(r, cli)
@@ -608,6 +527,7 @@ func main() {
 	RegisterSystemPruneRoutes(r, cli)
 	registerApiTokenRoutes(r)
 	registerMCPRoutes(r, cli)
+	mountFeatureRoutes(r, cli)
 
 	r.GET("/containers", handleGETContainers(cli))
 
@@ -617,7 +537,7 @@ func main() {
 
 	r.POST("/containers/:id/scan", handlePOSTContainersIdScan(cli))
 
-	r.GET("/images/scans", handleGETImagesScans())
+	r.GET("/images/scans", handleGETImagesScans(cli))
 
 	r.GET("/containers/:id/logs/download", handleGETContainersIdLogsDownload(cli))
 
@@ -641,7 +561,7 @@ func main() {
 
 	r.GET("/system/diagnostics", handleGETSystemDiagnostics(cli), requireSystemHealthAccess())
 
-	r.GET("/containers/efficiency", handleGETContainersEfficiency(cli))
+	r.GET("/containers/efficiency", handleGETContainersEfficiency(cli), requireSystemHealthAccess())
 
 	r.POST("/user/change-password", handlePOSTUserChangePassword())
 
@@ -763,6 +683,7 @@ func main() {
 	}
 
 	log.Printf("LightHouse %s listening on %s\n", Version, port)
+	configureServerTimeouts(e)
 	e.Logger.Fatal(e.Start(port))
 }
 
@@ -1389,19 +1310,35 @@ func collectStats(cli *client.Client) {
 	}
 }
 
-// seedAdmin ensures a default admin/admin123 account exists on first boot,
-// and re-asserts the standard action permissions on every admin account (so a
-// permissions bug or manual DB edit can't accidentally lock admins out).
+// seedAdmin ensures an admin account exists on first boot, and re-asserts the
+// standard action permissions on every admin account (so a permissions bug or
+// manual DB edit can't accidentally lock admins out).
+//
+// There is no well-known default password: the initial password is taken from
+// ADMIN_PASSWORD when set, otherwise a random one is generated and printed once
+// to the log. Either way the account must change it at first login.
 func seedAdmin() {
 	var count int64
 	db.GormDB.Model(&db.User{}).Where("username = ?", "admin").Count(&count)
 	if count == 0 {
-		const plain = "admin123"
-		log.Println("Default admin account created (username: admin, password: admin123). Change the password on first login.")
+		plain := strings.TrimSpace(os.Getenv("ADMIN_PASSWORD"))
+		if plain == "" {
+			generated, err := generatePassword(20)
+			if err != nil {
+				log.Fatalf("Failed to generate the initial admin password: %v", err)
+			}
+			plain = generated
+			log.Printf("Admin account created. Username: admin  One-time password: %s  (you must change it at first login; set ADMIN_PASSWORD to choose the initial password yourself).", plain)
+		} else {
+			if len(plain) < 8 {
+				log.Fatalf("ADMIN_PASSWORD must be at least 8 characters")
+			}
+			log.Println("Admin account created from ADMIN_PASSWORD (username: admin). You must change the password at first login.")
+		}
 
 		h, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
 		if err != nil {
-			log.Fatalf("Failed to hash default admin password: %v", err)
+			log.Fatalf("Failed to hash the initial admin password: %v", err)
 		}
 
 		adminUser := db.User{
@@ -1699,7 +1636,7 @@ func handleGETAuthGoogleCallback() echo.HandlerFunc {
 			IsActive:             isActive,
 		}
 
-		accessToken, refreshToken, err := issueTokenPair(claims)
+		accessToken, refreshToken, err := identityStartSession(c, claims, authMethodGoogle)
 		if err != nil {
 			return c.String(http.StatusInternalServerError, "Failed to generate token")
 		}
@@ -1738,137 +1675,8 @@ func handlePOSTApiTokenExchange() echo.HandlerFunc {
 	}
 }
 
-// handlePOSTApiToken is the username/password login endpoint (`/api/token`).
-// It enforces IP-based brute-force rate limiting, verifies the bcrypt hash,
-// merges the user's team permissions, and returns a fresh JWT access/refresh
-// token pair.
-func handlePOSTApiToken() echo.HandlerFunc {
-	return func(c echo.Context) error {
-		ip := c.RealIP()
-		if loginRateLimit.isLimited(ip, 5, 15*time.Minute) {
-			alerts.Global.TriggerSystemAlert("system:auth_failed", fmt.Sprintf("Multiple failed login attempts detected from IP: %s", ip))
-			return c.JSON(http.StatusTooManyRequests, map[string]string{"error": "Too many login attempts. Try again later."})
-		}
-
-		username := strings.TrimSpace(c.FormValue("username"))
-		password := c.FormValue("password")
-
-		if len(password) > maxPasswordLength {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Password must not exceed %d characters", maxPasswordLength)})
-		}
-
-		var user db.User
-		err := db.GormDB.Preload("Team").Where("username = ?", username).First(&user).Error
-		if err != nil || bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) != nil {
-			loginRateLimit.recordFailure(ip)
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid credentials"})
-		}
-
-		loginRateLimit.clear(ip)
-
-		if !user.IsActive {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Account deactivated. Please contact administrator."})
-		}
-
-		allowedContainers := user.AllowedContainers
-		if user.Team != nil && user.Team.AllowedContainers != "" {
-			if allowedContainers == "" || allowedContainers == ".*" {
-				allowedContainers = user.Team.AllowedContainers
-			} else {
-				allowedContainers = allowedContainers + "," + user.Team.AllowedContainers
-			}
-		}
-
-		canStart, canStop, canRestart, canDelete, canShell := user.CanStart, user.CanStop, user.CanRestart, user.CanDelete, user.CanShell
-		canViewHealth, canRunScans := user.CanViewSystemHealth, user.CanRunScans
-		canCreateDep, canEditDep, canDeleteDep := user.CanCreateDeployments, user.CanEditDeployments, user.CanDeleteDeployments
-
-		if user.Team != nil {
-			canStart = canStart || user.Team.CanStart
-			canStop = canStop || user.Team.CanStop
-			canRestart = canRestart || user.Team.CanRestart
-			canDelete = canDelete || user.Team.CanDelete
-			canShell = canShell || user.Team.CanShell
-			canViewHealth = canViewHealth || user.Team.CanViewSystemHealth
-			canRunScans = canRunScans || user.Team.CanRunScans
-			canCreateDep = canCreateDep || user.Team.CanCreateDeployments
-			canEditDep = canEditDep || user.Team.CanEditDeployments
-			canDeleteDep = canDeleteDep || user.Team.CanDeleteDeployments
-		}
-
-		claims := &UserClaims{
-			ID:                   int(user.ID),
-			Username:             username,
-			IsAdmin:              user.IsAdmin,
-			PasswordChanged:      user.PasswordChanged,
-			CanStart:             canStart,
-			CanStop:              canStop,
-			CanRestart:           canRestart,
-			CanDelete:            canDelete,
-			CanShell:             canShell,
-			CanViewSystemHealth:  canViewHealth,
-			CanRunScans:          canRunScans,
-			CanCreateDeployments: canCreateDep,
-			CanEditDeployments:   canEditDep,
-			CanDeleteDeployments: canDeleteDep,
-			IsRestrictedAccess:   user.IsRestrictedAccess,
-			AllowedContainers:    allowedContainers,
-			IsActive:             user.IsActive,
-			PasswordVersion:      user.PasswordVersion,
-		}
-
-		accessToken, refreshToken, err := issueTokenPair(claims)
-		if err != nil {
-			log.Printf("Failed to issue token pair: %v", err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to generate authentication tokens"})
-		}
-
-		return c.JSON(http.StatusOK, map[string]interface{}{
-			"access_token":     accessToken,
-			"refresh_token":    refreshToken,
-			"is_admin":         user.IsAdmin,
-			"password_changed": user.PasswordChanged,
-		})
-	}
-}
-
-// handlePOSTApiTokenRefresh exchanges a valid refresh token for a new
-// access/refresh pair, re-checking the user's password-changed flag so a
-// forced password reset can't be bypassed with an old refresh token.
-func handlePOSTApiTokenRefresh() echo.HandlerFunc {
-	return func(c echo.Context) error {
-		refreshToken := strings.TrimSpace(c.FormValue("refresh_token"))
-		if refreshToken == "" {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Missing refresh token"})
-		}
-
-		claims, err := validateRefreshToken(refreshToken)
-		if err != nil {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid refresh token"})
-		}
-
-		var passwordChanged bool
-		if err := db.DB.QueryRow(
-			"SELECT password_changed FROM users WHERE id = ?",
-			claims.ID,
-		).Scan(&passwordChanged); err != nil {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "User verification failed"})
-		}
-
-		accessToken, newRefreshToken, err := issueTokenPair(claims)
-		if err != nil {
-			log.Printf("Failed to issue refreshed token pair: %v", err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to generate authentication tokens"})
-		}
-
-		return c.JSON(http.StatusOK, map[string]interface{}{
-			"access_token":     accessToken,
-			"refresh_token":    newRefreshToken,
-			"is_admin":         claims.IsAdmin,
-			"password_changed": passwordChanged,
-		})
-	}
-}
+// handlePOSTApiToken, handlePOSTApiTokenMFA and handlePOSTApiTokenRefresh (the
+// login, MFA and token-refresh endpoints) live in feat_identity_login.go.
 
 // handleGETApiConfig exposes the server's global action-permission flags
 // (ALLOW_START/STOP/etc.) so the frontend can hide controls that are
@@ -2103,15 +1911,25 @@ func handleGETContainers(cli *client.Client) echo.HandlerFunc {
 				if hasLiveStats && !isRemote {
 					lastCPU = st.CPU
 					lastMem = float64(st.Memory)
-				} else {
-					// Remote metrics are persisted by the Hub; local metrics use the
-					// database only until the in-memory poller has produced a sample.
-					var stat db.Stat
-					query := db.GormDB.Where("container_id = ?", id)
-					if isRemote {
-						query = query.Where("node_id = ?", nodeID)
+				} else if isRemote {
+					// The hub keeps the latest figures of every remote container in
+					// memory (pushed by the spoke, seeded from the last persisted
+					// samples), so listing a large fleet costs no query per container.
+					if live, ok := cluster.LatestStat(nodeID, id); ok {
+						lastCPU = live.CPU
+						lastMem = float64(live.Memory)
+						if cpuLimit == 0 {
+							cpuLimit = live.CPULimit
+						}
+						if memLimit == 0 {
+							memLimit = live.MemLimit
+						}
 					}
-					if err := query.Order("timestamp DESC").Limit(1).Find(&stat).Error; err == nil {
+				} else {
+					// Local metrics use the database only until the in-memory poller
+					// has produced a sample.
+					var stat db.Stat
+					if err := db.GormDB.Where("container_id = ?", id).Order("timestamp DESC").Limit(1).Find(&stat).Error; err == nil {
 						lastCPU = stat.CPU
 						lastMem = float64(stat.Memory)
 					}
@@ -2142,7 +1960,7 @@ func handleGETContainers(cli *client.Client) echo.HandlerFunc {
 						Inspect: !isRemote || cluster.SpokeSupports(nodeID, "inspect"),
 						Logs:    !isRemote || cluster.SpokeSupports(nodeID, "logs"),
 						Shell:   !isRemote || cluster.SpokeSupports(nodeID, "shell"),
-						Stats:   !isRemote,
+						Stats:   !isRemote || cluster.SpokeSupports(nodeID, "live_stats"),
 						Actions: !isRemote || cluster.SpokeSupports(nodeID, "actions"),
 						Scan:    !isRemote || cluster.SpokeSupports(nodeID, "scan"),
 					},
@@ -2300,6 +2118,10 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 				if !isLightHouseSelfContainer(targetName, targetImage) && inspectContainerExcluded(dbIsAdmin, targetName, targetImage) {
 					return c.JSON(http.StatusNotFound, map[string]string{"error": "Target container not found."})
 				}
+				// Only administrators may operate the platform container, as in the operation pipeline.
+				if !dbIsAdmin && isLightHouseSelfContainer(targetName, targetImage) {
+					return c.JSON(http.StatusNotFound, map[string]string{"error": "Target container not found."})
+				}
 				if !dbIsAdmin && !matchesAuthorizedContainer(userClaims.ID, targetName) {
 					logAudit(userClaims.ID, userClaims.Username, action, targetName, "Forbidden", "Security Restriction: Regex level rights missing.")
 					return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to interact with this container resource."})
@@ -2328,10 +2150,14 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			targetImage = target.Container.Config.Image
 		}
 		targetName := strings.TrimPrefix(target.Container.Name, "/")
-		// Platform container: allow inspect/restart but block stop and remove
+		// Platform container: administrators may inspect and restart it, nobody may
+		// stop or remove it, and everyone else is told it does not exist.
 		if isLightHouseSelfContainer(targetName, targetImage) {
 			if action == "stop" || action == "remove" {
 				return c.JSON(http.StatusForbidden, map[string]string{"error": "Cannot stop or remove the LightHouse platform container."})
+			}
+			if !dbIsAdmin {
+				return c.JSON(http.StatusNotFound, map[string]string{"error": "Target container not found."})
 			}
 		} else if inspectContainerExcluded(dbIsAdmin, target.Container.Name, targetImage) {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Target container not found."})
@@ -2440,6 +2266,9 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to execute container action"})
 		}
 
+		if action == "remove" {
+			newBinContainer(target.Container).Save(userClaims.ID, userClaims.Username)
+		}
 		logAudit(userClaims.ID, userClaims.Username, action, id, "Success", "Action executed successfully.")
 		return c.NoContent(http.StatusOK)
 	}
@@ -2557,6 +2386,10 @@ func handlePOSTContainersIdScan(cli *client.Client) echo.HandlerFunc {
 		imageName := imageParam
 		if imageName == "" {
 			imageName = containerImage
+		} else if !userClaims.IsAdmin && !imageRefsMatch(imageParam, containerImage) && !imageRefsMatch(imageParam, container.Container.Image) {
+			// A scan makes the scanner pull the image, so a non-admin may only
+			// name the image the authorised container actually runs.
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied: the image does not belong to this container"})
 		}
 		if err := scanner.ValidateImageName(imageName); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid image reference"})
@@ -2580,12 +2413,21 @@ func handlePOSTContainersIdScan(cli *client.Client) echo.HandlerFunc {
 }
 
 // handleGETImagesScans returns the most recent stored vulnerability scan
-// result for the given image name (query param), if one exists.
-func handleGETImagesScans() echo.HandlerFunc {
+// result for the given image name (query param), if one exists. Non-admins
+// only see results for images their visible containers use; anything else is
+// reported exactly like an image that was never scanned.
+func handleGETImagesScans(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		}
 		imageName := c.QueryParam("image")
 		if imageName == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "image required"})
+		}
+		if !imageVisibleToUser(c.Request().Context(), cli, claims, imageName) {
+			return c.NoContent(http.StatusNoContent)
 		}
 		var result db.ImageScanResult
 		if err := db.GormDB.Where("image = ?", imageName).Order("created_at desc").First(&result).Error; err != nil {
@@ -2594,7 +2436,7 @@ func handleGETImagesScans() echo.HandlerFunc {
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to query scan results"})
 		}
-		return c.JSON(http.StatusOK, result)
+		return c.JSON(http.StatusOK, supplyScanView(c, claims, result))
 	}
 }
 
@@ -3088,16 +2930,11 @@ func handleGETContainersIdHistory(cli *client.Client) echo.HandlerFunc {
 // filesystem via a raw statfs syscall.
 func handleGETSystemStorage() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		var stat syscall.Statfs_t
-		err := syscall.Statfs("/", &stat)
+		totalSize, usedSize, err := rootFilesystemUsage()
 		if err != nil {
 			log.Printf("Failed to get storage stats: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to query storage"})
 		}
-
-		totalSize := int64(stat.Blocks) * int64(stat.Bsize)
-		freeSize := int64(stat.Bavail) * int64(stat.Bsize)
-		usedSize := totalSize - freeSize
 
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"total_bytes": totalSize,
@@ -3364,6 +3201,10 @@ type ContainerEfficiencyReport struct {
 // over-allocation, and cgroup throttling risks.
 func handleGETContainersEfficiency(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		}
 		if cli == nil {
 			return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Docker unavailable"})
 		}
@@ -3398,6 +3239,12 @@ func handleGETContainersEfficiency(cli *client.Client) echo.HandlerFunc {
 			name := ""
 			if len(ctr.Names) > 0 {
 				name = strings.TrimPrefix(ctr.Names[0], "/")
+			}
+			if isExcludedContainer(name, ctr.Image) {
+				continue
+			}
+			if !claims.IsAdmin && !matchesAuthorizedContainer(claims.ID, name) {
+				continue
 			}
 
 			st, hasStat := statsCopy[ctr.ID]
@@ -3547,6 +3394,8 @@ func handlePOSTUserChangePassword() echo.HandlerFunc {
 			"password_changed": true,
 			"password_version": gorm.Expr("COALESCE(password_version, 1) + 1"),
 		})
+		identityRevokeAllAudited(user.ID, "password changed")
+		logAudit(userClaims.ID, userClaims.Username, "PASSWORD_CHANGED", "User:"+userClaims.Username, "Success", "User changed their password; every session was signed out")
 
 		log.Printf("Password successfully updated for user %d", user.ID)
 		return c.NoContent(http.StatusOK)
@@ -3598,22 +3447,17 @@ func handleGETUserMe() echo.HandlerFunc {
 }
 
 // handleGETTeams lists all teams with their permission flags. Webhook URLs are
-// masked (see docs/SECURITY.md) since they embed bearer-equivalent secrets.
+// never returned (they embed bearer-equivalent secrets, see docs/SECURITY.md):
+// each is an empty string plus a has_<field> flag.
 func handleGETTeams() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var teams []db.Team
 		if err := db.GormDB.Find(&teams).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch teams"})
 		}
-		maskSecret := func(s string) string {
-			if s != "" {
-				return "********"
-			}
-			return ""
-		}
 		res := make([]map[string]interface{}, 0, len(teams))
 		for _, t := range teams {
-			res = append(res, map[string]interface{}{
+			team := map[string]interface{}{
 				"id":                     t.ID,
 				"name":                   t.Name,
 				"description":            t.Description,
@@ -3630,14 +3474,17 @@ func handleGETTeams() echo.HandlerFunc {
 				"can_edit_deployments":   t.CanEditDeployments,
 				"can_delete_deployments": t.CanDeleteDeployments,
 				"alerts_email_address":   t.AlertsEmailAddress,
-				// Webhook URLs embed bearer-equivalent secrets in their path — mask like Settings.
-				"slack_webhook_url":   maskSecret(t.SlackWebhookUrl),
-				"msteams_webhook_url": maskSecret(t.MSTeamsWebhookUrl),
-				"gchat_webhook_url":   maskSecret(t.GChatWebhookUrl),
-				"generic_webhook_url": maskSecret(t.GenericWebhookUrl),
-				"created_at":          t.CreatedAt,
-				"updated_at":          t.UpdatedAt,
-			})
+				"slack_webhook_url":      "",
+				"msteams_webhook_url":    "",
+				"gchat_webhook_url":      "",
+				"generic_webhook_url":    "",
+				"created_at":             t.CreatedAt,
+				"updated_at":             t.UpdatedAt,
+			}
+			for k, v := range vaultTeamHasFlags(t) {
+				team[k] = v
+			}
+			res = append(res, team)
 		}
 		return c.JSON(http.StatusOK, res)
 	}
@@ -3693,8 +3540,8 @@ func handlePOSTTeams() echo.HandlerFunc {
 }
 
 // handlePUTTeamsId updates a team's permissions/visibility/alert settings. A
-// masked `********` webhook value in the request is treated as "unchanged"
-// and the existing stored URL is preserved rather than overwritten.
+// webhook URL that is blank (or the legacy "********" placeholder) keeps the
+// stored one, a new URL replaces it, and clear_<field>=true removes it.
 func handlePUTTeamsId() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		idParam := c.Param("id")
@@ -3707,26 +3554,6 @@ func handlePUTTeamsId() echo.HandlerFunc {
 		allowedContainers := c.FormValue("allowed_containers")
 		if allowedContainers == "" {
 			allowedContainers = ".*"
-		}
-
-		var existing db.Team
-		db.GormDB.First(&existing, id)
-
-		slackWebhookUrl := c.FormValue("slack_webhook_url")
-		if slackWebhookUrl == "********" {
-			slackWebhookUrl = existing.SlackWebhookUrl
-		}
-		msteamsWebhookUrl := c.FormValue("msteams_webhook_url")
-		if msteamsWebhookUrl == "********" {
-			msteamsWebhookUrl = existing.MSTeamsWebhookUrl
-		}
-		gchatWebhookUrl := c.FormValue("gchat_webhook_url")
-		if gchatWebhookUrl == "********" {
-			gchatWebhookUrl = existing.GChatWebhookUrl
-		}
-		genericWebhookUrl := c.FormValue("generic_webhook_url")
-		if genericWebhookUrl == "********" {
-			genericWebhookUrl = existing.GenericWebhookUrl
 		}
 
 		updates := map[string]interface{}{
@@ -3742,11 +3569,15 @@ func handlePUTTeamsId() echo.HandlerFunc {
 			"can_edit_deployments":   c.FormValue("can_edit_deployments") == "true",
 			"can_delete_deployments": c.FormValue("can_delete_deployments") == "true",
 			"alerts_email_address":   c.FormValue("alerts_email_address"),
-			"slack_webhook_url":      slackWebhookUrl,
-			"ms_teams_webhook_url":   msteamsWebhookUrl,
-			"g_chat_webhook_url":     gchatWebhookUrl,
-			"generic_webhook_url":    genericWebhookUrl,
 			"role_template_id":       nil,
+		}
+		for column, value := range vaultSecretUpdates(map[string]vaultSecretInput{
+			"slack_webhook_url":    {c.FormValue("slack_webhook_url"), c.FormValue("clear_slack_webhook_url") == "true"},
+			"ms_teams_webhook_url": {c.FormValue("msteams_webhook_url"), c.FormValue("clear_msteams_webhook_url") == "true"},
+			"g_chat_webhook_url":   {c.FormValue("gchat_webhook_url"), c.FormValue("clear_gchat_webhook_url") == "true"},
+			"generic_webhook_url":  {c.FormValue("generic_webhook_url"), c.FormValue("clear_generic_webhook_url") == "true"},
+		}) {
+			updates[column] = value
 		}
 
 		roleTmpl := c.FormValue("role_template_id")
@@ -3845,6 +3676,9 @@ func handlePUTUsersIdActive() echo.HandlerFunc {
 		}
 		isActive := c.FormValue("is_active") == "true"
 		db.GormDB.Model(&db.User{}).Where("id = ? AND id != 1", id).Update("is_active", isActive)
+		if uid, ok := parseUintParam(id); ok && !isActive && uid != 1 {
+			identityRevokeAllAudited(uid, "account deactivated")
+		}
 
 		token := c.Get("user").(*jwt.Token)
 		claims := token.Claims.(*UserClaims)
@@ -3888,7 +3722,11 @@ func handlePOSTUsers() echo.HandlerFunc {
 		var rt db.RoleTemplate
 		var rtID *uint
 		if teamID == nil && !isAdminValue {
-			if err := db.GormDB.First(&rt, roleTemplateID).Error; err != nil {
+			rtParsed, ok := parseUintParam(roleTemplateID)
+			if !ok {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid Role Template"})
+			}
+			if err := db.GormDB.First(&rt, rtParsed).Error; err != nil {
 				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid Role Template"})
 			}
 			rtID = func(i uint) *uint { return &i }(rt.ID)
@@ -4096,6 +3934,9 @@ func handlePUTUsersIdPassword() echo.HandlerFunc {
 		db.GormDB.Model(&db.User{}).Where("id = ?", id).Updates(map[string]interface{}{
 			"password": string(h), "password_changed": true, "password_version": gorm.Expr("COALESCE(password_version, 1) + 1"),
 		})
+		if uid, ok := parseUintParam(id); ok {
+			identityRevokeAllAudited(uid, "administrator reset the password")
+		}
 
 		token := c.Get("user").(*jwt.Token)
 		claims := token.Claims.(*UserClaims)
@@ -4121,6 +3962,9 @@ func handleDELETEUsersId() echo.HandlerFunc {
 		}
 		if res.RowsAffected == 0 {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Cannot delete primary admin user or user not found"})
+		}
+		if uid, ok := parseUintParam(id); ok {
+			purgeUserIdentity(uid)
 		}
 
 		token := c.Get("user").(*jwt.Token)
@@ -4230,43 +4074,37 @@ func handleGETAlertsRules() echo.HandlerFunc {
 }
 
 // handleGETSettings returns the global application settings (SMTP, OAuth,
-// backup/archival, scanning). All secret-bearing fields are masked to
-// "********" rather than returned in plaintext (see docs/SECURITY.md).
+// backup/archival, scanning). Secrets are never returned: each secret field is
+// an empty string (kept so older clients still find the key) and a has_<field>
+// flag says whether one is stored. See docs/SECURITY.md.
 func handleGETSettings() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var settings db.Setting
 		db.GormDB.FirstOrCreate(&settings, db.Setting{ID: 1})
 
-		maskSecret := func(s string) string {
-			if s != "" {
-				return "********"
-			}
-			return ""
-		}
-		return c.JSON(http.StatusOK, map[string]interface{}{
+		resp := map[string]interface{}{
 			"metrics_retention_days": settings.MetricsRetentionDays,
 			"smtp_host":              settings.SmtpHost,
 			"smtp_port":              settings.SmtpPort,
 			"smtp_user":              settings.SmtpUser,
-			"smtp_pass":              maskSecret(settings.SmtpPass),
+			"smtp_pass":              "",
 			"google_client_id":       settings.GoogleClientID,
-			"google_client_secret":   maskSecret(settings.GoogleClientSecret),
+			"google_client_secret":   "",
 			// Webhook URLs embed bearer-equivalent secrets in their path (e.g. Slack's
-			// /services/T../B../XXXX segment) — mask like any other credential.
-			"slack_webhook_url":    maskSecret(settings.SlackWebhookUrl),
-			"msteams_webhook_url":  maskSecret(settings.MSTeamsWebhookUrl),
-			"gchat_webhook_url":    maskSecret(settings.GChatWebhookUrl),
-			"generic_webhook_url":  maskSecret(settings.GenericWebhookUrl),
-			"alerts_email_address": settings.AlertsEmailAddress,
-			"backup_enabled":       settings.BackupEnabled,
-			"backup_provider":      settings.BackupProvider,
-			"backup_cron":          settings.BackupCron,
-			"backup_bucket":        settings.BackupBucket,
-			"backup_region":        settings.BackupRegion,
-			"backup_endpoint":      settings.BackupEndpoint,
-			// backup_auth1 can hold a full GCS service-account JSON key — mask it too.
-			"backup_auth1":           maskSecret(settings.BackupAuth1),
-			"backup_auth2":           maskSecret(settings.BackupAuth2),
+			// /services/T../B../XXXX segment), so they are treated like any credential.
+			"slack_webhook_url":      "",
+			"msteams_webhook_url":    "",
+			"gchat_webhook_url":      "",
+			"generic_webhook_url":    "",
+			"alerts_email_address":   settings.AlertsEmailAddress,
+			"backup_enabled":         settings.BackupEnabled,
+			"backup_provider":        settings.BackupProvider,
+			"backup_cron":            settings.BackupCron,
+			"backup_bucket":          settings.BackupBucket,
+			"backup_region":          settings.BackupRegion,
+			"backup_endpoint":        settings.BackupEndpoint,
+			"backup_auth1":           "", // can hold a full GCS service-account JSON key
+			"backup_auth2":           "",
 			"archival_enabled":       settings.ArchivalEnabled,
 			"archive_metrics":        settings.ArchiveMetrics,
 			"archive_logs":           settings.ArchiveLogs,
@@ -4275,18 +4113,23 @@ func handleGETSettings() echo.HandlerFunc {
 			"archival_bucket":        settings.ArchivalBucket,
 			"archival_region":        settings.ArchivalRegion,
 			"archival_endpoint":      settings.ArchivalEndpoint,
-			"archival_auth1":         maskSecret(settings.ArchivalAuth1),
-			"archival_auth2":         maskSecret(settings.ArchivalAuth2),
+			"archival_auth1":         "",
+			"archival_auth2":         "",
 			"auto_scan_enabled":      settings.AutoScanEnabled,
 			"scheduled_scan_enabled": settings.ScheduledScanEnabled,
 			"scheduled_scan_cron":    settings.ScheduledScanCron,
-		})
+		}
+		for k, v := range vaultSettingsHasFlags(settings) {
+			resp[k] = v
+		}
+		return c.JSON(http.StatusOK, resp)
 	}
 }
 
-// handlePUTSettings saves the global application settings. Any secret field
-// submitted back as the "********" mask placeholder is treated as unchanged
-// and the previously stored value is preserved instead of being overwritten.
+// handlePUTSettings saves the global application settings. A secret field that
+// is absent or blank keeps the stored value, a new value replaces it, and
+// clear_<field>: true removes it (the legacy "********" placeholder is also
+// read as "unchanged").
 func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var payload struct {
@@ -4323,6 +4166,17 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 			AutoScanEnabled      bool   `json:"auto_scan_enabled"`
 			ScheduledScanEnabled bool   `json:"scheduled_scan_enabled"`
 			ScheduledScanCron    string `json:"scheduled_scan_cron"`
+
+			ClearSmtpPass           bool `json:"clear_smtp_pass"`
+			ClearGoogleClientSecret bool `json:"clear_google_client_secret"`
+			ClearSlackWebhookUrl    bool `json:"clear_slack_webhook_url"`
+			ClearMSTeamsWebhookUrl  bool `json:"clear_msteams_webhook_url"`
+			ClearGChatWebhookUrl    bool `json:"clear_gchat_webhook_url"`
+			ClearGenericWebhookUrl  bool `json:"clear_generic_webhook_url"`
+			ClearBackupAuth1        bool `json:"clear_backup_auth1"`
+			ClearBackupAuth2        bool `json:"clear_backup_auth2"`
+			ClearArchivalAuth1      bool `json:"clear_archival_auth1"`
+			ClearArchivalAuth2      bool `json:"clear_archival_auth2"`
 		}
 		if err := c.Bind(&payload); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request"})
@@ -4331,49 +4185,12 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 		var s db.Setting
 		db.GormDB.First(&s, 1)
 
-		if payload.SmtpPass == "********" {
-			payload.SmtpPass = s.SmtpPass
-		}
-		if payload.GoogleClientSecret == "********" {
-			payload.GoogleClientSecret = s.GoogleClientSecret
-		}
-		if payload.BackupAuth1 == "********" {
-			payload.BackupAuth1 = s.BackupAuth1
-		}
-		if payload.BackupAuth2 == "********" {
-			payload.BackupAuth2 = s.BackupAuth2
-		}
-		if payload.ArchivalAuth1 == "********" {
-			payload.ArchivalAuth1 = s.ArchivalAuth1
-		}
-		if payload.ArchivalAuth2 == "********" {
-			payload.ArchivalAuth2 = s.ArchivalAuth2
-		}
-		if payload.SlackWebhookUrl == "********" {
-			payload.SlackWebhookUrl = s.SlackWebhookUrl
-		}
-		if payload.MSTeamsWebhookUrl == "********" {
-			payload.MSTeamsWebhookUrl = s.MSTeamsWebhookUrl
-		}
-		if payload.GChatWebhookUrl == "********" {
-			payload.GChatWebhookUrl = s.GChatWebhookUrl
-		}
-		if payload.GenericWebhookUrl == "********" {
-			payload.GenericWebhookUrl = s.GenericWebhookUrl
-		}
-
-		err := db.GormDB.Model(&db.Setting{}).Where("id = ?", 1).Updates(map[string]interface{}{
+		updates := map[string]interface{}{
 			"metrics_retention_days": payload.MetricsRetentionDays,
 			"smtp_host":              payload.SmtpHost,
 			"smtp_port":              payload.SmtpPort,
 			"smtp_user":              payload.SmtpUser,
-			"smtp_pass":              payload.SmtpPass,
 			"google_client_id":       payload.GoogleClientID,
-			"google_client_secret":   payload.GoogleClientSecret,
-			"slack_webhook_url":      payload.SlackWebhookUrl,
-			"ms_teams_webhook_url":   payload.MSTeamsWebhookUrl,
-			"g_chat_webhook_url":     payload.GChatWebhookUrl,
-			"generic_webhook_url":    payload.GenericWebhookUrl,
 			"alerts_email_address":   payload.AlertsEmailAddress,
 			"backup_enabled":         payload.BackupEnabled,
 			"backup_provider":        payload.BackupProvider,
@@ -4381,8 +4198,6 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 			"backup_bucket":          payload.BackupBucket,
 			"backup_region":          payload.BackupRegion,
 			"backup_endpoint":        payload.BackupEndpoint,
-			"backup_auth1":           payload.BackupAuth1,
-			"backup_auth2":           payload.BackupAuth2,
 			"archival_enabled":       payload.ArchivalEnabled,
 			"archive_metrics":        payload.ArchiveMetrics,
 			"archive_logs":           payload.ArchiveLogs,
@@ -4391,12 +4206,26 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 			"archival_bucket":        payload.ArchivalBucket,
 			"archival_region":        payload.ArchivalRegion,
 			"archival_endpoint":      payload.ArchivalEndpoint,
-			"archival_auth1":         payload.ArchivalAuth1,
-			"archival_auth2":         payload.ArchivalAuth2,
 			"auto_scan_enabled":      payload.AutoScanEnabled,
 			"scheduled_scan_enabled": payload.ScheduledScanEnabled,
 			"scheduled_scan_cron":    payload.ScheduledScanCron,
-		}).Error
+		}
+		for column, value := range vaultSecretUpdates(map[string]vaultSecretInput{
+			"smtp_pass":            {payload.SmtpPass, payload.ClearSmtpPass},
+			"google_client_secret": {payload.GoogleClientSecret, payload.ClearGoogleClientSecret},
+			"slack_webhook_url":    {payload.SlackWebhookUrl, payload.ClearSlackWebhookUrl},
+			"ms_teams_webhook_url": {payload.MSTeamsWebhookUrl, payload.ClearMSTeamsWebhookUrl},
+			"g_chat_webhook_url":   {payload.GChatWebhookUrl, payload.ClearGChatWebhookUrl},
+			"generic_webhook_url":  {payload.GenericWebhookUrl, payload.ClearGenericWebhookUrl},
+			"backup_auth1":         {payload.BackupAuth1, payload.ClearBackupAuth1},
+			"backup_auth2":         {payload.BackupAuth2, payload.ClearBackupAuth2},
+			"archival_auth1":       {payload.ArchivalAuth1, payload.ClearArchivalAuth1},
+			"archival_auth2":       {payload.ArchivalAuth2, payload.ClearArchivalAuth2},
+		}) {
+			updates[column] = value
+		}
+
+		err := db.GormDB.Model(&db.Setting{}).Where("id = ?", 1).Updates(updates).Error
 
 		if err != nil {
 			log.Println("Failed to update global settings:", err)
@@ -4459,8 +4288,12 @@ func handleGETAlertsRulesId() echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
+		ruleID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Rule not found"})
+		}
 		var r alerts.AlertRule
-		if err := db.GormDB.First(&r, id).Error; err != nil {
+		if err := db.GormDB.First(&r, ruleID).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Rule not found"})
 		}
 		return c.JSON(http.StatusOK, r)
@@ -4504,6 +4337,16 @@ func handlePOSTAlertsRules(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 		emailAddress := strings.TrimSpace(c.FormValue("email_address"))
 		metricCPUThreshold, _ := strconv.ParseFloat(c.FormValue("metric_cpu_threshold"), 64)
 		metricMemThreshold, _ := strconv.ParseFloat(c.FormValue("metric_mem_threshold"), 64)
+		extras, errMsg := parseAlertRuleExtras(c, containerPattern, int64(metricMemThreshold))
+		if errMsg != "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": errMsg})
+		}
+
+		var sameName int64
+		db.GormDB.Model(&alerts.AlertRule{}).Where("name = ?", name).Count(&sameName)
+		if sameName > 0 {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "an alert rule with this name already exists"})
+		}
 
 		r := alerts.AlertRule{
 			Name: name, ContainerPattern: containerPattern, EventTypes: eventTypes, LogPattern: logPattern,
@@ -4512,8 +4355,12 @@ func handlePOSTAlertsRules(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 			EnableGenericWebhook: enableGenericWebhook, EnableEmail: enableEmail, EmailAddress: emailAddress,
 			MetricCPUThreshold: metricCPUThreshold, MetricMemThreshold: int64(metricMemThreshold),
 		}
+		applyAlertRuleExtras(&r, extras)
 
-		db.GormDB.Create(&r)
+		if err := db.GormDB.Create(&r).Error; err != nil {
+			log.Printf("[API] Failed to create alert rule %q: %v", name, err)
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to create rule"})
+		}
 
 		token := c.Get("user").(*jwt.Token)
 		userClaims := token.Claims.(*UserClaims)
@@ -4555,7 +4402,7 @@ func handleGETGitopsProjects() echo.HandlerFunc {
 			projects = filtered
 		}
 
-		return c.JSON(http.StatusOK, projects)
+		return c.JSON(http.StatusOK, toGitProjectViews(projects))
 	}
 }
 
@@ -4571,9 +4418,28 @@ func handlePOSTGitopsProjects() echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
 		}
 
-		var project db.GitProject
-		if err := c.Bind(&project); err != nil {
+		var req struct {
+			Name           string `json:"name"`
+			SourceType     string `json:"source_type"`
+			ComposeContent string `json:"compose_content"`
+			RepoURL        string `json:"repo_url"`
+			Branch         string `json:"branch"`
+			ComposePath    string `json:"compose_path"`
+			AuthToken      string `json:"auth_token"`
+			TargetNode     string `json:"target_node"`
+		}
+		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
+		}
+		project := db.GitProject{
+			Name:           req.Name,
+			SourceType:     req.SourceType,
+			ComposeContent: req.ComposeContent,
+			RepoURL:        req.RepoURL,
+			Branch:         req.Branch,
+			ComposePath:    req.ComposePath,
+			AuthToken:      req.AuthToken,
+			TargetNode:     req.TargetNode,
 		}
 
 		if strings.HasPrefix(project.Branch, "-") || strings.HasPrefix(project.RepoURL, "-") {
@@ -4593,7 +4459,7 @@ func handlePOSTGitopsProjects() echo.HandlerFunc {
 			log.Printf("Failed to create GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to create project"})
 		}
-		return c.JSON(http.StatusOK, project)
+		return c.JSON(http.StatusOK, toGitProjectView(project))
 	}
 }
 
@@ -4611,8 +4477,12 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
+		projectID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+		}
 		var project db.GitProject
-		if err := db.GormDB.First(&project, id).Error; err != nil {
+		if err := db.GormDB.First(&project, projectID).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 		}
 
@@ -4637,6 +4507,7 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 			Name           string `json:"name"`
 			RepoURL        string `json:"repo_url"`
 			AuthToken      string `json:"auth_token"`
+			ClearAuthToken bool   `json:"clear_auth_token"`
 			TargetNode     string `json:"target_node"`
 		}
 		if err := c.Bind(&updateData); err != nil {
@@ -4663,8 +4534,12 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 		if updateData.RepoURL != "" {
 			updates["repo_url"] = updateData.RepoURL
 		}
-		if updateData.AuthToken != "" || project.AuthToken != "" {
-			// Save token even if empty, to allow clearing it
+		switch {
+		case project.SourceType == "inline" || updateData.ClearAuthToken:
+			// Inline projects never use a token; otherwise only an explicit
+			// request removes a stored one.
+			updates["auth_token"] = ""
+		case updateData.AuthToken != "":
 			updates["auth_token"] = updateData.AuthToken
 		}
 		// Always update target_node, even if empty — allows clearing it.
@@ -4680,7 +4555,7 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 			log.Printf("Failed to update GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update project"})
 		}
-		return c.JSON(http.StatusOK, project)
+		return c.JSON(http.StatusOK, toGitProjectView(project))
 	}
 }
 
@@ -4698,8 +4573,12 @@ func handlePOSTGitopsProjectsIdSync() echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
+		projectID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+		}
 		var project db.GitProject
-		if err := db.GormDB.First(&project, id).Error; err != nil {
+		if err := db.GormDB.First(&project, projectID).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 		}
 
@@ -4739,8 +4618,12 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
+		projectID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+		}
 		var project db.GitProject
-		if err := db.GormDB.First(&project, id).Error; err != nil {
+		if err := db.GormDB.First(&project, projectID).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 		}
 
@@ -4758,7 +4641,7 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 			}
 		}
 
-		if err := db.GormDB.Delete(&db.GitProject{}, id).Error; err != nil {
+		if err := db.GormDB.Delete(&db.GitProject{}, projectID).Error; err != nil {
 			log.Printf("Failed to delete GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete project"})
 		}
@@ -4777,9 +4660,13 @@ func handleGETGitopsProjectsIdDeployments() echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
+		projectID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+		}
 
 		var project db.GitProject
-		if err := db.GormDB.First(&project, id).Error; err != nil {
+		if err := db.GormDB.First(&project, projectID).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 		}
 
@@ -4814,9 +4701,13 @@ func handlePUTAlertsRulesId(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
+		ruleID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Rule not found"})
+		}
 
 		var r alerts.AlertRule
-		if err := db.GormDB.First(&r, id).Error; err != nil {
+		if err := db.GormDB.First(&r, ruleID).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Rule not found"})
 		}
 
@@ -4855,8 +4746,18 @@ func handlePUTAlertsRulesId(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 		emailAddress := strings.TrimSpace(c.FormValue("email_address"))
 		metricCPUThreshold, _ := strconv.ParseFloat(c.FormValue("metric_cpu_threshold"), 64)
 		metricMemThreshold, _ := strconv.ParseFloat(c.FormValue("metric_mem_threshold"), 64)
+		extras, errMsg := parseAlertRuleExtras(c, containerPattern, int64(metricMemThreshold))
+		if errMsg != "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": errMsg})
+		}
 
-		if err := db.GormDB.Model(&r).Updates(map[string]interface{}{
+		var sameName int64
+		db.GormDB.Model(&alerts.AlertRule{}).Where("name = ? AND id <> ?", name, ruleID).Count(&sameName)
+		if sameName > 0 {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "an alert rule with this name already exists"})
+		}
+
+		updates := map[string]interface{}{
 			"name":                   name,
 			"container_pattern":      containerPattern,
 			"event_types":            eventTypes,
@@ -4871,7 +4772,11 @@ func handlePUTAlertsRulesId(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 			"email_address":          emailAddress,
 			"metric_cpu_threshold":   metricCPUThreshold,
 			"metric_mem_threshold":   metricMemThreshold,
-		}).Error; err != nil {
+		}
+		for column, value := range extras {
+			updates[column] = value
+		}
+		if err := db.GormDB.Model(&r).Updates(updates).Error; err != nil {
 			log.Printf("[API] Failed to update alert rule %s: %v", id, err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update rule"})
 		}
@@ -4892,7 +4797,11 @@ func handleDELETEAlertsRulesId(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
-		db.GormDB.Delete(&alerts.AlertRule{}, id)
+		ruleID, ok := parseUintParam(id)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Rule not found"})
+		}
+		db.GormDB.Delete(&alerts.AlertRule{}, ruleID)
 
 		token := c.Get("user").(*jwt.Token)
 		userClaims := token.Claims.(*UserClaims)
@@ -4930,6 +4839,12 @@ func handlePOSTAlertsRulesBulkChannels(alertMgr *alerts.AlertManager) echo.Handl
 			EnableGChat          bool  `json:"enable_gchat"`
 			EnableGenericWebhook bool  `json:"enable_generic_webhook"`
 			EnableEmail          bool  `json:"enable_email"`
+			// The native channels are optional so a client that predates them
+			// leaves them as they are instead of switching them off.
+			EnableNtfy     *bool `json:"enable_ntfy"`
+			EnableTelegram *bool `json:"enable_telegram"`
+			EnableDiscord  *bool `json:"enable_discord"`
+			EnablePushover *bool `json:"enable_pushover"`
 		}
 		if err := c.Bind(&payload); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
@@ -4938,15 +4853,24 @@ func handlePOSTAlertsRulesBulkChannels(alertMgr *alerts.AlertManager) echo.Handl
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "No rules selected"})
 		}
 
+		updates := map[string]interface{}{
+			"enable_slack":           payload.EnableSlack,
+			"enable_ms_teams":        payload.EnableMSTeams,
+			"enable_g_chat":          payload.EnableGChat,
+			"enable_generic_webhook": payload.EnableGenericWebhook,
+			"enable_email":           payload.EnableEmail,
+		}
+		for column, flag := range map[string]*bool{
+			"enable_ntfy": payload.EnableNtfy, "enable_telegram": payload.EnableTelegram,
+			"enable_discord": payload.EnableDiscord, "enable_pushover": payload.EnablePushover,
+		} {
+			if flag != nil {
+				updates[column] = *flag
+			}
+		}
 		err := db.GormDB.Model(&alerts.AlertRule{}).
 			Where("id IN ?", payload.RuleIDs).
-			Updates(map[string]interface{}{
-				"enable_slack":           payload.EnableSlack,
-				"enable_ms_teams":        payload.EnableMSTeams,
-				"enable_g_chat":          payload.EnableGChat,
-				"enable_generic_webhook": payload.EnableGenericWebhook,
-				"enable_email":           payload.EnableEmail,
-			}).Error
+			Updates(updates).Error
 
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Database update failed"})
@@ -4967,6 +4891,10 @@ func handleDELETEAlertsHistory() echo.HandlerFunc {
 		if err := db.GormDB.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&db.AlertHistory{}).Error; err != nil {
 			log.Printf("[API] Failed to clear alert history: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to clear history"})
+		}
+		// Per-target delivery rows belong to the history rows just removed.
+		if err := db.GormDB.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&alerts.AlertDelivery{}).Error; err != nil {
+			log.Printf("[API] Failed to clear alert deliveries: %v", err)
 		}
 		return c.NoContent(http.StatusOK)
 	}
@@ -5271,8 +5199,8 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 		}
 
 		var shellUser db.User
-		err = db.GormDB.Select("can_shell").Where("id = ? AND is_active = ?", userClaims.ID, true).First(&shellUser).Error
-		if err != nil || !shellUser.CanShell {
+		err = db.GormDB.Preload("Team").Where("id = ? AND is_active = ?", userClaims.ID, true).First(&shellUser).Error
+		if err != nil || !(shellUser.CanShell || (shellUser.Team != nil && shellUser.Team.CanShell)) {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Shell access is not permitted for this account."})
 		}
 
@@ -5280,6 +5208,11 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 			nodeID, containerName, containerImage, remote := cluster.FindSpokeContainer(id)
 			if remote {
 				if inspectContainerExcluded(userClaims.IsAdmin, containerName, containerImage) {
+					return c.NoContent(http.StatusNotFound)
+				}
+				// A shell inside LightHouse itself is a shell next to the Docker
+				// socket, so only admins may open one.
+				if !userClaims.IsAdmin && isLightHouseSelfContainer(containerName, containerImage) {
 					return c.NoContent(http.StatusNotFound)
 				}
 				if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, containerName) {
@@ -5338,6 +5271,9 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 			return c.NoContent(http.StatusNotFound)
 		}
 		containerName := strings.TrimPrefix(container.Container.Name, "/")
+		if !userClaims.IsAdmin && isLightHouseSelfContainer(containerName, shellImage) {
+			return c.NoContent(http.StatusNotFound)
+		}
 
 		// Regex Access Check
 		if !userClaims.IsAdmin {
@@ -5384,6 +5320,11 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 			TTY:          true,
 			Cmd:          []string{shellCmd},
 		}
+
+		// Interactive shells are audited: they are shell-equivalent access, and the
+		// out-of-band exec detection relies on this entry to tell them from a
+		// docker exec made outside LightHouse.
+		logAudit(userClaims.ID, userClaims.Username, "SHELL", "Container:"+containerName, "Success", "Opened an interactive shell ("+shellCmd+")")
 
 		execResult, err := cli.ExecCreate(ctx, id, execConfig)
 		if err != nil {

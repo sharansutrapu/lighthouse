@@ -1,17 +1,18 @@
-// Package backup schedules and performs full database backups (SQLite file or
-// Postgres dump, tar.gz compressed) to a configured cloud storage provider,
-// so a LightHouse deployment can be restored after data loss.
+// Package backup schedules, performs, verifies and restores full database
+// backups: a tar.gz of a consistent snapshot (SQLite VACUUM INTO, or pg_dump for
+// PostgreSQL) plus a manifest, optionally encrypted with the vault key, kept in
+// a local directory or S3, GCS or Azure storage under a retention policy. A
+// backup is only worth what a restore of it proves, so the package also
+// downloads, decrypts and inspects backups on demand (see verify.go) and stages
+// a verified restore for the next start (see restore.go).
 package backup
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"os"
-	"path/filepath"
+	"sync"
 	"time"
 
 	"lighthouse/alerts"
@@ -22,13 +23,22 @@ import (
 
 var scheduler *cron.Cron
 var currentEntryID cron.EntryID
+var schedMu sync.Mutex
 
-// InitScheduler starts the backup background process
-func InitScheduler() {
+// ensureScheduler lazily creates and starts the cron runner. Callers must hold
+// schedMu.
+func ensureScheduler() {
 	if scheduler == nil {
 		scheduler = cron.New()
 		scheduler.Start()
 	}
+}
+
+// InitScheduler starts the backup background process
+func InitScheduler() {
+	schedMu.Lock()
+	ensureScheduler()
+	schedMu.Unlock()
 	ReloadSchedule()
 }
 
@@ -36,8 +46,13 @@ func InitScheduler() {
 func ReloadSchedule() {
 	var settings db.Setting
 	if err := db.GormDB.First(&settings, 1).Error; err != nil {
+		log.Printf("[Backup] Could not load the backup settings, schedule unchanged: %v", err)
 		return
 	}
+
+	schedMu.Lock()
+	defer schedMu.Unlock()
+	ensureScheduler()
 
 	if currentEntryID != 0 {
 		scheduler.Remove(currentEntryID)
@@ -65,104 +80,26 @@ func ReloadSchedule() {
 	}
 }
 
-// RunBackup zips the database and uploads to the configured cloud provider
+// RunBackup takes one backup to the provider named in the settings, with the
+// encryption and retention configured in ConfigSource. It is what the cron job
+// and the "test backup" button call.
 func RunBackup(s db.Setting) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	var provider StorageProvider
-	var err error
-
-	switch s.BackupProvider {
-	case "s3":
-		provider, err = NewS3Provider(s.BackupEndpoint, s.BackupAuth1, s.BackupAuth2, s.BackupRegion)
-	case "gcs":
-		provider, err = NewGCSProvider(ctx, s.BackupAuth1)
-	case "azure":
-		provider, err = NewAzureProvider(s.BackupAuth1, s.BackupAuth2)
-	default:
-		return fmt.Errorf("unknown backup provider: %s", s.BackupProvider)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to initialize provider %s: %v", s.BackupProvider, err)
-	}
-
-	// Create gzip
-	dbPath := "lighthouse.db"
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		return fmt.Errorf("database file %s not found", dbPath)
-	}
-
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
-	archiveName := fmt.Sprintf("lighthouse_backup_%s.tar.gz", timestamp)
-	archivePath := filepath.Join(os.TempDir(), archiveName)
-
-	if err := compressFile(dbPath, archivePath); err != nil {
-		return fmt.Errorf("failed to compress database: %v", err)
-	}
-	defer os.Remove(archivePath)
-
-	// Upload
-	if os.Getenv("TEST_UPLOAD_SKIP") != "1" {
-		if err := provider.Upload(ctx, s.BackupBucket, archiveName, archivePath); err != nil {
-			return fmt.Errorf("upload failed: %v", err)
-		}
-	}
-
-	return nil
-}
-
-// compressFile wraps src (the SQLite database file) into a gzipped tar
-// archive at dst, ready for upload to cloud storage.
-func compressFile(src, dst string) error {
-	out, err := os.Create(dst)
+	cfg := ConfigSource()
+	store, bucket, err := StoreFromSettings(ctx, s, cfg.LocalDir)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-
-	gw := gzip.NewWriter(out)
-	defer gw.Close()
-
-	tw := tar.NewWriter(gw)
-	defer tw.Close()
-
-	f, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	info, err := os.Stat(src)
-	if os.Getenv("TEST_STAT_ERR") == "1" {
-		err = fmt.Errorf("mock stat error")
-	}
-	if err != nil {
-		return err
-	}
-
-	header, err := tar.FileInfoHeader(info, info.Name())
-	if os.Getenv("TEST_HEADER_ERR") == "1" {
-		err = fmt.Errorf("mock header error")
-	}
-	if err != nil {
-		return err
-	}
-
-	header.Name = filepath.Base(src)
-	if os.Getenv("TEST_WRITEHEADER_ERR") == "1" {
-		header.Size = -1 // Invalid size to trigger error
-	}
-	if err := tw.WriteHeader(header); err != nil {
-		return err
-	}
-
-	_, err = io.Copy(tw, f)
-	if os.Getenv("TEST_COPY_ERR") == "1" {
-		err = fmt.Errorf("mock copy error")
-	}
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err = Run(ctx, RunOptions{
+		Store:      store,
+		Bucket:     bucket,
+		Kind:       KindBackup,
+		Reason:     "scheduled",
+		Encrypt:    cfg.Encrypt,
+		Retention:  cfg.Retention,
+		SkipUpload: os.Getenv("TEST_UPLOAD_SKIP") == "1",
+	})
+	return err
 }

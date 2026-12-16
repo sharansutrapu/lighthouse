@@ -124,7 +124,18 @@
                 </div>
                 <div class="input-group">
                   <label>Auth Token (Optional)</label>
-                  <input v-model="form.auth_token" type="password" class="premium-input" placeholder="For private repositories" />
+                  <input
+                    v-model="form.auth_token"
+                    type="password"
+                    class="premium-input"
+                    autocomplete="new-password"
+                    :disabled="form.clear_auth_token"
+                    :placeholder="form.has_auth_token ? 'Token configured — leave blank to keep it' : 'For private repositories'"
+                  />
+                  <label v-if="form.id && form.has_auth_token" class="token-clear">
+                    <input type="checkbox" v-model="form.clear_auth_token" />
+                    Remove the stored token
+                  </label>
                 </div>
                 <div class="input-group">
                   <label>Compose File Path</label>
@@ -225,16 +236,20 @@ const isActionLoading = ref(false);
 
 const fileInput = ref(null);
 
-const form = ref({
+const emptyForm = () => ({
   id: null,
   name: '',
   source_type: 'git',
   repo_url: '',
   branch: 'main',
   auth_token: '',
+  has_auth_token: false,
+  clear_auth_token: false,
   compose_path: 'docker-compose.yml',
   compose_content: ''
 });
+
+const form = ref(emptyForm());
 
 const showHistoryModal = ref(false);
 const historyLoading = ref(false);
@@ -258,21 +273,23 @@ const loadProjects = async () => {
 };
 
 // openModal opens the create/edit form, pre-filled if editing an existing
-// project (auth_token is always left blank — it's never sent back from the API).
+// project. The token itself is never sent back from the API; the server only
+// reports has_auth_token, so a blank field means "keep the stored token".
 const openModal = (project) => {
   if (project) {
-    form.value = { 
-      id: project.id, 
-      name: project.name, 
+    form.value = {
+      ...emptyForm(),
+      id: project.id,
+      name: project.name,
       source_type: project.source_type || 'git',
-      repo_url: project.repo_url, 
-      branch: project.branch, 
-      auth_token: '', 
+      repo_url: project.repo_url,
+      branch: project.branch,
+      has_auth_token: !!project.has_auth_token,
       compose_path: project.compose_path || 'docker-compose.yml',
       compose_content: project.compose_content || ''
     };
   } else {
-    form.value = { id: null, name: '', source_type: 'git', repo_url: '', branch: 'main', auth_token: '', compose_path: 'docker-compose.yml', compose_content: '' };
+    form.value = emptyForm();
   }
   showModal.value = true;
 };
@@ -493,6 +510,15 @@ onMounted(() => {
   overflow-y: auto;
   white-space: pre-wrap;
   color: var(--text-mute);
+}
+.token-clear {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--text-mute);
+  cursor: pointer;
 }
 
 @media (max-width: 640px) {

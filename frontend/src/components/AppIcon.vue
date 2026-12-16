@@ -25,10 +25,13 @@ import { computed } from "vue";
 import { icons } from "../utils/icons";
 
 const props = defineProps({
-  name: { type: String, required: true },
+  name: { type: String, default: "" },
+  // Inline icon elements ([{ tag, attrs }]) for features that bring their own
+  // glyph instead of registering one in utils/icons.js.
+  elements: { type: Array, default: null },
   size: { type: [Number, String], default: null },
   strokeWidth: { type: [Number, String], default: 2.5 },
 });
 
-const icon = computed(() => icons[props.name] ?? null);
+const icon = computed(() => props.elements ?? icons[props.name] ?? null);
 </script>

@@ -112,11 +112,13 @@ The backend is the core of the application. It handles:
 - **Real-time Streaming**: Efficiently tails Docker logs and streams them to the client via WebSockets.
 - **GitOps Management**: Clones remote Git repositories and orchestrates deployments using `docker compose` in isolated workspaces.
 - **Security Scanning**: Integrates with Trivy to execute localized image vulnerability scans directly against the Docker daemon.
-- **Alerting Engine**: Monitors container health and logs, dispatching alerts to webhooks and email based on customizable rules.
+- **Alerting Engine** (`alerts/`): Evaluates customizable rules against Docker events, container log lines and CPU/memory/disk metrics (on a hub also against the containers and nodes that spokes report), groups bursts, applies cooldowns, maintenance windows and silences, files alerts into incidents, and delivers what is left to Slack, Teams, Google Chat, webhooks, email, ntfy, Telegram, Discord and Pushover with one delivery record per destination.
 - **Cloud Backups**: Natively pushes scheduled `lighthouse.db` backups to AWS S3, Google Cloud Storage, or Azure Blob Storage.
 - **Log Archival**: Compresses and archives container log streams to cold cloud storage.
 - **MCP Server (AI Integration)**: Serves a Model Context Protocol server over HTTP Server-Sent Events (SSE) to allow AI agents secure, RBAC-filtered access to Docker operations.
-
+- **Fleet Posture**: A worker re-evaluates the Docker host, every container and every image in use every 15 minutes, and a single container whenever it is created, started or updated. About 28 rules (`PH-001`…) read plain *facts* distilled from `docker inspect`/`docker info` and stored scan results; findings are persisted (`posture_findings`, open → fixed, or accepted for up to 90 days), scored 0-100 (`round(100·e^(−points/60))`) with a daily/on-change trend (`posture_snapshots`, 180 days), and critical/high ones feed the Attention Inbox. Safe fixes are operations (`container.set_limits`, `container.set_restart_policy`).
+- **Runtime Detections**: A second subscriber of the shared Docker event stream matches ten rules (`DR-001`…, each with a MITRE ATT&CK for Containers technique): privileged/socket-mounting creates, containers created or entered outside LightHouse (correlated against the audit log), registries outside an allow-list, new public ports, host namespaces and mounts, changes to the LightHouse container, restart storms. Detections (`detections`, 30 days / 5000 rows, one per rule and subject per 10 minutes) feed audit, alerts and the Attention Inbox.
+- **Projects & Ownership**: Services are discovered from Compose labels and can be edited. `ResolveOwnership(kind, name, nodeID, labels)` answers "which project, environment and owner team does this belong to?" for any container, stack, volume, network or image, in this order: a manual assignment, the `lighthouse.project` / `lighthouse.env` / `lighthouse.owner` labels, the Compose project label, and (if enabled) an environment suffix on the name. Other features should call it instead of reading labels themselves.
 ### 2. The Frontend (Vue 3)
 A modern Single Page Application (SPA) that provides:
 - **Dashboard**: Real-time log viewer and container management.
@@ -130,6 +132,8 @@ Depending on your deployment mode, LightHouse uses either a local `lighthouse.db
 - **Container Stats**: Historical performance data (CPU/Memory).
 - **GitOps Projects**: Repository configuration and sync history.
 - **Alerting Rules**: Definitions for when to trigger notifications.
+- **Projects & Assignments**: Project metadata (owner team, runbook links) and manual ownership overrides. Both tables are bounded (500 projects, 5,000 assignments); assignments of containers and stacks expire 90 days after the resource disappears from every node.
+- **Alert History, Incidents, Silences and Deliveries**: What fired and where it went (one row per destination), alerts grouped per container or node with a timeline, and the temporary mutes admins set. Deliveries and resolved incidents are pruned together with the alert history, ended silences a week after they end.
 - **API Keys (MCP)**: Dedicated credentials used by AI agents to establish secure MCP sessions. Only a SHA-256 hash of each token is persisted; the plaintext is shown once at creation and never stored.
 
 ## 🔐 Security Model

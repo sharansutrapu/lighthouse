@@ -4,9 +4,11 @@ import App from './App.vue';
 import router from './router';
 import { sharedState } from './utils/sharedState';
 import { secureStorage } from './utils/storage';
+import { setSessionLostHandler } from './utils/authRefresh';
 
-// Application entry point: patches the global fetch() once to auto-logout on
-// an expired/invalid session or a deactivated account, then mounts the app.
+// Application entry point: wires the session-lost handler (used by apiFetch
+// once the refresh token has been refused), patches the global fetch() once to
+// react to a deactivated account and to forced MFA enrolment, then mounts the app.
 
 // forceLogout clears the stored session and sends the user back to /login.
 const forceLogout = () => {
@@ -22,9 +24,21 @@ const forceLogout = () => {
   }
 };
 
+// Expired or invalid sessions are handled in apiFetch: it refreshes the token
+// pair once and retries, and only calls this when the session is really over.
+setSessionLostHandler(forceLogout);
+
+// requireMfaEnrolment sends an administrator whose account policy demands MFA to
+// the page where it is set up.
+const requireMfaEnrolment = () => {
+  if (router.currentRoute.value.path !== '/account') {
+    router.replace({ path: '/account', query: { enrol: 'mfa' } }).catch(() => {});
+  }
+};
+
 // Monkey-patch window.fetch exactly once so every API call in the app
-// (regardless of which component made it) automatically triggers a logout on
-// a 401 (expired/invalid session) or a 403 flagged ACCOUNT_DEACTIVATED,
+// (regardless of which component made it) reacts to a 403 flagged
+// ACCOUNT_DEACTIVATED (sign out) or FORCE_MFA_ENROLMENT (go and enrol),
 // without every call site needing its own error-handling boilerplate.
 if (!window.__lighthouseFetchPatched) {
   const originalFetch = window.fetch.bind(window);
@@ -32,19 +46,15 @@ if (!window.__lighthouseFetchPatched) {
   window.fetch = async (...args) => {
     const response = await originalFetch(...args);
 
-    if (response?.status === 401) {
-      const requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && (args[0].url || args[0].href || String(args[0])));
-      const isLoginRequest = typeof requestUrl === 'string' && requestUrl.includes('/api/token');
-      if (!isLoginRequest) {
-        forceLogout();
-      }
-    } else if (response?.status === 403) {
+    if (response?.status === 403) {
       try {
         const contentType = response.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
           const payload = await response.clone().json();
           if (payload?.code === 'ACCOUNT_DEACTIVATED') {
             forceLogout();
+          } else if (payload?.code === 'FORCE_MFA_ENROLMENT') {
+            requireMfaEnrolment();
           }
         }
       } catch {

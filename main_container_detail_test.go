@@ -10,6 +10,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"lighthouse/cluster"
 	"lighthouse/db"
 )
@@ -500,7 +501,10 @@ func TestHandlePOSTContainersIdScan_Table(t *testing.T) {
 		{name: "hostile: invalid id", id: "../x", isAdmin: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusBadRequest},
 		{name: "hostile: invalid image query param", id: "c1", image: "--server=http://evil", isAdmin: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusBadRequest},
 		{name: "happy path: admin triggers scan (no image param)", id: "c1", isAdmin: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusOK},
-		{name: "happy path: authorized non-admin (CanRunScans) triggers scan with explicit image", id: "c1", image: "alpine:3.19", isAdmin: false, canScan: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusOK},
+		{name: "happy path: authorized non-admin (CanRunScans) triggers scan with the container's own image", id: "c1", image: "alpine", isAdmin: false, canScan: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusOK},
+		{name: "happy path: image reference matches after normalisation", id: "c1", image: "docker.io/library/alpine:latest", isAdmin: false, canScan: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusOK},
+		{name: "hostile: non-admin names an image the container does not run", id: "c1", image: "attacker/miner:latest", isAdmin: false, canScan: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusForbidden},
+		{name: "happy path: admin may name any valid image", id: "c1", image: "alpine:3.19", isAdmin: true, userID: 1, handler: inspectHandler("c1", "alpine", true), wantStatus: http.StatusOK},
 	}
 
 	for _, tc := range tests {
@@ -598,9 +602,36 @@ func TestHandleGETImagesScans_Table(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/images/scans?image="+tc.image, nil)
 			rec := httptest.NewRecorder()
 			c := e.NewContext(req, rec)
-			h := handleGETImagesScans()
+			mockUserContext(c, 1, true)
+			h := handleGETImagesScans(nil)
 			assert.NoError(t, h(c))
 			assert.Equal(t, tc.wantStatus, rec.Code)
 		})
 	}
+}
+
+// S-04: scan results used to be readable for any image name by anyone signed in.
+func TestHandleGETImagesScans_ScopedToVisibleImages(t *testing.T) {
+	setupMCPAuthzDB(t)
+	require.NoError(t, db.GormDB.Create(&db.ImageScanResult{Image: "nginx:alpine", Result: `{"ok":1}`}).Error)
+	require.NoError(t, db.GormDB.Create(&db.ImageScanResult{Image: "postgres:16", Result: `{"secret":1}`}).Error)
+	_, cli := newMCPDocker(t)
+
+	get := func(claims *UserClaims, image string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/images/scans?image="+image, nil)
+		rec := httptest.NewRecorder()
+		c := echo.New().NewContext(req, rec)
+		if claims != nil {
+			mockClaimsContext(c, claims)
+		}
+		require.NoError(t, handleGETImagesScans(cli)(c))
+		return rec
+	}
+
+	restricted := &UserClaims{ID: mcpStarter}
+	assert.Equal(t, http.StatusOK, get(restricted, "nginx:alpine").Code, "an image used by a visible container is readable")
+	assert.Equal(t, http.StatusNoContent, get(restricted, "postgres:16").Code, "other images look never-scanned")
+	assert.Equal(t, http.StatusNoContent, get(restricted, "never-heard-of-it").Code)
+	assert.Equal(t, http.StatusOK, get(&UserClaims{ID: mcpAdmin, IsAdmin: true}, "postgres:16").Code)
+	assert.Equal(t, http.StatusUnauthorized, get(nil, "nginx:alpine").Code)
 }

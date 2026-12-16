@@ -35,7 +35,7 @@ deployment, or vulnerability has been eliminated.
 | Vulnerability scans | Real Trivy scans in standalone and spoke modes, second scans/cache reuse, database/API persistence and visible failure records |
 | Scan authorization | Permission and container visibility enforced independently; malformed references and remote dispatch regressions |
 | Inspect confidentiality | Secrets redacted in parsed Docker data, duplicate raw JSON and MCP output; non-secret values preserved |
-| Authentication/tokens | Required password change, unauthenticated denial, JWT/PAT tests, hashed storage and revocation |
+| Authentication/tokens | Required password change, unauthenticated denial, JWT/PAT tests, hashed storage and revocation; TOTP (RFC 4226/6238 vectors, window, replay), MFA login and recovery codes, per-account lockout, session rotation/reuse detection/revocation, PAT scopes (REST and MCP matrix), expiry and IP allow-list, OIDC against a fake provider (happy path and forged/expired/wrong-audience/`none`/HS256 tokens) |
 | Authorization | Restricted-user cross-node denial, forbidden WebSocket access, live permission changes and current user/team health permissions |
 | Users/teams/settings/audit | Existing handler CRUD/error tests plus browser data-loading checks; masked settings round trips |
 | MCP | Tool authorization, token/context injection, inspect redaction and SSE fixture synchronization |

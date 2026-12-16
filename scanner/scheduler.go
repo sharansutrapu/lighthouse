@@ -55,52 +55,118 @@ func ReloadSchedule(cli *client.Client) {
 	}
 }
 
-// RunScheduledScans runs a scan on all currently running containers
+// RunScheduledScans scans the images of all currently running containers. An
+// image whose content was already scanned with the current vulnerability
+// database is not scanned again, and an image shared by several containers is
+// scanned once.
 func RunScheduledScans(cli *client.Client) {
 	log.Println("[Scanner] Starting scheduled vulnerability scan sweep...")
-	containers, err := cli.ContainerList(context.Background(), client.ContainerListOptions{All: false})
+	stats, err := SweepRunning(context.Background(), cli, 0)
 	if err != nil {
 		log.Printf("[Scanner] Failed to list containers for scheduled scan: %v", err)
 		return
 	}
-
-	for _, c := range containers.Items {
-		imageName := c.Image
-		if imageName == "" {
-			continue
-		}
-
-		_, _ = ExecuteAndSaveScan(context.Background(), cli, imageName)
-	}
-	log.Println("[Scanner] Scheduled vulnerability scan sweep complete.")
+	log.Printf("[Scanner] Scheduled vulnerability scan sweep complete: %d scanned, %d up to date, %d failed.", stats.Scanned, stats.UpToDate, stats.Failed)
 }
 
-// ExecuteAndSaveScan scans the image and saves the result to the DB. On
-// failure it still persists an error marker (rather than nothing at all) so
-// the UI can show "scan failed" instead of indistinguishable-from-never-run.
+// SweepStats summarises one pass over the running containers' images.
+type SweepStats struct {
+	Scanned  int
+	UpToDate int
+	Failed   int
+}
+
+// SweepRunning scans the images of running containers that are not covered by
+// a scan with the current vulnerability database, at most limit of them when
+// limit is positive (the rest are picked up by the next pass).
+func SweepRunning(ctx context.Context, cli *client.Client, limit int) (SweepStats, error) {
+	var stats SweepStats
+	containers, err := cli.ContainerList(ctx, client.ContainerListOptions{All: false})
+	if err != nil {
+		return stats, err
+	}
+
+	dbInfo, dbErr := EnsureTrivyDBFunc(ctx)
+	if dbErr != nil {
+		log.Printf("[Scanner] Vulnerability database refresh: %v", dbErr)
+	}
+
+	seenRef := map[string]bool{}
+	scannedNow := map[string]*db.ImageScanResult{} // digest -> result produced in this pass
+	for _, c := range containers.Items {
+		imageName := c.Image
+		if imageName == "" || seenRef[imageName] {
+			continue
+		}
+		seenRef[imageName] = true
+		if ctx.Err() != nil {
+			break
+		}
+
+		digest := NormalizeDigest(c.ImageID)
+		if digest == "" {
+			digest = ImageDigestFunc(ctx, cli, imageName)
+		}
+		if src := scannedNow[digest]; digest != "" && src != nil {
+			ensureAlias(imageName, src)
+			stats.UpToDate++
+			continue
+		}
+		if src := freshScanFor(digest, dbInfo); src != nil {
+			ensureAlias(imageName, src)
+			stats.UpToDate++
+			continue
+		}
+		if limit > 0 && stats.Scanned+stats.Failed >= limit {
+			break
+		}
+
+		if _, err := ExecuteAndSaveScan(ctx, cli, imageName); err != nil {
+			stats.Failed++
+			continue
+		}
+		stats.Scanned++
+		if digest != "" {
+			if rec, err := LatestScan(imageName); err == nil {
+				scannedNow[digest] = rec
+			}
+		}
+	}
+	return stats, nil
+}
+
+// ExecuteAndSaveScan scans the image and saves the result to the DB. An
+// explicit scan always runs; skipping work that is already up to date is the
+// sweep's job (SweepRunning). On failure it still persists an error marker
+// (rather than nothing at all) so the UI can show "scan failed" instead of
+// indistinguishable-from-never-run.
 func ExecuteAndSaveScan(ctx context.Context, cli *client.Client, imageName string) (map[string]interface{}, error) {
 	res, err := ScanImageFunc(ctx, cli, imageName)
 	if err != nil {
-		errBytes, _ := json.Marshal(map[string]string{"Error": err.Error()})
-		if dbErr := db.GormDB.Create(&db.ImageScanResult{Image: imageName, Result: string(errBytes)}).Error; dbErr != nil {
-			log.Printf("[Scanner] Failed to save scan error record for %s: %v", imageName, dbErr)
-		}
+		recordFailure(imageName, ImageDigestFunc(ctx, cli, imageName), err)
 		return nil, err
 	}
 
+	meta := popMeta(res)
+	if meta.ImageDigest == "" {
+		meta.ImageDigest = ImageDigestFunc(ctx, cli, imageName)
+	}
 	b, _ := json.Marshal(res)
 
-	err = db.GormDB.Create(&db.ImageScanResult{
-		Image:  imageName,
-		Result: string(b),
-	}).Error
-
-	if err != nil {
+	if _, err := recordScan(imageName, string(b), meta.ImageDigest, meta.DBUpdatedAt); err != nil {
 		log.Printf("[Scanner] Failed to save scan result for %s: %v", imageName, err)
 	}
 
 	if AlertCallback != nil {
 		AlertCallback(imageName, b)
+	}
+
+	// The SBOM only depends on the image content: one per digest, made after
+	// the scan result is safely stored, and never a reason to fail the scan.
+	if cli != nil && meta.ImageDigest != "" {
+		if err := EnsureSBOM(ctx, cli, imageName, meta.ImageDigest); err != nil {
+			log.Printf("[Scanner] %v", err)
+		}
 	}
 
 	return res, nil

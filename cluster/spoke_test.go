@@ -131,6 +131,9 @@ func TestSpokeConnectURL(t *testing.T) {
 }
 
 func TestStartSpokeAgent(t *testing.T) {
+	// The test hub is addressed as plain http://hub, which a spoke only
+	// accepts when the operator opts in to unencrypted WebSockets.
+	t.Setenv("HUB_ALLOW_INSECURE_WS", "true")
 	originalDialFunc := dialFunc
 	originalSyncInterval := syncInterval
 	originalReconnectInterval := reconnectInterval

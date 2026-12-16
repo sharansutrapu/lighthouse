@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -38,6 +39,10 @@ type UpdateCheckItem struct {
 
 func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		}
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 30*time.Second)
 		defer cancel()
 
@@ -54,6 +59,10 @@ func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 			}
 			// Skip lighthouse container self
 			if isLightHouseSelfContainer(name, ctr.Image) {
+				continue
+			}
+			// Update status of a workload the caller cannot see would reveal it.
+			if !claims.IsAdmin && !accessCanSee(claims, name, ctr.Image) {
 				continue
 			}
 
@@ -107,6 +116,17 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
+		// A user with can_start must not be able to update containers outside
+		// their visibility scope.
+		target, accessErr := resolveVisibleContainer(ctx, cli, userClaims.ID, userClaims.IsAdmin, true, req.ContainerID)
+		if accessErr != nil {
+			if accessErr.Audit {
+				logAudit(userClaims.ID, userClaims.Username, "UPDATE_APPLY", "Container:"+req.ContainerID, "Denied", accessErr.Message)
+			}
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		}
+		req.ContainerID = target.ID
+
 		// 1. Inspect target container
 		inspect, err := cli.ContainerInspect(ctx, req.ContainerID, client.ContainerInspectOptions{})
 		if err != nil {
@@ -124,6 +144,7 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 		// 2. Pull latest image
 		pullReader, err := cli.ImagePull(ctx, imageName, client.ImagePullOptions{})
 		if err != nil {
+			alerts.Global.TriggerContainerEvent("image_pull_error", containerName, fmt.Sprintf("Failed pulling latest image %s: %v", imageName, err))
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed pulling latest image %s: %v", imageName, err)})
 		}
 		_, _ = io.Copy(io.Discard, pullReader)
@@ -244,11 +265,10 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 
 func handleGETUpdateHistory() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		var logs []db.UpdateRollbackLog
-		db.GormDB.Order("timestamp desc").Limit(100).Find(&logs)
-		if logs == nil {
-			logs = []db.UpdateRollbackLog{}
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		return c.JSON(http.StatusOK, logs)
+		return c.JSON(http.StatusOK, visibleUpdateHistory(claims, 100))
 	}
 }

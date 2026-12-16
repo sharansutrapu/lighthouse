@@ -14,7 +14,21 @@
       </div>
 
       <div class="login-form">
-        <form @submit.prevent="login" style="display: flex; flex-direction: column; gap: 1.25rem;">
+        <form v-if="mfaToken" @submit.prevent="verifyMfa" style="display: flex; flex-direction: column; gap: 1.25rem;">
+          <div class="input-group">
+            <label>{{ useRecovery ? "Recovery code" : "Authentication code" }}</label>
+            <div class="premium-input-wrapper">
+              <input v-model="mfaCode" type="text" :placeholder="useRecovery ? 'Recovery code' : '123456'" autocomplete="one-time-code" required />
+            </div>
+          </div>
+          <button type="submit" :disabled="loading" class="premium-btn primary full-width login-btn">
+            {{ loading ? "Verifying..." : "Verify" }}
+          </button>
+          <button type="button" class="premium-btn full-width" @click="useRecovery = !useRecovery; mfaCode = ''">
+            {{ useRecovery ? "Use an authenticator code" : "Use a recovery code" }}
+          </button>
+        </form>
+        <form v-else @submit.prevent="login" style="display: flex; flex-direction: column; gap: 1.25rem;">
           <div class="input-group">
             <label>Username</label>
             <div class="premium-input-wrapper">
@@ -40,13 +54,17 @@
           </button>
         </form>
 
-        <div style="display: flex; align-items: center; text-align: center; color: var(--text-mute); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.05em; margin: 0.5rem 0;">
+        <div v-if="!mfaToken" style="display: flex; align-items: center; text-align: center; color: var(--text-mute); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.05em; margin: 0.5rem 0;">
           <div style="flex: 1; border-bottom: 1px solid var(--border);"></div>
           <span style="padding: 0 10px;">OR</span>
           <div style="flex: 1; border-bottom: 1px solid var(--border);"></div>
         </div>
 
-        <button @click="handleGoogleLogin" :disabled="loading" class="premium-btn primary full-width login-btn" style="background: white; color: black; margin-top: 0;">
+        <a v-if="!mfaToken && oidc.enabled" :href="oidcHref" class="premium-btn primary full-width login-btn" style="text-decoration: none; text-align: center; margin-top: 0;">
+          Sign in with {{ oidc.name || "single sign-on" }}
+        </a>
+
+        <button v-if="!mfaToken" @click="handleGoogleLogin" :disabled="loading" class="premium-btn primary full-width login-btn" style="background: white; color: black; margin-top: 0;">
           <svg viewBox="0 0 24 24" width="18" height="18" xmlns="http://www.w3.org/2000/svg" style="margin-right: 8px;">
             <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
             <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
@@ -73,6 +91,7 @@ import { showToast } from "../utils/sharedState";
 import { useRouter } from "vue-router";
 import { secureStorage } from "../utils/storage";
 import { apiFetch } from "../utils/apiFetch";
+import { storeSessionTokens } from "../utils/authRefresh";
 import { sharedState } from "../utils/sharedState";
 import pkg from "../../package.json";
 
@@ -85,8 +104,62 @@ const loading = ref(false);
 const error = ref("");
 const username = ref("");
 const password = ref("");
+// Second sign-in step: set when the password was right but the account has
+// two-factor authentication, until the code (or a recovery code) is verified.
+const mfaToken = ref("");
+const mfaCode = ref("");
+const useRecovery = ref(false);
+const oidc = ref({ enabled: false, name: "", login_url: "" });
 
 const logoSrc = computed(() => "/lighthouse-logo.svg");
+const oidcHref = computed(() => {
+  const inviteToken = route.value.query.invite_token;
+  return oidc.value.login_url + (inviteToken ? "?invite_token=" + encodeURIComponent(inviteToken) : "");
+});
+
+// finishLogin stores the session tokens, loads the profile and enters the app
+// (or the account page when the account must enrol in two-factor authentication).
+const finishLogin = async (data) => {
+  storeSessionTokens(data);
+  sharedState.token = data.access_token;
+
+  const userRes = await apiFetch("/api/user/me", {
+    headers: { Authorization: `Bearer ${data.access_token}` }
+  });
+  if (userRes.ok) {
+    const userData = await userRes.json();
+    sharedState.currentUser = userData;
+    secureStorage.setItem("user", JSON.stringify(userData));
+    router.push(data.mfa_enrolment_required ? { path: "/account", query: { enrol: "mfa" } } : "/dashboard");
+  }
+};
+
+// verifyMfa completes a sign-in that /api/token answered with an MFA challenge.
+const verifyMfa = async () => {
+  loading.value = true;
+  error.value = "";
+  try {
+    const formData = new FormData();
+    formData.append("mfa_token", mfaToken.value);
+    formData.append(useRecovery.value ? "recovery_code" : "code", mfaCode.value.trim());
+    const res = await apiFetch("/api/token/mfa", { method: "POST", body: formData, noAuth: true });
+    const data = await res.json();
+    if (res.ok && data.access_token) {
+      await finishLogin(data);
+    } else {
+      error.value = data.error || "Verification failed.";
+      if (data.code === "MFA_CHALLENGE_INVALID") {
+        mfaToken.value = "";
+        mfaCode.value = "";
+      }
+    }
+  } catch (err) {
+    error.value = "A network error occurred.";
+    console.error(err);
+  } finally {
+    loading.value = false;
+  }
+};
 
 // login submits the username/password form to /api/token, forwarding any
 // pending invite_token so the backend can bind it to this login.
@@ -112,20 +185,12 @@ const login = async () => {
     });
     
     const data = await res.json();
-    
-    if (res.ok && data.access_token) {
-      secureStorage.setItem("token", data.access_token);
-      sharedState.token = data.access_token;
-      
-      const userRes = await apiFetch("/api/user/me", {
-        headers: { Authorization: `Bearer ${data.access_token}` }
-      });
-      if (userRes.ok) {
-        const userData = await userRes.json();
-        sharedState.currentUser = userData;
-        secureStorage.setItem("user", JSON.stringify(userData));
-        router.push("/dashboard");
-      }
+
+    if (res.ok && data.mfa_required && data.mfa_token) {
+      mfaToken.value = data.mfa_token;
+      password.value = "";
+    } else if (res.ok && data.access_token) {
+      await finishLogin(data);
     } else {
       error.value = data.error || "Login failed.";
     }
@@ -152,11 +217,21 @@ const handleGoogleLogin = () => {
   window.location.href = url;
 };
 
-onMounted(() => {
+onMounted(async () => {
   if (route.value.query.error) {
     error.value = route.value.query.error;
     // Clean up the URL
     router.replace({ query: { ...route.value.query, error: undefined } });
+  }
+  // Offer single sign-on when an administrator has configured it.
+  try {
+    const res = await apiFetch("/api/auth/providers", { noAuth: true });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.oidc?.enabled) oidc.value = data.oidc;
+    }
+  } catch {
+    // The password form keeps working without the provider list.
   }
 });
 </script>

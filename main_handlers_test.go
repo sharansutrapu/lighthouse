@@ -263,7 +263,7 @@ func TestHandleGETImagesScans(t *testing.T) {
 	c := e.NewContext(req, rec)
 	mockUserContext(c, 1, true)
 
-	h := handleGETImagesScans()
+	h := handleGETImagesScans(nil)
 	err = h(c)
 	assert.NoError(t, err)
 	assert.Equal(t, http.StatusOK, rec.Code)

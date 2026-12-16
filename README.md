@@ -57,12 +57,19 @@ Keep your infrastructure secure with native image scanning:
 - **Instant Scans:** Scan any running container's image directly from the Container Details dashboard with a single click, or **Scan All** containers at once.
 - **Detailed Reporting:** View comprehensive CVE reports, severity badges (Critical, High, Medium, Low), and identify exactly which packages are vulnerable without leaving the UI.
 
+### 🧭 Security Posture & Runtime Detections
+Know what is risky on your Docker host before and while it is exploited:
+- **Posture score:** About 28 benchmark-style checks of every container (privileged mode, mounted Docker socket, root user, missing limits, floating tags, secret-looking environment variables, ports on `0.0.0.0` ...), every image in use (critical/high CVEs from your Trivy scans, age) and the Docker host (end-of-life engine, log rotation, live-restore, insecure registries, API exposed without TLS). Re-evaluated every 15 minutes and whenever a container is created, started or updated; each finding explains how to fix it, and memory/CPU/PIDs limits and restart policy are one-click fixes with a dry run. Accept a risk (admins, up to 90 days) or watch the score trend.
+- **Runtime detections:** Rules over the live Docker event stream, tagged with MITRE ATT&CK for Containers: `docker exec` and containers created **outside LightHouse**, privileged or socket-mounting containers, images from registries outside your allow-list, new public ports, changes to LightHouse's own container, restart storms. New detections reach the audit log, alerts and the Attention Inbox.
+- **Respects RBAC:** Restricted users only see findings and detections about containers they may see; the host score is for admins and system-health users. Environment values are never stored or shown.
+
 ### 🤖 MCP Support (Model Context Protocol)
 Supercharge your AI agents with direct access to your Docker infrastructure:
 - **Seamless Integration:** Native support for the Model Context Protocol (MCP) using SSE (Server-Sent Events) and stateless message exchanges.
 - **Secure Access:** Generate, manage, and revoke dedicated API tokens for your AI assistants directly from the UI. Tokens are shown once at creation and stored hashed (never in plaintext).
 - **RBAC Enforced:** AI Agents are bound by the exact same Role-Based Access Control (RBAC) and visibility filters as the user who generated their token. An AI cannot see or interact with a container its owner doesn't have access to.
 - **Vulnerability Scanning Tools:** AI agents can trigger on-demand Trivy security scans (`trigger_vulnerability_scan`), list historical scan records (`list_vulnerability_scans`), and inspect detailed CVE vulnerability breakdowns filtered by severity (`get_vulnerability_scan`).
+- **Posture & Detection Tools:** Read-only tools return the fleet posture (`get_posture_summary`, `list_posture_findings`) and runtime detections (`list_detections`), filtered like the UI.
 - **Easy Configuration:** Get instant, copy-paste ready `npx` connection commands from the dedicated MCP Configuration panel.
 - **AI-Driven DevOps:** Allow your LLMs and agents to query container health, read logs, audit vulnerabilities, and trigger deployments safely.
 
@@ -77,6 +84,19 @@ Never miss a critical event with the highly customizable Alerting Engine:
 - **SMTP Optimized:** Intelligently groups email recipients into a single CC batch to preserve your SMTP provider limits.
 - **Flexible Dispatch:** Instantly route notifications to Slack, Discord, MS Teams, Email, or any custom Webhook endpoint.
 - **Spam Prevention:** Built-in cooldown mechanisms ensure your channels aren't flooded during persistent issues.
+- **Correct Thresholds:** Memory thresholds carry an explicit unit (MB or % of the limit), host rules (container pattern `system`) watch CPU, memory and disk with hysteresis, and a recovery is sent once, only for an alert that was really sent. Crash rules can ignore clean exits and deliberate stops (exit-code filter).
+- **Silences & Maintenance:** Mute alerts that match a rule, container pattern, node or container label for up to 30 days. Muted alerts (and alerts inside a maintenance window) are still recorded in the history, marked as suppressed.
+- **Incidents:** Alerts for one container (or node) are grouped into an incident with a timeline. It resolves itself on recovery or after a quiet period, and can be acknowledged or resolved from the Control Center, the Incidents page or an MCP agent.
+- **More Channels:** ntfy, Telegram, Discord (embeds) and Pushover, each with a "Send test" button. Credentials are stored sealed and are never shown again.
+- **Delivery Records:** One record per destination (host only, secrets redacted) with up to three attempts and backoff for server errors and timeouts.
+- **Hub Awareness:** On a hub, rules also cover the containers of connected nodes, the history shows which node an alert is about, and a seeded (disabled) *Node Offline* rule fires when a node stays disconnected.
+
+### ⏱️ Automation: Schedules, Maintenance Windows & Rules
+Run changes on a timetable and let guarded rules fix common problems, all through the audited operations pipeline:
+- **Scheduler:** Run any operation (restart a container, redeploy a stack, remove dangling images) on a cron timetable in an IANA time zone. Daylight-saving changes are handled, runs never overlap, a run missed while LightHouse was down is skipped or run once, and every run acts with its owner's permissions as they are at that moment.
+- **Maintenance Windows:** One-off or recurring windows (created by admins) that cover everything, containers matching a pattern, or an environment. They mute alerts (kept in the alert history as *suppressed*), hold automation and updates, and show a notice on the dashboard.
+- **Automation Rules:** "When X happens, do Y safely": unhealthy for N minutes, restart loops, OOM kills, non-zero exits, high disk usage, offline nodes. Rules start in dry-run, have cooldowns, an hourly attempt limit and a circuit breaker that stops the rule and raises an attention item, skip containers labelled `lighthouse.env=prod` unless opted in, and can be **backtested** against the stored history before they are switched on. Templates cover autoheal, restart after OOM, cleaning up at 85 % disk and escalating restart loops.
+- **MCP:** `list_schedules`, `list_maintenance_windows` and `list_automation_rules` give AI agents a read-only view.
 
 ### 💾 Automated Cloud Backups
 Protect your infrastructure configuration and historical metrics with native cloud backups:
@@ -103,6 +123,8 @@ Enterprise-grade security controls to keep your team and infrastructure safe:
 - **Multi-Team Management:** Organize users into logical Teams and map multiple Teams to environments, users, or projects seamlessly.
 - **Granular Permissions:** Assign specific operational rights to users, including `Start`, `Stop`, `Restart`, `Delete`, and `Shell` access.
 - **Regex-Based Visibility:** Restrict which containers a user can see or manage using wildcards (`backend-*`) or full regular expressions (`^prod-.*$`).
+- **Access Explainer & Pattern Simulator:** Ask "what can this user do with this container, and why?" and preview a pattern change, with warnings about patterns that match more than intended, before you save it.
+- **Projects, Environments & Owners:** Services are grouped automatically from Compose labels (or `lighthouse.project`), with an environment (`lighthouse.env`: `prod`, `staging`, `dev`, …), an owner team (`lighthouse.owner`) and a runbook, shown on the Projects page and on every container's page. Administrators can edit all of it and override individual containers.
 - **BOLA Protection:** Robust Broken Object Level Authorization (BOLA) defenses ensure that users can only access endpoints and actions authorized for their assigned containers and GitOps projects.
 - **Complete Audit Trails:** Every administrative action, shell session, and container operation is permanently recorded in the Audit Logs, tracking exactly *who* did *what* and *when*.
 - **Single Sign-On (SSO):** Authenticate using Google OAuth securely.
@@ -150,7 +172,9 @@ LightHouse reads several environment variables to configure its runtime behavior
 | **`DB_DSN`** | *None* | Connection URL string | The database connection string (DSN) for PostgreSQL or SQLite. |
 | **`DB_PATH`** | `/app/data/lighthouse.db` | Directory path or `:memory:` | The path to the SQLite file. Falls back to `:memory:` if auth is disabled. |
 | **`PORT`** | `8000` | Any port number | The network serving port. |
-| **`SECRET_KEY`** | `secret-key-change-this`| Any secure string | The signing key for JWT tokens. **Must be changed in production.** |
+| **`SECRET_KEY`** | *Generated on first boot* | Any secure string (16+ characters) | The signing key for JWT tokens. If unset (or set to a well-known placeholder), LightHouse generates a random key and persists it next to the database (`SECRET_KEY_FILE` overrides the location) so sessions survive restarts. Set it explicitly when running several replicas. |
+| **`ADMIN_PASSWORD`** | *Random, printed once* | 8+ characters | Initial password for the seeded `admin` account. Leave it unset to get a random one-time password in the startup log. It must be changed at first login either way. |
+| **`LIGHTHOUSE_FORCE_LOCAL_LOGIN`** | *Unset* | `true` | Recovery switch: re-enables password sign-in even when it was turned off in *Admin → Identity* (for example after a single sign-on provider broke). |
 | **`CLIENT_ACCESS`** | `strict` | `strict`, `off` | Enforces CORS Origin header validation for clients. |
 | **`ALLOWED_ORIGINS`**| *None* | Comma-separated domains | Allowed Origin domains for CORS checks. |
 | **`TRUST_PROXY`** | `false` | `true`, `false` | Trust incoming `X-Forwarded-Host`/`Proto` headers. |
@@ -185,7 +209,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - lighthouse-data:/app/data
     environment:
-      - SECRET_KEY=generate-a-secure-random-string
+      # SECRET_KEY is generated and persisted in the data volume automatically.
       - DB_TYPE=sqlite
       - DB_PATH=/app/data/lighthouse.db
 
@@ -215,7 +239,7 @@ services:
       - HUB_TOKEN=${HUB_TOKEN:?Set the shared hub token}
       - DB_TYPE=postgres
       - DB_DSN=host=db user=lighthouse password=secure dbname=lighthouse port=5432 sslmode=disable
-      - SECRET_KEY=your-secure-secret
+      - SECRET_KEY=${SECRET_KEY:?Set a random signing secret, e.g. openssl rand -base64 32}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
 ```
@@ -244,9 +268,9 @@ each other's connections and cause repeated disconnects. See
 ---
 
 # 🔐 First Login
-By default, LightHouse creates an administrator account on first boot:
-- **Username:** `admin`
-- **Password:** `admin123`
+On first boot LightHouse creates an administrator account named `admin`:
+- If `ADMIN_PASSWORD` is set, that is the initial password.
+- Otherwise a random one-time password is generated and **printed once in the startup log** (`docker logs lighthouse`).
 
 *You will be forced to change this password immediately upon logging in.*
 

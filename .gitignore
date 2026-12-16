@@ -56,3 +56,26 @@ Thumbs.db
 lighthouse_bin
 *.db-shm
 *.db-wal
+
+# Local-only AI hand-off data and scratch work (kept on disk, never pushed). Anchored to the
+# repo root so a future frontend/src/features/reports/ folder is not swallowed.
+/ai-data/
+/AGENTS.md
+/reports/
+/.work/
+
+# Dependencies, build output and caches
+node_modules/
+frontend/.vite/
+.pnpm-store/
+.eslintcache
+coverage/
+frontend/coverage/
+*.tsbuildinfo
+
+# Merge leftovers, logs and temp files
+*.orig
+*.rej
+*.log
+/tmp/
+/.tmp/

@@ -25,17 +25,28 @@ type AlertRule struct {
 	Enabled    bool   `json:"enabled"`
 	// CooldownSeconds is the minimum number of seconds that must elapse between
 	// two consecutive notifications for the same rule+container, preventing alert storms.
-	CooldownSeconds        int        `json:"cooldown_seconds"`
-	EnableSlack            bool       `json:"enable_slack"`
-	EnableMSTeams          bool       `json:"enable_msteams"`
-	EnableGChat            bool       `json:"enable_gchat"`
-	EnableGenericWebhook   bool       `json:"enable_generic_webhook"`
-	EnableEmail            bool       `json:"enable_email"`
-	EmailAddress           string     `json:"email_address"`
-	MetricCPUThreshold     float64    `json:"metric_cpu_threshold"`
-	MetricMemThreshold     int64      `json:"metric_mem_threshold"`     // MB
-	MetricStorageThreshold int64      `json:"metric_storage_threshold"` // percent (0-100)
-	CreatedAt              *time.Time `json:"created_at,omitempty"`
+	CooldownSeconds      int     `json:"cooldown_seconds"`
+	EnableSlack          bool    `json:"enable_slack"`
+	EnableMSTeams        bool    `json:"enable_msteams"`
+	EnableGChat          bool    `json:"enable_gchat"`
+	EnableGenericWebhook bool    `json:"enable_generic_webhook"`
+	EnableEmail          bool    `json:"enable_email"`
+	EnableNtfy           bool    `json:"enable_ntfy"`
+	EnableTelegram       bool    `json:"enable_telegram"`
+	EnableDiscord        bool    `json:"enable_discord"`
+	EnablePushover       bool    `json:"enable_pushover"`
+	EmailAddress         string  `json:"email_address"`
+	MetricCPUThreshold   float64 `json:"metric_cpu_threshold"`
+	MetricMemThreshold   int64   `json:"metric_mem_threshold"` // unit given by MetricMemUnit
+	// MetricMemUnit says how MetricMemThreshold is read: "percent" (of the
+	// container's memory limit, or of the host's memory) or "mb". An empty value
+	// is a row from before the column existed and is classified when it is used.
+	MetricMemUnit          string `json:"metric_mem_unit"`
+	MetricStorageThreshold int64  `json:"metric_storage_threshold"` // percent (0-100)
+	// ExitCodeFilter narrows "die" events: "any" (the default) alerts on every
+	// exit, "nonzero" ignores clean exits and deliberate stops.
+	ExitCodeFilter string     `json:"exit_code_filter"`
+	CreatedAt      *time.Time `json:"created_at,omitempty"`
 
 	// compiledContainerRe and compiledLogRe are compiled once at rule-load time
 	// and reused for every match call. This eliminates the overhead of
@@ -70,4 +81,8 @@ type NotificationPayload struct {
 	// Details carries the raw Docker event action or the matching log line.
 	Details   string `json:"details"`
 	Timestamp string `json:"timestamp"`
+	// NodeID names the node the alert is about; empty for the local node.
+	NodeID string `json:"node_id,omitempty"`
+	// ExitCode is set for container exit events.
+	ExitCode *int `json:"exit_code,omitempty"`
 }

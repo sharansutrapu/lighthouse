@@ -17,17 +17,23 @@ import (
 // and pruning Docker images. Delete/prune require the caller to be an admin
 // or hold the can_delete permission.
 func RegisterImageRoutes(r *echo.Group, cli *client.Client) {
-	// GET /images lists all locally pulled images.
+	// GET /images lists the images the caller's visible containers use (every
+	// image for administrators).
 	r.GET("/images", func(c echo.Context) error {
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 		defer cancel()
+		scope, aerr := newResourceScope(ctx, cli, claimsFromContext(c))
+		if aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
+		}
 		images, err := cli.ImageList(ctx, client.ImageListOptions{All: false})
 		if LighthouseMode == "hub" {
-			return writeClusterResources(c, "list_images", images, err)
+			return writeScopedClusterResources(c, scope, resourceImages, "list_images", images, err)
 		}
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		scope.filterImageResult(&images)
 		return c.JSON(http.StatusOK, images)
 	})
 

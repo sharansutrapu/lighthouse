@@ -278,6 +278,16 @@ func TestHandleCommand_EndToEnd_ScanReportsResultToHub(t *testing.T) {
 				} else {
 					assert.JSONEq(t, `{"ok":true}`, saved.Result)
 				}
+				// The hub only accepts a scan result for a container the sending node
+				// itself reports, so the node's inventory must contain it.
+				GlobalHub.Lock()
+				GlobalHub.SpokeContainers["test-node"] = []map[string]interface{}{{"ID": containerID, "Image": "alpine"}}
+				GlobalHub.Unlock()
+				defer func() {
+					GlobalHub.Lock()
+					delete(GlobalHub.SpokeContainers, "test-node")
+					GlobalHub.Unlock()
+				}()
 				var before int64
 				assert.NoError(t, db.GormDB.Model(&db.ImageScanResult{}).Count(&before).Error)
 				handleSpokeMessage("test-node", scanMessages[0])

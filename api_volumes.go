@@ -20,18 +20,24 @@ func RegisterVolumeRoutes(r *echo.Group, cli *client.Client) {
 	r.POST("/volumes/prune", handlePOSTVolumesPrune(cli))
 }
 
-// handleGETVolumes lists all Docker volumes.
+// handleGETVolumes lists the volumes mounted by the caller's visible containers
+// (every volume for administrators).
 func handleGETVolumes(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 		defer cancel()
+		scope, aerr := newResourceScope(ctx, cli, claimsFromContext(c))
+		if aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
+		}
 		volumes, err := cli.VolumeList(ctx, client.VolumeListOptions{})
 		if LighthouseMode == "hub" {
-			return writeClusterResources(c, "list_volumes", volumes, err)
+			return writeScopedClusterResources(c, scope, resourceVolumes, "list_volumes", volumes, err)
 		}
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		scope.filterVolumeResult(&volumes)
 		return c.JSON(http.StatusOK, volumes)
 	}
 }
@@ -61,10 +67,12 @@ func handleDELETEVolumesName(cli *client.Client) echo.HandlerFunc {
 			logAudit(userClaims.ID, userClaims.Username, "DELETE", "Volume:"+name, "Success", "Deleted volume on "+nodeID)
 			return c.JSONBlob(http.StatusOK, data)
 		}
+		kept := prepareBinVolume(c.Request().Context(), cli, name)
 		_, err := cli.VolumeRemove(context.Background(), name, client.VolumeRemoveOptions{Force: true})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		kept.Save(userClaims.ID, userClaims.Username)
 
 		logAudit(userClaims.ID, userClaims.Username, "DELETE", "Volume:"+name, "Success", "Deleted volume")
 

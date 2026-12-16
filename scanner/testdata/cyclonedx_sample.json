@@ -1,0 +1,89 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:3ff14136-e09f-4df9-80ea-000000000001",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-07T10:00:00+00:00",
+    "tools": {
+      "components": [
+        { "type": "application", "group": "aquasecurity", "name": "trivy", "version": "0.58.0" }
+      ]
+    },
+    "component": {
+      "bom-ref": "pkg:oci/api@sha256%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "type": "container",
+      "name": "registry.example.com/shop/api:1.4.0"
+    }
+  },
+  "components": [
+    { "bom-ref": "os-1", "type": "operating-system", "name": "debian", "version": "12.2" },
+    {
+      "bom-ref": "pkg:deb/debian/libc6@2.36-9?arch=amd64&distro=debian-12.2",
+      "type": "library",
+      "name": "libc6",
+      "version": "2.36-9",
+      "purl": "pkg:deb/debian/libc6@2.36-9?arch=amd64&distro=debian-12.2"
+    },
+    {
+      "bom-ref": "pkg:deb/debian/openssl@3.0.11-1~deb12u2?arch=amd64&distro=debian-12.2",
+      "type": "library",
+      "name": "openssl",
+      "version": "3.0.11-1~deb12u2",
+      "purl": "pkg:deb/debian/openssl@3.0.11-1~deb12u2?arch=amd64&distro=debian-12.2"
+    },
+    {
+      "bom-ref": "pkg:npm/%40babel/core@7.23.0",
+      "type": "library",
+      "group": "@babel",
+      "name": "core",
+      "version": "7.23.0",
+      "purl": "pkg:npm/%40babel/core@7.23.0"
+    },
+    {
+      "bom-ref": "pkg:npm/lodash@4.17.20",
+      "type": "library",
+      "name": "lodash",
+      "version": "4.17.20",
+      "purl": "pkg:npm/lodash@4.17.20"
+    },
+    {
+      "bom-ref": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+      "type": "library",
+      "group": "org.apache.logging.log4j",
+      "name": "log4j-core",
+      "version": "2.14.1",
+      "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/crypto@v0.17.0",
+      "type": "library",
+      "group": "golang.org/x",
+      "name": "crypto",
+      "version": "v0.17.0",
+      "purl": "pkg:golang/golang.org/x/crypto@v0.17.0"
+    },
+    { "bom-ref": "lock-1", "type": "application", "name": "app/package-lock.json" },
+    { "bom-ref": "file-1", "type": "file", "name": "/etc/os-release" },
+    {
+      "bom-ref": "dup-libc6",
+      "type": "library",
+      "name": "libc6",
+      "version": "2.36-9",
+      "purl": "pkg:deb/debian/libc6@2.36-9?arch=amd64&distro=debian-12.2"
+    },
+    { "bom-ref": "nameless", "type": "library", "version": "1.0" },
+    {
+      "bom-ref": "pkg:pypi/parent@1.0",
+      "type": "library",
+      "name": "parent",
+      "version": "1.0",
+      "purl": "pkg:pypi/parent@1.0",
+      "components": [
+        { "bom-ref": "pkg:pypi/child@2.0", "type": "library", "name": "child", "version": "2.0", "purl": "pkg:pypi/child@2.0" }
+      ]
+    }
+  ],
+  "dependencies": [{ "ref": "os-1", "dependsOn": [] }]
+}

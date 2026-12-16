@@ -16,17 +16,23 @@ import (
 // deleting, and pruning Docker networks. Delete/prune require admin or the
 // can_delete permission.
 func RegisterNetworkRoutes(r *echo.Group, cli *client.Client) {
-	// GET /networks lists all Docker networks.
+	// GET /networks lists the networks the caller's visible containers are
+	// attached to, plus Docker's built-in ones (every network for administrators).
 	r.GET("/networks", func(c echo.Context) error {
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
 		defer cancel()
+		scope, aerr := newResourceScope(ctx, cli, claimsFromContext(c))
+		if aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
+		}
 		networks, err := cli.NetworkList(ctx, client.NetworkListOptions{})
 		if LighthouseMode == "hub" {
-			return writeClusterResources(c, "list_networks", networks, err)
+			return writeScopedClusterResources(c, scope, resourceNetworks, "list_networks", networks, err)
 		}
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		scope.filterNetworkResult(&networks)
 		return c.JSON(http.StatusOK, networks)
 	})
 
@@ -53,10 +59,12 @@ func RegisterNetworkRoutes(r *echo.Group, cli *client.Client) {
 			logAudit(userClaims.ID, userClaims.Username, "DELETE", "Network:"+id, "Success", "Deleted network on "+nodeID)
 			return c.JSONBlob(http.StatusOK, data)
 		}
+		kept := prepareBinNetwork(c.Request().Context(), cli, id)
 		_, err := cli.NetworkRemove(context.Background(), id, client.NetworkRemoveOptions{})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		kept.Save(userClaims.ID, userClaims.Username)
 
 		logAudit(userClaims.ID, userClaims.Username, "DELETE", "Network:"+id, "Success", "Deleted network")
 

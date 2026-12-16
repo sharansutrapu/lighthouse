@@ -79,11 +79,12 @@ func TestScanImageFunc_RejectsHostileImageNameBeforeExec(t *testing.T) {
 	assert.False(t, execCalled, "docker/trivy subprocess must never be spawned for a rejected image name")
 }
 
-// TestScanImageFunc_AppendsArgumentTerminator confirms the "--" terminator is
-// present immediately before the image name in the constructed trivy
-// command, so the image name can never be parsed as a trivy/docker flag even
-// if ValidateImageName's allow-list is ever loosened by mistake.
-func TestScanImageFunc_AppendsArgumentTerminator(t *testing.T) {
+// TestScanImageFunc_ImageNameNeverReachesArgv confirms that no image name is
+// ever placed on the docker/trivy command line: the image is exported through
+// the Docker API and the scanner only receives a fixed in-container path, so an
+// image name can never be parsed as a docker or trivy flag, even if
+// ValidateImageName's allow-list is ever loosened by mistake.
+func TestScanImageFunc_ImageNameNeverReachesArgv(t *testing.T) {
 	origExec := execCommandContext
 	defer func() { execCommandContext = origExec }()
 
@@ -95,12 +96,42 @@ func TestScanImageFunc_AppendsArgumentTerminator(t *testing.T) {
 
 	_, err := ScanImageFunc(context.Background(), nil, "alpine:3.19")
 	assert.NoError(t, err)
-	if len(capturedArgs) < 2 {
-		t.Fatalf("expected at least 2 trailing args, got %v", capturedArgs)
-	}
-	last := capturedArgs[len(capturedArgs)-1]
-	secondToLast := capturedArgs[len(capturedArgs)-2]
-	assert.Equal(t, "alpine:3.19", last)
-	assert.Equal(t, "--", secondToLast)
+	assert.NotContains(t, capturedArgs, "alpine:3.19")
+	assert.NotContains(t, strings.Join(capturedArgs, " "), "alpine")
+	assert.Equal(t, "/input/image.tar", optionValue(capturedArgs, "--input"))
 }
 
+// TestScanImageFunc_PinsScannerImage confirms the scanner image is the
+// digest-pinned default, can be overridden by a well-formed TRIVY_IMAGE, and
+// ignores a hostile override.
+func TestScanImageFunc_PinsScannerImage(t *testing.T) {
+	origExec := execCommandContext
+	defer func() { execCommandContext = origExec }()
+
+	var capturedArgs []string
+	execCommandContext = func(ctx context.Context, command string, args ...string) *exec.Cmd {
+		capturedArgs = append([]string{}, args...)
+		return mockExecCommandContext(ctx, command, args...)
+	}
+
+	tests := []struct {
+		name     string
+		override string
+		want     string
+	}{
+		{"default is pinned by digest", "", defaultTrivyImage},
+		{"valid override is honoured", "registry.local:5000/sec/trivy:0.58.0", "registry.local:5000/sec/trivy:0.58.0"},
+		{"flag-like override is ignored", "--privileged", defaultTrivyImage},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TRIVY_IMAGE", tc.override)
+			_, err := ScanImageFunc(context.Background(), nil, "alpine:3.19")
+			assert.NoError(t, err)
+			assert.Contains(t, capturedArgs, tc.want)
+			assert.Contains(t, capturedArgs, "no-new-privileges")
+			assert.NotContains(t, capturedArgs, "aquasec/trivy:latest")
+		})
+	}
+	assert.Contains(t, defaultTrivyImage, "@sha256:")
+}

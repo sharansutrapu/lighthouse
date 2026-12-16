@@ -28,6 +28,7 @@ x-environment: &environment
   GOMAXPROCS: "1"
   GOMEMLIMIT: 96MiB
   SECRET_KEY: integration-only-signing-key-not-for-production
+  ADMIN_PASSWORD: admin123
   HUB_TOKEN: integration-only-hub-token-not-for-production
   CLIENT_ACCESS: strict
   ALLOW_START: "true"

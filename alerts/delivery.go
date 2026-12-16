@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -77,16 +78,27 @@ func stripCRLF(s string) string {
 // described by channelType and the JSON blob in configJSON.
 //
 // Supported channelType values:
-//   - "slack"            – richly formatted Slack (or Discord) Incoming Webhook
+//   - "slack", "msteams", "gchat" – chat webhooks
 //   - "generic_webhook"  – raw JSON POST; useful for n8n, Zapier, custom sinks
+//   - "ntfy", "telegram", "discord", "pushover" – native adapters (see channels.go)
 //
-// configJSON must be a JSON object.  Both adapters require at minimum:
-//
-//	{ "url": "https://hooks.slack.com/services/..." }
+// The webhook channels need {"url": "https://hooks.slack.com/services/..."};
+// the native ones take their own fields (server/topic/token, chat_id, ...).
 func DeliverNotification(channelType, configJSON string, payload NotificationPayload) error {
 	var cfg map[string]string
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return fmt.Errorf("alerts/delivery: invalid channel_config JSON: %w", err)
+	}
+
+	switch channelType {
+	case ChannelNtfy:
+		return sendNtfy(cfg, payload)
+	case ChannelTelegram:
+		return sendTelegram(cfg, payload)
+	case ChannelDiscord:
+		return sendDiscord(cfg, payload)
+	case ChannelPushover:
+		return sendPushover(cfg, payload)
 	}
 
 	webhookURL := cfg["url"]
@@ -283,9 +295,32 @@ func isSafeIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified())
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	for _, n := range nonPublicIPv4Nets {
+		if n.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
+
+// nonPublicIPv4Nets lists ranges that are not public Internet destinations but
+// are not covered by the net.IP helpers: carrier-grade NAT (where cloud
+// provider internal services often live), benchmarking, IETF protocol
+// assignments, "this network" and the reserved class E block.
+var nonPublicIPv4Nets = func() []*net.IPNet {
+	var nets []*net.IPNet
+	for _, cidr := range []string{"100.64.0.0/10", "198.18.0.0/15", "192.0.0.0/24", "0.0.0.0/8", "240.0.0.0/4"} {
+		_, n, err := net.ParseCIDR(cidr)
+		if err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}()
 
 // safeDialContext resolves addr and validates the resolved IP immediately
 // before dialing it, so the IP that is checked is the exact IP that is
@@ -336,10 +371,7 @@ func isAllowedWebhookURL(rawURL string) bool {
 
 	// If it's a raw IP, check directly
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
-			return false
-		}
-		return true
+		return isSafeIP(ip)
 	}
 
 	// Resolve hostname and check all resulting IPs (prevents DNS rebinding)
@@ -350,10 +382,7 @@ func isAllowedWebhookURL(rawURL string) bool {
 	}
 	for _, addr := range addrs {
 		ip := net.ParseIP(addr)
-		if ip == nil {
-			return false
-		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+		if ip == nil || !isSafeIP(ip) {
 			return false
 		}
 	}
@@ -362,34 +391,75 @@ func isAllowedWebhookURL(rawURL string) bool {
 
 var SkipSSRFCheck bool
 
-// postJSON sends a JSON-encoded body to url via HTTP POST and returns an error
-// if the response status code is outside the 2xx range.
-var postJSONFunc = func(url string, body []byte) error {
-	if !SkipSSRFCheck && !isAllowedWebhookURL(url) {
+// httpStatusError is a non-2xx answer from a webhook. Its text is kept stable
+// because it is stored in the delivery history; the code lets the retry logic
+// tell a server fault from a rejected request.
+type httpStatusError struct{ Code int }
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("alerts/delivery: webhook returned non-2xx status %d", e.Code)
+}
+
+// postBody POSTs body to rawURL after the SSRF check, adding the given headers,
+// and returns an *httpStatusError for anything outside 2xx. Transport errors
+// are stripped of the URL's path and query (see redactURLError).
+func postBody(rawURL, contentType string, body []byte, headers map[string]string) error {
+	if !SkipSSRFCheck && !isAllowedWebhookURL(rawURL) {
 		return fmt.Errorf("alerts/delivery: webhook URL is not allowed (SSRF protection)")
 	}
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(body))
+	req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewBuffer(body))
 	if err != nil {
-		return fmt.Errorf("alerts/delivery: could not create HTTP request: %w", err)
+		return fmt.Errorf("alerts/delivery: could not create HTTP request: %w", redactURLError(err))
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", "LightHouse-Alerts/1.0")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("alerts/delivery: HTTP request failed: %w", err)
+		return fmt.Errorf("alerts/delivery: HTTP request failed: %w", redactURLError(err))
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) // lets the connection be reused
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("alerts/delivery: webhook returned non-2xx status %d", resp.StatusCode)
+		return &httpStatusError{Code: resp.StatusCode}
 	}
 	return nil
+}
+
+// postJSONHeaders is postBody for JSON documents.
+func postJSONHeaders(rawURL string, body []byte, headers map[string]string) error {
+	return postBody(rawURL, "application/json", body, headers)
+}
+
+// postJSON sends a JSON-encoded body to url via HTTP POST and returns an error
+// if the response status code is outside the 2xx range.
+var postJSONFunc = func(url string, body []byte) error {
+	return postJSONHeaders(url, body, nil)
 }
 
 // postJSON calls the postJSONFunc variable which can be mocked in tests
 func postJSON(url string, body []byte) error {
 	return postJSONFunc(url, body)
+}
+
+// redactURLError strips the path and query from a transport error. Slack,
+// Teams and most generic webhooks carry their secret in the URL, and
+// *url.Error embeds the full URL in its message, which would otherwise end up
+// in logs, alert history and the API.
+func redactURLError(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	redacted := &url.Error{Op: ue.Op, URL: "<redacted>", Err: ue.Err}
+	if u, parseErr := url.Parse(ue.URL); parseErr == nil && u.Host != "" {
+		redacted.URL = u.Scheme + "://" + u.Host
+	}
+	return redacted
 }
 
 // DeliverEmail sends an email via the provided SMTP configuration, supporting CC addresses.

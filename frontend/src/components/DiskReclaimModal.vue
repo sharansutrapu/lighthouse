@@ -20,10 +20,17 @@
       </div>
 
       <div class="modal-body prune-body">
+        <p v-if="previewNotice" class="sf-state sf-state-error" role="alert">{{ previewNotice }}</p>
         <div v-if="loading" class="loading-state">
           <div class="spinner"></div>
           <span>Analyzing host storage...</span>
         </div>
+
+        <PrunePreview
+          v-else-if="step === 'preview' && preview"
+          :preview="preview"
+          v-model:acknowledged="acknowledged"
+        />
 
         <template v-else-if="dfData">
           <!-- Total reclaimable banner -->
@@ -99,15 +106,24 @@
       </div>
 
       <div class="modal-actions">
-        <button class="modal-btn cancel" @click="$emit('close')" :disabled="pruning">
-          Cancel
+        <button class="modal-btn cancel" @click="step === 'preview' ? backToSelection() : $emit('close')" :disabled="pruning || previewing">
+          {{ step === 'preview' ? 'Back' : 'Cancel' }}
         </button>
         <button
+          v-if="step === 'preview'"
           class="modal-btn confirm danger"
-          @click="executePrune"
-          :disabled="pruning || !hasAnyTargetSelected"
+          @click="confirmCleanup"
+          :disabled="pruning || !canConfirm"
         >
-          {{ pruning ? 'Reclaiming Disk Space...' : 'Clean Up Selected Resources' }}
+          {{ pruning ? 'Deleting...' : confirmLabel(preview) }}
+        </button>
+        <button
+          v-else
+          class="modal-btn confirm danger"
+          @click="startCleanup"
+          :disabled="pruning || previewing || !hasAnyTargetSelected"
+        >
+          {{ previewing ? 'Checking what will be deleted...' : pruning ? 'Reclaiming Disk Space...' : 'Review What Will Be Deleted' }}
         </button>
       </div>
     </div>
@@ -117,6 +133,9 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { apiFetch } from "../utils/apiFetch";
+import { api } from "../features/_shared/api.js";
+import PrunePreview from "../features/safety/PrunePreview.vue";
+import { previewQuery, runParams, runOutcome, confirmLabel, needsAcknowledgement } from "../features/safety/prune.js";
 
 const emit = defineEmits(["close", "reclaimed"]);
 
@@ -124,6 +143,14 @@ const loading = ref(true);
 const pruning = ref(false);
 const dfData = ref(null);
 const pruneAllImages = ref(false);
+
+// "select" is the original screen; "preview" lists exactly what would be
+// deleted and asks for a second confirmation.
+const step = ref("select");
+const previewing = ref(false);
+const preview = ref(null);
+const previewNotice = ref("");
+const acknowledged = ref(false);
 
 const targets = ref({
   containers: true,
@@ -139,6 +166,11 @@ const hasAnyTargetSelected = computed(() => {
     targets.value.volumes ||
     targets.value.build_cache
   );
+});
+
+const canConfirm = computed(() => {
+  const p = preview.value;
+  return !!p && p.total_count > 0 && (!needsAcknowledgement(p) || acknowledged.value);
 });
 
 const formatBytes = (bytes) => {
@@ -160,6 +192,52 @@ const fetchDF = async () => {
     console.error("Failed to query disk usage:", err);
   } finally {
     loading.value = false;
+  }
+};
+
+// startCleanup first asks the server for the exact list a clean-up would
+// delete. If that is not available the original one-step clean-up runs.
+const startCleanup = async () => {
+  previewing.value = true;
+  previewNotice.value = "";
+  const res = await api(`/api/system/prune/preview?${previewQuery(targets.value, pruneAllImages.value)}`);
+  previewing.value = false;
+  if (!res.ok || !res.data || !res.data.token) {
+    await executePrune();
+    return;
+  }
+  preview.value = res.data;
+  acknowledged.value = false;
+  step.value = "preview";
+};
+
+const backToSelection = () => {
+  step.value = "select";
+  preview.value = null;
+  acknowledged.value = false;
+};
+
+// confirmCleanup deletes what was previewed. The token binds the request to
+// that list: if anything changed in the meantime the server refuses.
+const confirmCleanup = async () => {
+  pruning.value = true;
+  previewNotice.value = "";
+  const res = await api("/api/operations/system.prune/run", {
+    method: "POST",
+    body: { params: runParams(targets.value, pruneAllImages.value, preview.value.token) }
+  });
+  pruning.value = false;
+  const outcome = runOutcome(res);
+  if (outcome.ok) {
+    alert(`Disk reclaim complete! ${outcome.message}.`);
+    emit("reclaimed", res.data);
+    emit("close");
+    return;
+  }
+  previewNotice.value = outcome.message;
+  if (outcome.stale) {
+    backToSelection();
+    await fetchDF();
   }
 };
 

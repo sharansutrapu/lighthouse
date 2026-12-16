@@ -1,0 +1,449 @@
+/* Shared look of the access feature's pages. Everything is prefixed `acc-` so it
+   cannot collide with the app's own classes; colours come from the theme's CSS
+   variables so light and dark mode both work. */
+
+.acc-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  padding-bottom: 2rem;
+}
+
+.acc-page .page-header {
+  margin-bottom: 0;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.acc-page .subtitle {
+  max-width: 62ch;
+  line-height: 1.45;
+}
+
+.acc-actions {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.acc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+  padding: 0.5rem 0.95rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.acc-btn:hover:not(:disabled) {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  color: var(--accent);
+}
+
+.acc-btn:focus-visible,
+.acc-chip:focus-visible,
+.acc-link-btn:focus-visible,
+.acc-tab:focus-visible,
+.acc-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.acc-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.acc-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.acc-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: #fff;
+}
+
+.acc-btn-danger {
+  color: var(--error);
+  border-color: rgba(var(--error-rgb), 0.35);
+}
+
+.acc-btn-danger:hover:not(:disabled) {
+  background: var(--error);
+  border-color: var(--error);
+  color: #fff;
+}
+
+.acc-btn-sm {
+  padding: 0.3rem 0.65rem;
+  font-size: 0.75rem;
+}
+
+.acc-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.acc-panel {
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  padding: 1rem 1.1rem;
+}
+
+.acc-panel h2 {
+  margin: 0 0 0.75rem;
+  font-size: 0.95rem;
+  font-weight: 800;
+  color: var(--text-main);
+}
+
+.acc-panel h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.acc-muted {
+  color: var(--text-mute);
+  font-size: 0.82rem;
+}
+
+.acc-dim {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+}
+
+.acc-mono {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.acc-toolbar {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.acc-input {
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.85rem;
+}
+
+.acc-input::placeholder {
+  color: var(--text-mute);
+}
+
+textarea.acc-input {
+  min-height: 6rem;
+  resize: vertical;
+}
+
+.acc-input[aria-invalid='true'] {
+  border-color: var(--error);
+}
+
+.acc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.acc-field > label,
+.acc-field > .acc-label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+
+.acc-field-error {
+  font-size: 0.75rem;
+  color: var(--error);
+}
+
+.acc-field-help {
+  font-size: 0.72rem;
+  color: var(--text-mute);
+}
+
+.acc-check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  font-size: 0.85rem;
+  color: var(--text-main);
+}
+
+.acc-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.acc-form-grid .acc-span {
+  grid-column: 1 / -1;
+}
+
+.acc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.acc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.22rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+button.acc-chip {
+  cursor: pointer;
+}
+
+button.acc-chip[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--border-active);
+  color: var(--accent);
+}
+
+.acc-chip.env-prod {
+  background: rgba(var(--error-rgb), 0.1);
+  border-color: rgba(var(--error-rgb), 0.35);
+  color: var(--error);
+}
+
+.acc-chip.env-staging {
+  background: rgba(var(--warning-rgb), 0.1);
+  border-color: rgba(var(--warning-rgb), 0.35);
+  color: var(--warning);
+}
+
+.acc-chip.env-dev {
+  background: rgba(var(--success-rgb), 0.1);
+  border-color: rgba(var(--success-rgb), 0.35);
+  color: var(--success);
+}
+
+.acc-chip.env-other {
+  background: var(--accent-soft);
+  border-color: var(--border-active);
+  color: var(--accent);
+}
+
+.acc-chip .acc-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.acc-state {
+  padding: 1.5rem;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}
+
+.acc-state h3 {
+  margin: 0 0 0.4rem;
+  color: var(--text-main);
+}
+
+.acc-banner {
+  padding: 0.65rem 0.9rem;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(var(--warning-rgb), 0.4);
+  background: rgba(var(--warning-rgb), 0.08);
+  color: var(--text-main);
+  font-size: 0.82rem;
+}
+
+.acc-banner.acc-error {
+  border-color: rgba(var(--error-rgb), 0.4);
+  background: rgba(var(--error-rgb), 0.08);
+}
+
+.acc-spinner {
+  width: 22px;
+  height: 22px;
+  margin: 0 auto 0.6rem;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  animation: acc-spin 0.8s linear infinite;
+}
+
+@keyframes acc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .acc-spinner {
+    animation-duration: 3s;
+  }
+}
+
+.acc-tabs {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.acc-tab {
+  padding: 0.5rem 1rem;
+  border: none;
+  border-radius: calc(var(--radius-md) - 2px);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.acc-tab[aria-selected='true'] {
+  background: var(--accent);
+  color: #fff;
+}
+
+.acc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.acc-table th {
+  text-align: left;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+
+.acc-table td {
+  padding: 0.5rem 0.6rem;
+  border-top: 1px solid var(--border-subtle);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.acc-table .badge {
+  white-space: nowrap;
+}
+
+.acc-table-wide {
+  min-width: 540px;
+}
+
+.acc-scroll {
+  position: relative; /* contains the screen-reader-only header cells */
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.acc-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(2, 6, 23, 0.55);
+}
+
+.acc-modal {
+  width: min(640px, 100%);
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  padding: 1.25rem 1.35rem;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+}
+
+.acc-modal h2 {
+  margin: 0 0 0.9rem;
+  font-size: 1.1rem;
+}
+
+.acc-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  margin-top: 1.1rem;
+}
+
+.acc-ext-link {
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.acc-ext-link:hover {
+  text-decoration: underline;
+}
+
+.acc-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 720px) {
+  .acc-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

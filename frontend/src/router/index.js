@@ -2,10 +2,12 @@ import { createRouter, createWebHistory } from 'vue-router';
 import { secureStorage, parseJwt } from '../utils/storage';
 import { sharedState } from '../utils/sharedState';
 import { apiFetch } from '../utils/apiFetch';
+import { hasRefreshToken, refreshSession, storeSessionTokens } from '../utils/authRefresh';
+import { featureRoutes } from '../features/registry';
 
 // Route table for the SPA. `meta.requiresAuth`/`requiresAdmin` are enforced
 // below in the global navigation guard, not by the components themselves.
-const routes = [
+const coreRoutes = [
   { path: '/', redirect: to => ({ path: '/dashboard', query: to.query }) },
   { 
     path: '/dashboard', 
@@ -117,6 +119,10 @@ const routes = [
   }
 ];
 
+// Feature pages (src/features/*) slot in before the Login and NotFound routes
+// so the catch-all stays last.
+const routes = [...coreRoutes.slice(0, -2), ...featureRoutes, ...coreRoutes.slice(-2)];
+
 const router = createRouter({
   history: createWebHistory(),
   routes
@@ -124,7 +130,8 @@ const router = createRouter({
 
 // The global navigation guard runs before every route change. It:
 // 1. Lazily loads server-side feature flags (GET /api/config) once per session.
-// 2. Redeems a one-time OAuth exchange code or legacy URL token, if present.
+// 2. Redeems a one-time OAuth/OIDC exchange code, if present. (Tokens are never
+//    accepted from the URL: only this short-lived, single-use code.)
 // 3. Enforces requiresAuth/requiresAdmin by inspecting the (client-decoded,
 //    unverified) JWT claims — this is a UX convenience only; the backend
 //    independently re-validates and re-authorizes every actual API call.
@@ -152,7 +159,7 @@ router.beforeEach(async (to, from, next) => {
   const baseTitle = 'LightHouse';
   document.title = to.meta.title ? `${to.meta.title} | ${baseTitle}` : baseTitle;
 
-  // Handle OAuth Token exchange via URL code
+  // Handle OAuth/OIDC token exchange via the one-time URL code
   if (to.query.code) {
     try {
       const res = await apiFetch('/api/token/exchange', {
@@ -162,8 +169,7 @@ router.beforeEach(async (to, from, next) => {
       });
       if (res.ok) {
         const data = await res.json();
-        secureStorage.setItem('token', data.access_token);
-        secureStorage.setItem('refresh_token', data.refresh_token);
+        storeSessionTokens(data);
       }
     } catch (e) {
       console.error('Failed to exchange auth code:', e);
@@ -173,22 +179,24 @@ router.beforeEach(async (to, from, next) => {
     return next({ path: to.path, query: q, replace: true });
   }
 
-  // Handle legacy OAuth Token passing via URL (just in case)
-  if (to.query.token) {
-    secureStorage.setItem('token', to.query.token);
-    const q = { ...to.query };
-    delete q.token;
-    return next({ path: to.path, query: q, replace: true });
+  let token = secureStorage.getItem('token');
+  let claims = parseJwt(token);
+  const isExpired = () => (claims?.exp ? (claims.exp * 1000 < Date.now()) : false);
+
+  // An expired access token with a refresh token still in hand is renewed
+  // instead of sending the user back to the login page.
+  if (to.meta.requiresAuth && token && isExpired() && hasRefreshToken()) {
+    if (await refreshSession(token) === 'refreshed') {
+      token = secureStorage.getItem('token');
+      claims = parseJwt(token);
+    }
   }
-
-  const token = secureStorage.getItem('token');
-  const claims = parseJwt(token);
   const isAdmin = claims?.is_admin === true;
-  const isExpired = claims?.exp ? (claims.exp * 1000 < Date.now()) : false;
 
-  if (to.meta.requiresAuth && (!token || isExpired)) {
-    if (isExpired) {
+  if (to.meta.requiresAuth && (!token || isExpired())) {
+    if (isExpired()) {
       secureStorage.removeItem('token');
+      secureStorage.removeItem('refresh_token');
       secureStorage.removeItem('user');
     }
     next({ path: '/login', query: to.query });

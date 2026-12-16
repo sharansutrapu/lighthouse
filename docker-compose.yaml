@@ -6,7 +6,12 @@ services:
       - "8888:8000"
     environment:
       - DB_PATH=${DB_PATH:-/app/data/lighthouse.db}
-      - SECRET_KEY=${SECRET_KEY:-secret-key-change-this}
+      # Leave SECRET_KEY unset to have a random signing key generated once and
+      # stored in the data volume (recommended), or set your own long random value.
+      - SECRET_KEY=${SECRET_KEY:-}
+      # Optional: choose the initial admin password. If unset, a random one-time
+      # password is printed once in the container log on first start.
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - ALLOW_START=${ALLOW_START:-false}
       - ALLOW_STOP=${ALLOW_STOP:-false}
       - ALLOW_RESTART=${ALLOW_RESTART:-false}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -62,9 +63,22 @@ type StackResponse struct {
 
 func handleGETStacks(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		}
+		if !canViewStacks(claims) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
 		var stacks []db.Stack
 		if err := db.GormDB.Order("updated_at desc").Find(&stacks).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch stacks"})
+		}
+		if !canReadStackSecrets(claims) {
+			for i := range stacks {
+				stacks[i].EnvContent = ""
+			}
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
@@ -113,10 +127,23 @@ func handleGETStacks(cli *client.Client) echo.HandlerFunc {
 
 func handleGETStackByID(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		id := c.Param("id")
+		claims := claimsFromContext(c)
+		if claims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		}
+		if !canViewStacks(claims) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
+		if !canReadStackSecrets(claims) {
+			stack.EnvContent = ""
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
@@ -189,6 +216,7 @@ func handlePOSTCreateStack() echo.HandlerFunc {
 		if err := db.GormDB.Create(&stack).Error; err != nil {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "Stack with this name already exists"})
 		}
+		recordStackRevision(stack, RevisionSourceCreate, "Created", userClaims.ID, userClaims.Username)
 
 		logAudit(userClaims.ID, userClaims.Username, "CREATE", "Stack:"+req.Name, "Success", "Created stack definition")
 		return c.JSON(http.StatusCreated, stack)
@@ -203,7 +231,10 @@ func handlePUTUpdateStack() echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
@@ -212,6 +243,7 @@ func handlePUTUpdateStack() echo.HandlerFunc {
 		var req struct {
 			ComposeContent string `json:"compose_content"`
 			EnvContent     string `json:"env_content"`
+			Note           string `json:"note"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
@@ -223,6 +255,7 @@ func handlePUTUpdateStack() echo.HandlerFunc {
 		if err := db.GormDB.Save(&stack).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update stack"})
 		}
+		recordStackRevision(stack, RevisionSourceSave, req.Note, userClaims.ID, userClaims.Username)
 
 		logAudit(userClaims.ID, userClaims.Username, "UPDATE", "Stack:"+stack.Name, "Success", "Updated stack compose/env content")
 		return c.JSON(http.StatusOK, stack)
@@ -237,7 +270,10 @@ func handleDELETEStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
@@ -250,11 +286,17 @@ func handleDELETEStack(cli *client.Client) echo.HandlerFunc {
 		if err := db.GormDB.Delete(&stack).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete stack"})
 		}
+		deleteStackRevisions(stack.ID)
+		captureStackToBin(stack, userClaims.ID, userClaims.Username)
 
 		logAudit(userClaims.ID, userClaims.Username, "DELETE", "Stack:"+stack.Name, "Success", "Deleted stack")
 		return c.JSON(http.StatusOK, map[string]string{"message": "Stack deleted successfully"})
 	}
 }
+
+// composeRunner runs docker compose for a stack; tests replace it so no
+// container tooling is needed.
+var composeRunner = runComposeCommand
 
 func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
@@ -268,23 +310,28 @@ func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_START flag"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
 
-		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
+		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
 		if err != nil {
 			db.GormDB.Model(&stack).Update("status", "failed")
 			logAudit(userClaims.ID, userClaims.Username, "DEPLOY_FAILED", "Stack:"+stack.Name, "Failed", string(out))
-			return c.JSON(http.StatusInternalServerError, map[string]interface{}{
+			alerts.Global.TriggerContainerEvent("deployment_failed", stack.Name, deploymentFailureDetails("Stack", stack.Name, err, out))
+			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to deploy stack",
 				"output": string(out),
-			})
+			}, string(out)+"\n"+err.Error()))
 		}
 
 		db.GormDB.Model(&stack).Update("status", "running")
+		recordStackDeploy(stack, userClaims.ID, userClaims.Username)
 		logAudit(userClaims.ID, userClaims.Username, "DEPLOY", "Stack:"+stack.Name, "Success", "Stack deployed successfully")
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"message": "Stack deployed successfully",
@@ -301,7 +348,10 @@ func handlePOSTStopStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
@@ -309,10 +359,10 @@ func handlePOSTStopStack(cli *client.Client) echo.HandlerFunc {
 
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "stop")
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]interface{}{
+			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to stop stack",
 				"output": string(out),
-			})
+			}, string(out)+"\n"+err.Error()))
 		}
 
 		db.GormDB.Model(&stack).Update("status", "stopped")
@@ -332,7 +382,10 @@ func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
@@ -340,10 +393,10 @@ func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "down")
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]interface{}{
+			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to take down stack",
 				"output": string(out),
-			})
+			}, string(out)+"\n"+err.Error()))
 		}
 
 		db.GormDB.Model(&stack).Update("status", "stopped")
@@ -363,7 +416,10 @@ func handlePOSTRestartStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
 
-		id := c.Param("id")
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
@@ -371,10 +427,10 @@ func handlePOSTRestartStack(cli *client.Client) echo.HandlerFunc {
 
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "restart")
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]interface{}{
+			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to restart stack",
 				"output": string(out),
-			})
+			}, string(out)+"\n"+err.Error()))
 		}
 
 		db.GormDB.Model(&stack).Update("status", "running")
@@ -430,18 +486,21 @@ func handlePOSTValidateCompose() echo.HandlerFunc {
 // runComposeCommand stages compose & env content into an isolated stack directory and executes docker compose.
 func runComposeCommand(projectName, composeYAML, envContent string, args ...string) ([]byte, error) {
 	stackDir := filepath.Join(os.TempDir(), "lighthouse-stacks", projectName)
-	if err := os.MkdirAll(stackDir, 0755); err != nil {
+	if err := os.MkdirAll(stackDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create stack workspace: %w", err)
 	}
 
 	composeFile := filepath.Join(stackDir, "docker-compose.yml")
-	if err := os.WriteFile(composeFile, []byte(composeYAML), 0644); err != nil {
+	if err := os.WriteFile(composeFile, []byte(composeYAML), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write compose file: %w", err)
 	}
 
+	envFile := filepath.Join(stackDir, ".env")
 	if envContent != "" {
-		envFile := filepath.Join(stackDir, ".env")
-		_ = os.WriteFile(envFile, []byte(envContent), 0644)
+		_ = os.WriteFile(envFile, []byte(envContent), 0600)
+	} else {
+		// A previous revision's secrets must not linger and leak into this run.
+		_ = os.Remove(envFile)
 	}
 
 	cmdArgs := append([]string{"compose", "-p", projectName, "-f", composeFile}, args...)
