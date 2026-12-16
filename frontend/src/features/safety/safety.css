@@ -529,3 +529,162 @@
 .sf-prune-warn p {
   margin: 0 0 0.5rem;
 }
+
+/* recycle bin page */
+.sf-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding-bottom: 2rem;
+}
+
+.sf-page .page-header {
+  margin-bottom: 0;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.sf-page .page-header .subtitle {
+  max-width: 68ch;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.sf-page .sf-panel {
+  margin-top: 0;
+}
+
+.sf-bin-title-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-left: 0.5rem;
+  vertical-align: middle;
+}
+
+.sf-bin-callout {
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--warning);
+  border-radius: var(--radius-md);
+  background: var(--glass-bg);
+  font-size: 0.84rem;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.sf-bin-callout strong {
+  color: var(--text-main);
+}
+
+.sf-bin-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+}
+
+.sf-bin-name-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.sf-bin-summary {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  margin-top: 0.15rem;
+  font-family: var(--font-mono);
+}
+
+.sf-bin-note {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  margin-top: 0.25rem;
+  max-width: 58ch;
+  line-height: 1.4;
+}
+
+.sf-bin-meta {
+  white-space: nowrap;
+  font-size: 0.78rem;
+}
+
+.sf-bin-sub {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--text-mute);
+}
+
+.sf-bin-warnings {
+  margin: 0.4rem 0 0;
+  padding-left: 1.2rem;
+  font-size: 0.82rem;
+  color: var(--warning);
+}
+
+.sf-bin-links {
+  margin-top: 0.45rem;
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.sf-bin-link {
+  color: var(--accent);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.sf-bin-link:hover {
+  text-decoration: underline;
+}
+
+.sf-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 1000;
+}
+
+.sf-modal {
+  width: min(500px, 100%);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 1.35rem 1.5rem;
+  color: var(--text-main);
+  box-shadow: 0 24px 48px var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.sf-modal h2 {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+.sf-modal p {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.sf-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  margin-top: 0.25rem;
+  flex-wrap: wrap;
+}
