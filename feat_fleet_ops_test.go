@@ -120,8 +120,20 @@ func TestFleetRollingRestart_ValidationAndDryRunPlan(t *testing.T) {
 		})
 	}
 
+	// Re-initialize a fresh hub after badCases so KnownNodes/LoadRegistry reads all seeded nodes once.
+	fleetOpsEnv(t)
+
 	// Seed a fleet covering eligible, maintenance, offline, and legacy spokes.
-	fleetSeedRegistryNode(t, db.Node{Name: "edge-a", Labels: `{"env":"prod"}`, Status: "online"})
+	for _, row := range []db.Node{
+		{Name: "edge-a", Labels: `{"env":"prod"}`, Status: "online"},
+		{Name: "edge-maint", Labels: `{"env":"prod"}`, Maintenance: true, Status: "online"},
+		{Name: "edge-offline", Labels: `{"env":"prod"}`, Status: "offline"},
+		{Name: "edge-legacy", Labels: `{"env":"prod"}`, Status: "online"},
+	} {
+		require.NoError(t, db.GormDB.Create(&row).Error)
+	}
+	cluster.LoadRegistry()
+
 	fleetSeedNode("edge-a", fleetAllCapabilities(),
 		fleetInventoryItem(fleetContainerID('1'), "web-1", "nginx:latest", "running", map[string]interface{}{"tier": "frontend"}),
 		fleetInventoryItem(fleetContainerID('2'), "web-2", "nginx:latest", "running", map[string]interface{}{"tier": "frontend"}),
@@ -129,15 +141,9 @@ func TestFleetRollingRestart_ValidationAndDryRunPlan(t *testing.T) {
 		fleetInventoryItem(fleetContainerID('4'), "db-1", "postgres:16", "running", map[string]interface{}{"tier": "db"}),
 		fleetInventoryItem(fleetContainerID('5'), "lighthouse", "lighthouse:latest", "running", nil),
 	)
-
-	fleetSeedRegistryNode(t, db.Node{Name: "edge-maint", Labels: `{"env":"prod"}`, Maintenance: true, Status: "online"})
 	fleetSeedNode("edge-maint", fleetAllCapabilities(),
 		fleetInventoryItem(fleetContainerID('6'), "web-3", "nginx:latest", "running", nil),
 	)
-
-	fleetSeedRegistryNode(t, db.Node{Name: "edge-offline", Labels: `{"env":"prod"}`, Status: "offline"})
-
-	fleetSeedRegistryNode(t, db.Node{Name: "edge-legacy", Labels: `{"env":"prod"}`, Status: "online"})
 	fleetSeedNode("edge-legacy", map[string]bool{"list": true},
 		fleetInventoryItem(fleetContainerID('7'), "web-4", "nginx:latest", "running", nil),
 	)
