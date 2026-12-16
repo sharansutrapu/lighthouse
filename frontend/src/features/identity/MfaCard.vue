@@ -8,7 +8,19 @@
       <span v-if="status" class="badge" :class="status.enabled ? 'badge-success' : 'badge-dim'">{{ status.enabled ? 'On' : 'Off' }}</span>
     </div>
 
-    <div v-if="loading" class="idn-loading">Loading…</div>
+    <!-- Recovery codes are shown once, right after enabling. -->
+    <div v-if="recoveryCodes.length" class="idn-form">
+      <p class="idn-banner ok" role="status"><strong>Two-factor authentication is on.</strong> Save these recovery codes now: each one works once if you lose your authenticator, and they will not be shown again.</p>
+      <div class="idn-codes" aria-label="Recovery codes"><span v-for="code in recoveryCodes" :key="code">{{ code }}</span></div>
+      <div class="idn-actions">
+        <button type="button" class="idn-btn" @click="copy(recoveryCodes.join('\n'))">Copy codes</button>
+        <button type="button" class="idn-btn" @click="download">Download .txt</button>
+      </div>
+      <label class="idn-check"><input v-model="saved" type="checkbox" /> I have saved my recovery codes somewhere safe</label>
+      <div class="idn-actions"><button type="button" class="idn-btn primary" :disabled="!saved" @click="finish">Done</button></div>
+    </div>
+
+    <div v-else-if="loading" class="idn-loading">Loading…</div>
     <p v-else-if="error" class="idn-banner error" role="alert">{{ error }}</p>
 
     <template v-else-if="status">
@@ -19,18 +31,6 @@
       <p v-if="!status.supported" class="idn-muted">
         This account signs in through single sign-on, so two-factor authentication is handled by your identity provider.
       </p>
-
-      <!-- Recovery codes are shown once, right after enabling. -->
-      <div v-else-if="recoveryCodes.length" class="idn-form">
-        <p class="idn-banner ok" role="status"><strong>Two-factor authentication is on.</strong> Save these recovery codes now: each one works once if you lose your authenticator, and they will not be shown again.</p>
-        <div class="idn-codes" aria-label="Recovery codes"><span v-for="code in recoveryCodes" :key="code">{{ code }}</span></div>
-        <div class="idn-actions">
-          <button type="button" class="idn-btn" @click="copy(recoveryCodes.join('\n'))">Copy codes</button>
-          <button type="button" class="idn-btn" @click="download">Download .txt</button>
-        </div>
-        <label class="idn-check"><input v-model="saved" type="checkbox" /> I have saved my recovery codes somewhere safe</label>
-        <div class="idn-actions"><button type="button" class="idn-btn primary" :disabled="!saved" @click="finish">Done</button></div>
-      </div>
 
       <!-- Enrolment in progress -->
       <div v-else-if="setup" class="idn-form">

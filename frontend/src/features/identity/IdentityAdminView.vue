@@ -158,9 +158,9 @@
                       <button type="button" class="idn-btn small" @click="pending = null">Cancel</button>
                     </template>
                     <template v-else>
-                      <button type="button" class="idn-btn small" :disabled="!u.identity.mfa_enabled" @click="ask(u, 'mfa')">Reset 2FA</button>
-                      <button type="button" class="idn-btn small" :disabled="!u.identity.active_sessions" @click="ask(u, 'sessions')">Sign out everywhere</button>
-                      <button v-if="u.identity.locked_until" type="button" class="idn-btn small" @click="unlock(u)">Unlock</button>
+                      <button type="button" class="idn-btn small" :disabled="!u.identity.mfa_enabled || actionBusy" @click="ask(u, 'mfa')">Reset 2FA</button>
+                      <button type="button" class="idn-btn small" :disabled="!u.identity.active_sessions || actionBusy" @click="ask(u, 'sessions')">Sign out everywhere</button>
+                      <button v-if="u.identity.locked_until" type="button" class="idn-btn small" :disabled="actionBusy" @click="unlock(u)">Unlock</button>
                     </template>
                   </div>
                 </td>
@@ -179,7 +179,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, watch, onMounted } from 'vue';
 import { api } from '../_shared/api.js';
 import { showToast } from '../../utils/sharedState';
 import { settingsToForm, formToSettings, mergeUserStatus } from './helpers.js';
@@ -240,6 +240,7 @@ const loadSettings = async () => {
 
 // loadUsers shows one page of accounts and joins the identity status of those ids.
 const loadUsers = async (target = 1) => {
+  pending.value = null;
   usersLoading.value = true;
   usersError.value = '';
   const list = await api(`/api/admin/users?page=${target}`);
@@ -312,7 +313,9 @@ const runPending = async () => {
 };
 
 const unlock = async (user) => {
+  actionBusy.value = true;
   const res = await api(`/api/admin/users/${user.id}/unlock`, { method: 'POST' });
+  actionBusy.value = false;
   if (res.ok) {
     showToast('Unlocked', `${user.username} can sign in again.`, 'success');
     await loadUsers(page.value);
@@ -320,6 +323,13 @@ const unlock = async (user) => {
     showToast('Action failed', res.error, 'error');
   }
 };
+
+watch(
+  () => form.value?.oidc?.enabled,
+  (enabled) => {
+    if (form.value && enabled === false) form.value.localLoginDisabled = false;
+  },
+);
 
 onMounted(loadAll);
 </script>

@@ -85,12 +85,12 @@
               <div class="idn-mono idn-hint">{{ t.prefix ? `${t.prefix}…` : '' }}</div>
               <span v-if="t.legacy" class="badge badge-warning" title="Created before scopes and expiry existed. Replace it with a scoped token.">Legacy</span>
             </td>
-            <td><div class="idn-badges"><span v-for="s in t.scopes" :key="s" class="badge badge-dim">{{ s }}</span></div></td>
+            <td><div class="idn-badges"><span v-for="s in (t.scopes || [])" :key="s" class="badge badge-dim">{{ s }}</span></div></td>
             <td>
               <span class="badge" :class="`badge-${expiryState(t).level}`">{{ expiryState(t).label }}</span>
               <div v-if="t.expires_at" class="idn-hint">{{ new Date(t.expires_at).toLocaleDateString() }}</div>
             </td>
-            <td class="idn-mono">{{ t.allowed_cidrs.length ? t.allowed_cidrs.join(', ') : 'Any' }}</td>
+            <td class="idn-mono">{{ (t.allowed_cidrs || []).length ? t.allowed_cidrs.join(', ') : 'Any' }}</td>
             <td>
               <span v-if="t.last_used_at" :title="new Date(t.last_used_at).toLocaleString()">{{ timeAgo(t.last_used_at) }}</span>
               <span v-else class="idn-hint">Never</span>
@@ -155,12 +155,17 @@ const load = async () => {
 
 const create = async () => {
   formError.value = '';
+  const trimmedName = name.value.trim();
+  if (!trimmedName) {
+    formError.value = 'Token name is required.';
+    return;
+  }
   const { entries, errors } = parseNetworks(networks.value);
   if (errors.length) {
     formError.value = errors[0];
     return;
   }
-  const body = { name: name.value.trim(), scopes: scopesFromSelection(selected), expires_in_days: days.value, allowed_cidrs: entries };
+  const body = { name: trimmedName, scopes: scopesFromSelection(selected), expires_in_days: days.value, allowed_cidrs: entries };
   if (password.value) body.password = password.value;
   busy.value = true;
   const res = await api('/api/tokens', { method: 'POST', body });
@@ -171,6 +176,7 @@ const create = async () => {
   }
   created.value = res.data;
   name.value = '';
+  days.value = 90;
   networks.value = '';
   password.value = '';
   selected.write = false;

@@ -24,11 +24,14 @@
           <button type="submit" :disabled="loading" class="premium-btn primary full-width login-btn">
             {{ loading ? "Verifying..." : "Verify" }}
           </button>
-          <button type="button" class="premium-btn full-width" @click="useRecovery = !useRecovery; mfaCode = ''">
+          <button type="button" class="premium-btn full-width" @click="useRecovery = !useRecovery; mfaCode = ''; error = ''">
             {{ useRecovery ? "Use an authenticator code" : "Use a recovery code" }}
           </button>
+          <button type="button" class="premium-btn full-width" @click="cancelMfa">
+            Back to sign in
+          </button>
         </form>
-        <form v-else @submit.prevent="login" style="display: flex; flex-direction: column; gap: 1.25rem;">
+        <form v-else-if="localLogin" @submit.prevent="login" style="display: flex; flex-direction: column; gap: 1.25rem;">
           <div class="input-group">
             <label>Username</label>
             <div class="premium-input-wrapper">
@@ -53,8 +56,11 @@
             {{ loading ? "Authenticating..." : "Access Dashboard" }}
           </button>
         </form>
+        <p v-else-if="!oidc.enabled" class="error-msg">
+          Password sign-in is disabled by your administrator.
+        </p>
 
-        <div v-if="!mfaToken" style="display: flex; align-items: center; text-align: center; color: var(--text-mute); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.05em; margin: 0.5rem 0;">
+        <div v-if="!mfaToken && localLogin" style="display: flex; align-items: center; text-align: center; color: var(--text-mute); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.05em; margin: 0.5rem 0;">
           <div style="flex: 1; border-bottom: 1px solid var(--border);"></div>
           <span style="padding: 0 10px;">OR</span>
           <div style="flex: 1; border-bottom: 1px solid var(--border);"></div>
@@ -109,6 +115,7 @@ const password = ref("");
 const mfaToken = ref("");
 const mfaCode = ref("");
 const useRecovery = ref(false);
+const localLogin = ref(true);
 const oidc = ref({ enabled: false, name: "", login_url: "" });
 
 const logoSrc = computed(() => "/lighthouse-logo.svg");
@@ -131,19 +138,39 @@ const finishLogin = async (data) => {
     sharedState.currentUser = userData;
     secureStorage.setItem("user", JSON.stringify(userData));
     router.push(data.mfa_enrolment_required ? { path: "/account", query: { enrol: "mfa" } } : "/dashboard");
+  } else {
+    const errData = await userRes.json().catch(() => ({}));
+    secureStorage.removeItem("token");
+    secureStorage.removeItem("refresh_token");
+    secureStorage.removeItem("user");
+    sharedState.token = null;
+    sharedState.currentUser = null;
+    error.value = errData.error || "Could not load account profile.";
   }
+};
+
+const cancelMfa = () => {
+  mfaToken.value = "";
+  mfaCode.value = "";
+  useRecovery.value = false;
+  error.value = "";
 };
 
 // verifyMfa completes a sign-in that /api/token answered with an MFA challenge.
 const verifyMfa = async () => {
+  const code = mfaCode.value.trim();
+  if (!code) {
+    error.value = useRecovery.value ? "Enter a recovery code." : "Enter an authentication code.";
+    return;
+  }
   loading.value = true;
   error.value = "";
   try {
     const formData = new FormData();
     formData.append("mfa_token", mfaToken.value);
-    formData.append(useRecovery.value ? "recovery_code" : "code", mfaCode.value.trim());
+    formData.append(useRecovery.value ? "recovery_code" : "code", code);
     const res = await apiFetch("/api/token/mfa", { method: "POST", body: formData, noAuth: true });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.access_token) {
       await finishLogin(data);
     } else {
@@ -151,6 +178,7 @@ const verifyMfa = async () => {
       if (data.code === "MFA_CHALLENGE_INVALID") {
         mfaToken.value = "";
         mfaCode.value = "";
+        useRecovery.value = false;
       }
     }
   } catch (err) {
@@ -184,10 +212,12 @@ const login = async () => {
       noAuth: true,
     });
     
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
 
     if (res.ok && data.mfa_required && data.mfa_token) {
       mfaToken.value = data.mfa_token;
+      mfaCode.value = "";
+      useRecovery.value = false;
       password.value = "";
     } else if (res.ok && data.access_token) {
       await finishLogin(data);
@@ -228,6 +258,7 @@ onMounted(async () => {
     const res = await apiFetch("/api/auth/providers", { noAuth: true });
     if (res.ok) {
       const data = await res.json();
+      if (typeof data?.local_login === "boolean") localLogin.value = data.local_login;
       if (data?.oidc?.enabled) oidc.value = data.oidc;
     }
   } catch {

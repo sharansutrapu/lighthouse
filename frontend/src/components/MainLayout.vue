@@ -617,6 +617,7 @@ import {
 import { secureStorage } from "../utils/storage";
 import { createAuthenticatedWebSocket } from "../utils/wsAuth";
 import { apiFetch, apiStatus } from "../utils/apiFetch";
+import { endServerSession } from "../utils/authRefresh";
 import McpConfigModal from "./McpConfigModal.vue";
 import AppIcon from "./AppIcon.vue";
 import { featureNav } from "../features/registry";
@@ -691,8 +692,9 @@ const toggleDashboardSidebar = () => {
   isMobileMenuOpen.value = !isMobileMenuOpen.value;
 };
 
-// logout clears the stored session and returns to the login page.
-const logout = () => {
+// logout ends the server session (best effort), clears the stored session, and returns to the login page.
+const logout = async () => {
+  await endServerSession();
   secureStorage.removeItem("token");
   secureStorage.removeItem("refresh_token");
   secureStorage.removeItem("user");

@@ -6,6 +6,7 @@
           <tr>
             <th>User</th>
             <th>Role</th>
+            <th>2FA</th>
             <th>Permissions</th>
             <th>Status</th>
             <th class="text-right">Actions</th>
@@ -17,6 +18,7 @@
               <div class="user-cell">
                 <div class="user-info">
                   <span class="user-name">{{ u.username }}</span>
+                  <span v-if="u.identity?.locked_until" class="badge badge-warning mini" style="margin-left: 0.4rem;">LOCKED</span>
                 </div>
               </div>
             </td>
@@ -25,6 +27,13 @@
                 :class="['badge', u.is_admin ? 'badge-warning' : 'badge-dim']"
               >
                 {{ u.is_admin ? "ADMIN" : "STAFF" }}
+              </span>
+            </td>
+            <td data-label="2FA">
+              <span
+                :class="['badge', u.identity?.mfa_enabled ? 'badge-success' : 'badge-dim']"
+              >
+                {{ u.identity?.mfa_enabled ? "On" : "Off" }}
               </span>
             </td>
             <td data-label="Permissions">
@@ -73,6 +82,29 @@
             </td>
             <td class="text-right" data-label="Actions">
               <div class="action-group justify-end" v-if="u.id !== sharedState.currentUser?.id">
+                <button
+                  @click="openResetMfa(u)"
+                  class="icon-btn"
+                  :disabled="!u.identity?.mfa_enabled"
+                  data-tooltip="Reset 2FA"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    <path d="M9 12l2 2 4-4"></path>
+                  </svg>
+                </button>
+                <button
+                  @click="openRevokeSessions(u)"
+                  class="icon-btn"
+                  :disabled="!u.identity?.active_sessions"
+                  data-tooltip="Revoke Sessions"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                    <polyline points="16 17 21 12 16 7"></polyline>
+                    <line x1="21" y1="12" x2="9" y2="12"></line>
+                  </svg>
+                </button>
                 <button
                   @click="openResetPassword(u)"
                   class="icon-btn"
@@ -142,7 +174,7 @@
         </tbody>
         <tbody v-else>
           <tr>
-            <td colspan="5">
+            <td colspan="6">
               <div class="empty-state-wrapper">
                 <div class="empty-state-content">
                   <div class="empty-icon-box">
@@ -541,6 +573,62 @@
         </div>
       </Transition>
     </Teleport>
+
+    <!-- RESET MFA MODAL -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="showResetMfaModal" class="modal-overlay" @click.self="closeAllModals">
+          <div class="modal-content shadow-2xl">
+            <div class="modal-icon warning">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+            </div>
+            <h3>Reset Two-Factor Authentication?</h3>
+            <p>
+              Remove 2FA and recovery codes for <strong>{{ identityActionUser?.username }}</strong>? They will be able to sign in with their password alone (or enrol again if required).
+            </p>
+            <div class="modal-actions" style="margin-top: 1.5rem">
+              <button @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
+              <button @click="confirmResetMfa" class="modal-btn confirm warning" :disabled="isProcessing">
+                {{ isProcessing ? "Resetting..." : "Reset 2FA" }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- REVOKE SESSIONS MODAL -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="showRevokeSessionsModal" class="modal-overlay" @click.self="closeAllModals">
+          <div class="modal-content shadow-2xl">
+            <div class="modal-icon error">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+              </svg>
+            </div>
+            <h3>Revoke Active Sessions?</h3>
+            <p>
+              Sign <strong>{{ identityActionUser?.username }}</strong> out of all {{ identityActionUser?.identity?.active_sessions || 0 }} active session(s)?
+            </p>
+            <label style="display: flex; align-items: center; justify-content: center; gap: 0.5rem; margin-top: 1rem; font-size: 0.85rem; color: var(--text-dim); cursor: pointer;">
+              <input v-model="revokeIncludeTokens" type="checkbox" />
+              Also revoke personal access tokens
+            </label>
+            <div class="modal-actions" style="margin-top: 1.5rem">
+              <button @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
+              <button @click="confirmRevokeSessions" class="modal-btn confirm error" :disabled="isProcessing">
+                {{ isProcessing ? "Revoking..." : "Revoke Sessions" }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -550,9 +638,9 @@
 // restrictions (with a live-fleet autocomplete for the allowed_containers
 // pattern), and delete.
 import { ref, computed, onMounted } from "vue";
-import { showToast } from "../utils/sharedState";
-import { sharedState } from "../utils/sharedState";
-import { apiFetch } from "../utils/apiFetch";
+import { showToast, sharedState } from "../utils/sharedState";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
+import { mergeUserStatus } from "../features/identity/helpers";
 
 const props = defineProps({
   token: String,
@@ -611,6 +699,9 @@ const isProcessing = ref(false);
 const showPermissionsModal = ref(false);
 const showDeleteModal = ref(false);
 const showResetModal = ref(false);
+const showResetMfaModal = ref(false);
+const showRevokeSessionsModal = ref(false);
+const revokeIncludeTokens = ref(false);
 const resetPassword = ref("");
 
 const newUser = ref({
@@ -626,6 +717,7 @@ const newUser = ref({
 });
 const editingUser = ref({});
 const resetTargetUser = ref(null);
+const identityActionUser = ref(null);
 const userToDelete = ref(null);
 
 const activeUser = computed(() =>
@@ -772,15 +864,19 @@ const closeAllModals = () => {
   showPermissionsModal.value = false;
   showDeleteModal.value = false;
   showResetModal.value = false;
+  showResetMfaModal.value = false;
+  showRevokeSessionsModal.value = false;
+  revokeIncludeTokens.value = false;
   resetPassword.value = "";
   resetTargetUser.value = null;
+  identityActionUser.value = null;
   patternSuggestionsOpen.value = false;
   fleetExpanded.value = false;
   containersLoaded.value = false;
   fleetContainers.value = [];
 };
 
-// fetchStaff loads the full user list for the admin table.
+// fetchStaff loads the user list for the admin table along with MFA/session status.
 const fetchStaff = async () => {
   try {
     const res = await apiFetch("/api/admin/users", {
@@ -788,7 +884,18 @@ const fetchStaff = async () => {
     });
     if (res.ok) {
       const data = await res.json();
-      staffUsers.value = data.users || [];
+      const rawUsers = data.users || [];
+      let statusRows = [];
+      if (rawUsers.length > 0) {
+        const ids = rawUsers.map((u) => u.id).join(",");
+        const statusRes = await apiFetch(`/api/admin/identity/users?ids=${ids}`, {
+          headers: { Authorization: `Bearer ${props.token}` },
+        }).catch(() => null);
+        if (statusRes?.ok) {
+          statusRows = await statusRes.json().catch(() => []);
+        }
+      }
+      staffUsers.value = mergeUserStatus(rawUsers, statusRows);
       emit("update-count", staffUsers.value.length);
     }
   } catch (err) {
@@ -873,6 +980,7 @@ const createUser = async () => {
         is_restricted: true,
         allowed_containers: ".*",
         team_id: "",
+        is_admin: false,
       };
       fetchStaff();
     } else {
@@ -884,7 +992,7 @@ const createUser = async () => {
       );
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    console.error(err);
     showToast("Error", "A network error occurred", "error");
   } finally {
     isProcessing.value = false;
@@ -966,8 +1074,70 @@ const confirmResetPassword = async () => {
       );
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    console.error(err);
     showToast("Error", "Network error", "error");
+  }
+};
+
+// openResetMfa stages a user for admin MFA reset confirmation.
+const openResetMfa = (user) => {
+  identityActionUser.value = user;
+  showResetMfaModal.value = true;
+};
+
+// confirmResetMfa removes the staged user's 2FA enrolment and recovery codes.
+const confirmResetMfa = async () => {
+  if (!identityActionUser.value) return;
+  isProcessing.value = true;
+  try {
+    const res = await apiFetch(`/api/admin/users/${identityActionUser.value.id}/mfa/reset`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${props.token}` },
+    });
+    if (res.ok) {
+      showToast("2FA Reset", `Two-factor authentication reset for ${identityActionUser.value.username}`, "success");
+      closeAllModals();
+      fetchStaff();
+    } else {
+      showToast("Error", await getAPIError(res, "Failed to reset 2FA"), "error");
+    }
+  } catch (err) {
+    console.error(err);
+    showToast("Error", "Network error", "error");
+  } finally {
+    isProcessing.value = false;
+  }
+};
+
+// openRevokeSessions stages a user for admin session revocation confirmation.
+const openRevokeSessions = (user) => {
+  identityActionUser.value = user;
+  revokeIncludeTokens.value = false;
+  showRevokeSessionsModal.value = true;
+};
+
+// confirmRevokeSessions revokes all active sessions (and optionally PATs) for the staged user.
+const confirmRevokeSessions = async () => {
+  if (!identityActionUser.value) return;
+  isProcessing.value = true;
+  try {
+    const suffix = revokeIncludeTokens.value ? "?include_tokens=true" : "";
+    const res = await apiFetch(`/api/admin/users/${identityActionUser.value.id}/sessions${suffix}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${props.token}` },
+    });
+    if (res.ok) {
+      showToast("Sessions Revoked", `${identityActionUser.value.username} was signed out everywhere`, "success");
+      closeAllModals();
+      fetchStaff();
+    } else {
+      showToast("Error", await getAPIError(res, "Failed to revoke sessions"), "error");
+    }
+  } catch (err) {
+    console.error(err);
+    showToast("Error", "Network error", "error");
+  } finally {
+    isProcessing.value = false;
   }
 };
 
@@ -1656,6 +1826,12 @@ onMounted(() => {
 .action-group {
   display: flex;
   gap: 0.5rem;
+}
+
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .perm-tags {

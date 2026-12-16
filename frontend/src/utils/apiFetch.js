@@ -50,41 +50,48 @@ export async function getAPIError(response, fallback = 'Request failed.') {
 // it) and is then retried once. If the refresh token is refused too, the
 // session is over and the registered handler signs the user out.
 export async function apiFetch(input, init = {}) {
+  const { noAuth = false, ...fetchInit } = init;
   const request = input instanceof Request ? input : null;
   const path = new URL(request?.url || input, globalThis.location?.origin || 'http://localhost').pathname;
-  const authRequest = isAuthRequest(path);
+  const skipAuth = noAuth || isAuthRequest(path);
 
-  if (!authRequest) {
+  let proactiveOutcome = null;
+  if (!skipAuth) {
     await waitForRefresh();
     const current = secureStorage.getItem('token');
-    if (current && hasRefreshToken() && accessTokenExpiresSoon(current)) await refreshSession(current);
+    if (current && hasRefreshToken() && accessTokenExpiresSoon(current)) {
+      proactiveOutcome = await refreshSession(current);
+      if (proactiveOutcome === 'rejected') notifySessionLost();
+    }
   }
 
   const headers = new Headers(request?.headers);
-  new Headers(init.headers || {}).forEach((value, key) => headers.set(key, value));
+  new Headers(fetchInit.headers || {}).forEach((value, key) => headers.set(key, value));
   if (!headers.has("X-LightHouse-Client")) {
     headers.set("X-LightHouse-Client", "web");
   }
   
-  let token = secureStorage.getItem('token');
-  if (token && !headers.has("Authorization")) {
+  let token = noAuth ? null : secureStorage.getItem('token');
+  if (!noAuth && token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
+  const sentAuth = headers.get("Authorization");
+  const usesSessionAuth = !noAuth && (!sentAuth || (!!token && sentAuth === `Bearer ${token}`));
   
   const key = token ? sessionKey(token) : null;
   if (key !== statusKey) {
     for (const trackedPath of Object.keys(apiStatus)) delete apiStatus[trackedPath];
     statusKey = key;
   }
-  const tracked = inventoryPaths.has(path) && (init.method || request?.method || 'GET').toUpperCase() === 'GET';
+  const tracked = inventoryPaths.has(path) && (fetchInit.method || request?.method || 'GET').toUpperCase() === 'GET';
   const sequence = ++requestSequence;
   if (tracked) latestRequests.set(path, sequence);
   const isCurrent = () => tracked && latestRequests.get(path) === sequence && secureStorage.getItem('token') === token;
   const retryInput = request ? request.clone() : input;
   try {
-    let response = await fetch(input, { ...init, headers });
-    if (response.status === 401 && !authRequest) {
-      response = await recoverFromUnauthorized(response, token, headers, (retryHeaders) => fetch(retryInput, { ...init, headers: retryHeaders }));
+    let response = await fetch(input, { ...fetchInit, headers });
+    if (response.status === 401 && !skipAuth && usesSessionAuth && proactiveOutcome !== 'rejected') {
+      response = await recoverFromUnauthorized(response, token, headers, (retryHeaders) => fetch(retryInput, { ...fetchInit, headers: retryHeaders }));
       token = secureStorage.getItem('token');
     }
     if (isCurrent()) {
