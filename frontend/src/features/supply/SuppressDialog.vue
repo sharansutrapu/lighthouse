@@ -42,8 +42,22 @@
             <legend>Applies to</legend>
             <label class="sd-radio">
               <input type="radio" value="image" v-model="form.scope" />
-              <span>This image only <code class="sd-code">{{ image }}</code></span>
+              <span v-if="image">This image only <code class="sd-code">{{ image }}</code></span>
+              <span v-else>Specific image</span>
             </label>
+            <div v-if="!image && form.scope === 'image'" class="sd-sub-field">
+              <label :for="ids.image" class="sd-sr-only">Image reference</label>
+              <input
+                :id="ids.image"
+                ref="imageRef"
+                v-model="form.image"
+                class="sd-input mono"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="nginx:1.27"
+                :aria-invalid="errors.scope ? 'true' : 'false'"
+              />
+            </div>
             <label v-if="isAdmin" class="sd-radio">
               <input type="radio" value="global" v-model="form.scope" />
               <span>Every image</span>
@@ -123,6 +137,7 @@ const ids = {
   title: `sd-title-${uid}`,
   vuln: `sd-vuln-${uid}`,
   vulnErr: `sd-vuln-err-${uid}`,
+  image: `sd-image-${uid}`,
   reason: `sd-reason-${uid}`,
   reasonErr: `sd-reason-err-${uid}`,
   days: `sd-days-${uid}`,
@@ -132,6 +147,7 @@ const presets = EXPIRY_PRESETS;
 
 const dialogRef = ref(null);
 const vulnRef = ref(null);
+const imageRef = ref(null);
 const reasonRef = ref(null);
 const form = reactive(newSuppressionForm());
 const errors = ref({});
@@ -150,7 +166,14 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) return;
-    Object.assign(form, newSuppressionForm({ vulnId: props.vulnId, image: props.image }));
+    Object.assign(
+      form,
+      newSuppressionForm({
+        vulnId: props.vulnId,
+        image: props.image,
+        scope: !props.image && props.isAdmin ? 'global' : 'image',
+      }),
+    );
     errors.value = {};
     serverError.value = '';
     saving.value = false;
@@ -160,10 +183,10 @@ watch(
 
 const focusFirstError = async () => {
   await nextTick();
-  const order = [['vulnId', vulnRef], ['reason', reasonRef]];
+  const order = [['vulnId', vulnRef], ['scope', imageRef], ['reason', reasonRef]];
   for (const [key, el] of order) {
-    if (errors.value[key]) {
-      el.value?.focus();
+    if (errors.value[key] && el.value) {
+      el.value.focus();
       return;
     }
   }
@@ -214,6 +237,8 @@ const submit = async () => {
 textarea.sd-input { resize: vertical; min-height: 4.5rem; }
 .sd-scope { border: 0; padding: 0; margin: 0 0 0.9rem; }
 .sd-radio { display: flex; gap: 0.55rem; align-items: flex-start; font-size: 0.88rem; font-weight: 500; color: var(--text-main); cursor: pointer; }
+.sd-sub-field { margin: 0.25rem 0 0.35rem 1.45rem; }
+.sd-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .sd-code { display: block; color: var(--text-mute); font-size: 0.75rem; word-break: break-all; }
 .sd-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; }
 .sd-error { color: var(--error); font-size: 0.78rem; margin: 0; }

@@ -35,6 +35,44 @@ export function imageSbomUrl(image, format = 'json') {
   return `/api/sbom/image?${q.toString()}`;
 }
 
+export function validateImageSbomQuery(image = '') {
+  const img = String(image ?? '').trim();
+  if (!img) return { ok: false, error: 'Enter an image reference, for example nginx:1.27.', image: '' };
+  if (img.length > 512) return { ok: false, error: 'Keep the image reference under 512 characters.', image: img };
+  if (/\s/.test(img)) return { ok: false, error: 'An image reference cannot contain spaces.', image: img };
+  return { ok: true, error: '', image: img };
+}
+
+export function sbomFilename(image = '') {
+  const clean = String(image ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return clean ? `lighthouse-sbom-${clean}.cdx.json` : 'lighthouse-sbom.cdx.json';
+}
+
+export function packageTypesOf(packages) {
+  const types = new Set();
+  for (const p of packages ?? []) {
+    if (p?.type) types.add(String(p.type));
+  }
+  return [...types].sort((a, b) => a.localeCompare(b));
+}
+
+export function filterImagePackages(packages, { query = '', type = 'all' } = {}) {
+  const q = String(query ?? '').trim().toLowerCase();
+  const t = String(type ?? 'all');
+  return (packages ?? []).filter((p) => {
+    if (t !== 'all' && String(p?.type ?? '') !== t) return false;
+    if (q) {
+      const hay = `${p?.name ?? ''} ${p?.version ?? ''} ${p?.type ?? ''} ${p?.purl ?? ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
 // matchLabel explains how a container was matched to an SBOM.
 export function matchLabel(match) {
   return match === 'digest' ? 'Exact image' : 'Same image tag';
