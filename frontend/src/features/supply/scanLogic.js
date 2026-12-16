@@ -280,8 +280,39 @@ export const EXPIRY_PRESETS = [
   { days: 365, label: '1 year' },
 ];
 
-export function newSuppressionForm({ vulnId = '', image = '' } = {}) {
-  return { vulnId, scope: 'image', image, reason: '', days: 30, owner: '' };
+export function newSuppressionForm({ vulnId = '', image = '', scope = 'image' } = {}) {
+  return { vulnId, scope, image, reason: '', days: 30, owner: '' };
+}
+
+const SCOPE_LABELS = {
+  global: 'Global',
+  team: 'Team',
+  image: 'Image',
+};
+
+export function suppressionScopeLabel(scope) {
+  return SCOPE_LABELS[String(scope ?? '').toLowerCase()] ?? 'Image';
+}
+
+export function isSuppressionExpired(s, now = Date.now()) {
+  if (s?.expired === true) return true;
+  const t = Date.parse(s?.expires_at ?? '');
+  return Number.isFinite(t) && t <= now;
+}
+
+// filterSuppressions filters suppression rows by expiry, scope, and search text.
+export function filterSuppressions(list, { query = '', scope = 'all', includeExpired = false } = {}, now = Date.now()) {
+  const q = String(query ?? '').trim().toLowerCase();
+  const sFilter = String(scope ?? 'all').toLowerCase();
+  return (list ?? []).filter((s) => {
+    if (!includeExpired && isSuppressionExpired(s, now)) return false;
+    if (sFilter !== 'all' && String(s?.scope ?? '').toLowerCase() !== sFilter) return false;
+    if (q) {
+      const hay = `${s?.vuln_id ?? ''} ${s?.image ?? ''} ${s?.reason ?? ''} ${s?.owner ?? ''} ${s?.created_by ?? ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 // suppressionTarget says what a suppression applies to.

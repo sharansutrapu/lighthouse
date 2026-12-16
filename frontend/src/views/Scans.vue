@@ -7,8 +7,8 @@
           Run on-demand security scans across your containers to identify CVEs.
         </p>
       </div>
-      <div class="header-actions" style="display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; justify-content: flex-end;">
-        <div class="search-box glass" style="margin: 0; min-width: 250px;">
+      <div class="header-actions" style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; justify-content: flex-end;">
+        <div class="search-box glass" style="margin: 0; min-width: 240px;">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -19,10 +19,14 @@
             placeholder="Search containers or images..."
           />
         </div>
-        
-        <button 
+
+        <button class="page-btn glass" @click="showSuppressionsModal = true">
+          Suppressions
+        </button>
+
+        <button
           v-if="containers.some(c => scanResults[c.id])"
-          class="page-btn glass" 
+          class="page-btn glass"
           @click="showExportModal = true"
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -30,13 +34,13 @@
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
-          Export Scans
+          Export
         </button>
 
-        <button 
-          v-if="sharedState.currentUser?.is_admin || sharedState.currentUser?.can_run_scans"
-          class="page-btn primary" 
-          @click="scanAll" 
+        <button
+          v-if="canRunScans"
+          class="page-btn primary"
+          @click="scanAll"
           :disabled="isScanningAll || scannableContainers.length === 0"
         >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" :class="{ spinning: isScanningAll }">
@@ -83,30 +87,39 @@
           </div>
           <div v-else-if="scanResults[c.id]" class="scan-result-summary">
             <div class="severity-badges">
-               <span class="sev-badge critical" v-if="scanResults[c.id].error" :title="scanResults[c.id].error">
-                 Scan failed
-               </span>
-               <span class="sev-badge critical" v-if="!scanResults[c.id].error && scanResults[c.id].counts.CRITICAL > 0">
-                 {{ scanResults[c.id].counts.CRITICAL }} Critical
-               </span>
-               <span class="sev-badge high" v-if="scanResults[c.id].counts.HIGH > 0">
-                 {{ scanResults[c.id].counts.HIGH }} High
-               </span>
-               <span class="sev-badge medium" v-if="scanResults[c.id].counts.MEDIUM > 0">
-                 {{ scanResults[c.id].counts.MEDIUM }} Med
-               </span>
-               <span class="sev-badge low" v-if="scanResults[c.id].counts.LOW > 0">
-                 {{ scanResults[c.id].counts.LOW }} Low
-               </span>
-               <span class="sev-badge unknown" v-if="scanResults[c.id].counts.UNKNOWN > 0">
-                 {{ scanResults[c.id].counts.UNKNOWN }} Unknown
-               </span>
-               <span class="sev-badge success" v-if="!scanResults[c.id].error && scanResults[c.id].total === 0">
-                 0 Vulnerabilities
-               </span>
+              <span class="sev-badge critical" v-if="scanResults[c.id].error" :title="scanResults[c.id].error">
+                Scan failed
+              </span>
+              <span class="sev-badge critical" v-if="!scanResults[c.id].error && scanResults[c.id].counts.CRITICAL > 0">
+                {{ scanResults[c.id].counts.CRITICAL }} Critical
+              </span>
+              <span class="sev-badge high" v-if="scanResults[c.id].counts.HIGH > 0">
+                {{ scanResults[c.id].counts.HIGH }} High
+              </span>
+              <span class="sev-badge medium" v-if="scanResults[c.id].counts.MEDIUM > 0">
+                {{ scanResults[c.id].counts.MEDIUM }} Med
+              </span>
+              <span class="sev-badge low" v-if="scanResults[c.id].counts.LOW > 0">
+                {{ scanResults[c.id].counts.LOW }} Low
+              </span>
+              <span class="sev-badge unknown" v-if="scanResults[c.id].counts.UNKNOWN > 0">
+                {{ scanResults[c.id].counts.UNKNOWN }} Unknown
+              </span>
+              <span class="sev-badge kev" v-if="!scanResults[c.id].error && scanResults[c.id].kev > 0" title="Listed in CISA Known Exploited Vulnerabilities">
+                {{ scanResults[c.id].kev }} KEV
+              </span>
+              <span class="sev-badge suppressed" v-if="!scanResults[c.id].error && scanResults[c.id].suppressedCount > 0">
+                {{ scanResults[c.id].suppressedCount }} Suppressed
+              </span>
+              <span class="sev-badge success" v-if="!scanResults[c.id].error && scanResults[c.id].total === 0">
+                0 Vulnerabilities
+              </span>
             </div>
-            <div style="margin-top: 0.5rem; font-size: 0.75rem; color: var(--text-mute);">
-               Last Scanned: {{ new Date(scanResults[c.id].createdAt).toLocaleString() }}
+            <div class="scan-meta-line">
+              <span>Last Scanned: {{ new Date(scanResults[c.id].createdAt).toLocaleString() }}</span>
+              <span v-if="!scanResults[c.id].error && scanResults[c.id].fixable > 0">
+                · {{ scanResults[c.id].fixable }} fixable
+              </span>
             </div>
           </div>
           <div v-else class="scan-result-summary pending">
@@ -115,16 +128,23 @@
         </div>
 
         <div class="card-footer">
-          <button 
-            class="page-btn cancel sm" 
+          <button
+            v-if="c.capabilities?.scan !== false && c.image"
+            class="page-btn glass sm"
+            @click="openHistory(c)"
+          >
+            History
+          </button>
+          <button
+            class="page-btn cancel sm"
             v-if="scanResults[c.id]"
             @click="viewDetails(c)"
           >
             Details
           </button>
-          <button 
-            v-if="c.capabilities?.scan !== false && (sharedState.currentUser?.is_admin || sharedState.currentUser?.can_run_scans)"
-            class="page-btn primary sm" 
+          <button
+            v-if="c.capabilities?.scan !== false && canRunScans"
+            class="page-btn primary sm"
             :disabled="scanning[c.id]"
             @click="triggerScan(c)"
           >
@@ -138,33 +158,99 @@
     <Teleport to="body">
       <Transition name="fade">
         <div v-if="showModal && activeScan" class="modal-overlay" @click.self="closeModal">
-          <div class="modal-content shadow-2xl" style="max-width: 800px; max-height: 85vh; overflow-y: auto;">
-            <div class="modal-header">
-              <h3>Scan Results: {{ activeContainerName }}</h3>
+          <div class="modal-content shadow-2xl details-modal" style="max-width: 880px; max-height: 88vh; overflow-y: auto;">
+            <div class="modal-header details-header">
+              <div>
+                <h3>Scan Results: {{ activeContainerName }}</h3>
+                <p v-if="activeContainer" class="mono details-image">{{ activeContainer.image }}</p>
+              </div>
+              <span v-if="activeScanSummary" class="details-count">
+                Showing {{ filteredFindings.length }} of {{ allFindings.length }} finding{{ allFindings.length === 1 ? '' : 's' }}
+              </span>
             </div>
-            
-            <div class="vuln-list" v-if="activeScan.Results">
-              <template v-for="target in activeScan.Results" :key="target.Target">
-                <div v-if="target.Vulnerabilities" class="target-group">
-                  <h4 class="target-name">{{ target.Target }}</h4>
-                  <div class="vuln-item" v-for="v in target.Vulnerabilities" :key="v.VulnerabilityID">
-                    <div class="vuln-header">
-                      <span :class="['vuln-badge', v.Severity.toLowerCase()]">{{ v.Severity }}</span>
-                      <a v-if="v.PrimaryURL" :href="v.PrimaryURL" target="_blank" class="vuln-id">{{ v.VulnerabilityID }}</a>
-                      <span v-else class="vuln-id" style="text-decoration: none; cursor: default;">{{ v.VulnerabilityID }}</span>
-                      <span class="vuln-pkg">{{ v.PkgName }}</span>
-                    </div>
-                    <p class="vuln-desc">{{ v.Title || 'No description available' }}</p>
-                    <div class="vuln-meta">
-                      <span>Installed: <strong class="mono">{{ v.InstalledVersion }}</strong></span>
-                      <span v-if="v.FixedVersion">Fixed: <strong class="mono">{{ v.FixedVersion }}</strong></span>
-                    </div>
-                  </div>
+
+            <div class="details-toolbar">
+              <input
+                v-model="detailsQuery"
+                type="text"
+                class="details-input"
+                placeholder="Filter by CVE, package or title…"
+                aria-label="Filter findings"
+              />
+              <label class="details-toggle">
+                <input v-model="fixableOnly" type="checkbox" />
+                <span>Fixable only</span>
+              </label>
+              <label class="details-toggle">
+                <input v-model="showSuppressed" type="checkbox" />
+                <span>
+                  Show suppressed
+                  <template v-if="activeScanSummary?.suppressedCount">
+                    ({{ activeScanSummary.suppressedCount }})
+                  </template>
+                </span>
+              </label>
+            </div>
+
+            <div v-if="activeScanSummary?.error" class="empty-state" style="color: var(--error);">
+              Scan failed: {{ activeScanSummary.error }}
+            </div>
+            <div class="vuln-list" v-else-if="filteredFindings.length">
+              <div class="vuln-item" v-for="f in filteredFindings" :key="f.key" :class="{ 'vuln-suppressed': f.suppressed }">
+                <div class="vuln-header">
+                  <span :class="['vuln-badge', f.severity.toLowerCase()]">{{ f.severity }}</span>
+                  <span
+                    v-if="f.priority !== null"
+                    :class="['prio', priorityStyle(f.priority).cssClass]"
+                    :title="`Priority ${f.priority}/100`"
+                  >
+                    {{ priorityStyle(f.priority).label }} ({{ f.priority }})
+                  </span>
+                  <span
+                    v-if="f.kev"
+                    class="badge badge-error"
+                    title="Listed by CISA as Known Exploited Vulnerability"
+                  >
+                    KEV
+                  </span>
+                  <span
+                    class="epss-pill"
+                    :title="f.percentile != null ? `EPSS percentile ${Math.round(f.percentile * 100)}%` : 'EPSS 30-day exploitation probability'"
+                  >
+                    EPSS {{ formatEpss(f.epss) }}
+                  </span>
+                  <span
+                    v-if="f.suppressed"
+                    class="badge badge-dim"
+                    :title="f.suppression?.reason || 'Suppressed'"
+                  >
+                    Suppressed
+                  </span>
+                  <a v-if="f.url" :href="f.url" target="_blank" rel="noopener noreferrer" class="vuln-id">{{ f.id }}</a>
+                  <span v-else class="vuln-id" style="text-decoration: none; cursor: default;">{{ f.id }}</span>
+                  <span class="vuln-pkg">{{ f.pkg }}</span>
+                  <span v-if="f.target" class="vuln-target">{{ f.target }}</span>
+                  <button
+                    v-if="canRunScans && !f.suppressed"
+                    class="page-btn glass sm vuln-suppress-btn"
+                    @click="openSuppress(f)"
+                  >
+                    Suppress
+                  </button>
                 </div>
-              </template>
+                <p class="vuln-desc">{{ f.title || 'No description available' }}</p>
+                <div class="vuln-meta">
+                  <span>Installed: <strong class="mono">{{ f.installed }}</strong></span>
+                  <span v-if="f.fixed">Fixed: <strong class="mono">{{ f.fixed }}</strong></span>
+                  <span v-else class="no-fix">No fix available yet</span>
+                  <span v-if="f.suppressed && f.suppression?.reason" class="suppression-note">
+                    Reason: {{ f.suppression.reason }}
+                  </span>
+                </div>
+              </div>
             </div>
             <div v-else class="empty-state">
-              No vulnerabilities found!
+              {{ allFindings.length ? 'No findings match the current filters.' : 'No vulnerabilities found!' }}
             </div>
 
             <div class="modal-actions" style="margin-top: 1.5rem;">
@@ -179,42 +265,66 @@
     <Teleport to="body">
       <Transition name="fade">
         <div v-if="showExportModal" class="modal-overlay" @click.self="showExportModal = false">
-          <div class="modal-content shadow-2xl" style="max-width: 500px; max-height: 85vh; overflow-y: auto;">
+          <div class="modal-content shadow-2xl" style="max-width: 540px; max-height: 85vh; overflow-y: auto;">
             <div class="modal-header">
-              <h3>Export Scans</h3>
-            </div>
-            <p style="color: var(--text-mute); font-size: 0.9rem; margin-bottom: 1rem;">
-              Select the container scans you want to export as JSON.
-            </p>
-
-            <div style="margin-bottom: 1rem;">
-              <button class="page-btn glass sm" @click="toggleSelectAll">
-                {{ isAllSelected ? 'Deselect All' : 'Select All' }}
-              </button>
+              <h3>Export Vulnerability Reports</h3>
             </div>
 
-            <div style="display: flex; flex-direction: column; gap: 0.5rem; max-height: 400px; overflow-y: auto; background: var(--bg-input); padding: 1rem; border-radius: var(--radius-md); border: 1px solid var(--border);">
-              <label 
-                v-for="c in containers.filter(c => scanResults[c.id])" 
-                :key="c.id" 
-                style="display: flex; align-items: center; gap: 0.75rem; cursor: pointer; padding: 0.5rem; border-radius: var(--radius-sm); transition: background 0.2s;"
-                :style="selectedScans.has(c.id) ? 'background: rgba(var(--accent-rgb), 0.1);' : ''"
-              >
-                <input 
-                  type="checkbox" 
-                  :checked="selectedScans.has(c.id)"
-                  @change="toggleSelection(c)"
-                  style="cursor: pointer; transform: scale(1.2); accent-color: var(--accent);"
-                />
-                <span style="font-weight: 600;">{{ c.name.replace(/^\//, '') }}</span>
-                <span class="mono" style="font-size: 0.7rem; color: var(--text-mute); margin-left: auto;">
-                   {{ scanResults[c.id].total }} Vulns
-                </span>
-              </label>
-            </div>
+            <section class="export-section">
+              <h4 class="export-heading">Fleet Report (CSV / JSON)</h4>
+              <p class="export-desc">
+                Download a prioritised report of the latest findings across all visible images, including EPSS, KEV, and priority scores.
+              </p>
+              <div class="export-toggles">
+                <label class="details-toggle">
+                  <input v-model="reportFixableOnly" type="checkbox" />
+                  <span>Fixable only</span>
+                </label>
+                <label class="details-toggle">
+                  <input v-model="reportIncludeSuppressed" type="checkbox" />
+                  <span>Include suppressed</span>
+                </label>
+              </div>
+              <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+                <button class="page-btn primary sm" :disabled="reportDownloading" @click="downloadReport('csv')">
+                  {{ reportDownloading === 'csv' ? 'Downloading…' : 'Download CSV' }}
+                </button>
+                <button class="page-btn glass sm" :disabled="reportDownloading" @click="downloadReport('json')">
+                  {{ reportDownloading === 'json' ? 'Downloading…' : 'Download JSON' }}
+                </button>
+              </div>
+            </section>
+
+            <section class="export-section" style="margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border);">
+              <h4 class="export-heading">Selected Container Scans (JSON)</h4>
+              <div style="margin-bottom: 0.75rem;">
+                <button class="page-btn glass sm" @click="toggleSelectAll">
+                  {{ isAllSelected ? 'Deselect All' : 'Select All' }}
+                </button>
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 0.5rem; max-height: 260px; overflow-y: auto; background: var(--bg-input); padding: 0.85rem; border-radius: var(--radius-md); border: 1px solid var(--border);">
+                <label
+                  v-for="c in containers.filter(c => scanResults[c.id])"
+                  :key="c.id"
+                  style="display: flex; align-items: center; gap: 0.75rem; cursor: pointer; padding: 0.4rem; border-radius: var(--radius-sm); transition: background 0.2s;"
+                  :style="selectedScans.has(c.id) ? 'background: rgba(var(--accent-rgb), 0.1);' : ''"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="selectedScans.has(c.id)"
+                    @change="toggleSelection(c)"
+                    style="cursor: pointer; transform: scale(1.15); accent-color: var(--accent);"
+                  />
+                  <span style="font-weight: 600;">{{ c.name.replace(/^\//, '') }}</span>
+                  <span class="mono" style="font-size: 0.7rem; color: var(--text-mute); margin-left: auto;">
+                    {{ scanResults[c.id].total }} Vulns
+                  </span>
+                </label>
+              </div>
+            </section>
 
             <div class="modal-actions" style="margin-top: 1.5rem; justify-content: flex-end; display: flex; gap: 1rem;">
-              <button class="page-btn cancel" @click="showExportModal = false">Cancel</button>
+              <button class="page-btn cancel" @click="showExportModal = false">Close</button>
               <button class="page-btn primary" @click="exportSelected" :disabled="selectedScans.size === 0">
                 Export {{ selectedScans.size }} Selected
               </button>
@@ -223,27 +333,66 @@
         </div>
       </Transition>
     </Teleport>
+
+    <HistoryModal
+      :open="showHistoryModal"
+      :image="historyImage"
+      @close="showHistoryModal = false"
+    />
+
+    <SuppressDialog
+      :open="showSuppressDialog"
+      :vuln-id="suppressTarget.vulnId"
+      :image="suppressTarget.image"
+      :is-admin="isAdmin"
+      @close="showSuppressDialog = false"
+      @saved="onSuppressionChanged"
+    />
+
+    <SuppressionsModal
+      :open="showSuppressionsModal"
+      :is-admin="isAdmin"
+      @close="showSuppressionsModal = false"
+      @changed="onSuppressionChanged"
+    />
   </div>
 </template>
 
 <script setup>
 // Vulnerability scanning page: shows the most recent Trivy scan result per
-// container, supports scanning one or all containers, viewing full findings,
-// and exporting selected scan results as JSON.
+// container with EPSS/KEV enrichment, priority scoring, scan history/diff,
+// suppressions management, and CSV/JSON report export.
 import { ref, computed, onMounted, watch } from 'vue';
 import { useContainers } from '../composables/useContainers';
 import { apiFetch } from '../utils/apiFetch';
 import { secureStorage } from '../utils/storage';
 import { showToast, sharedState } from '../utils/sharedState';
+import {
+  parseScanResult,
+  flattenFindings,
+  sortFindings,
+  filterFindings,
+  priorityStyle,
+  formatEpss,
+  reportUrl,
+  downloadName,
+} from '../features/supply/scanLogic.js';
+import { downloadFromApi } from '../features/supply/download.js';
+import HistoryModal from '../features/supply/HistoryModal.vue';
+import SuppressDialog from '../features/supply/SuppressDialog.vue';
+import SuppressionsModal from '../features/supply/SuppressionsModal.vue';
 
 const { containers, loading, fetchContainers } = useContainers();
+
+const isAdmin = computed(() => Boolean(sharedState.currentUser?.is_admin));
+const canRunScans = computed(() => Boolean(sharedState.currentUser?.is_admin || sharedState.currentUser?.can_run_scans));
 
 const searchQuery = ref('');
 const scannableContainers = computed(() => containers.value.filter((container) => container.capabilities?.scan !== false));
 
 const sortedContainers = computed(() => {
   let list = containers.value;
-  
+
   const query = searchQuery.value.toLowerCase().trim();
   if (query) {
     list = list.filter(c => {
@@ -271,7 +420,6 @@ const isAllSelected = computed(() => {
   return scansWithResults.length > 0 && selectedScans.value.size === scansWithResults.length;
 });
 
-// toggleSelection adds/removes one container's scan from the export selection.
 const toggleSelection = (c) => {
   if (!scanResults.value[c.id]) return;
   const newSet = new Set(selectedScans.value);
@@ -283,7 +431,6 @@ const toggleSelection = (c) => {
   selectedScans.value = newSet;
 };
 
-// toggleSelectAll selects/deselects every container that has a scan result.
 const toggleSelectAll = () => {
   if (isAllSelected.value) {
     selectedScans.value = new Set();
@@ -293,7 +440,6 @@ const toggleSelectAll = () => {
   }
 };
 
-// downloadJSON triggers a browser download of data as a named JSON file.
 const downloadJSON = (filename, data) => {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -306,8 +452,6 @@ const downloadJSON = (filename, data) => {
   URL.revokeObjectURL(url);
 };
 
-// exportSelected builds a flattened vulnerability report for every selected
-// container's latest scan and downloads it as one JSON file.
 const exportSelected = () => {
   if (selectedScans.value.size === 0) return;
   const dataToExport = containers.value
@@ -317,103 +461,137 @@ const exportSelected = () => {
       image: c.image,
       scan_date: scanResults.value[c.id].createdAt,
       results: (scanResults.value[c.id].data?.Results || [])
-        .filter(target => target.Vulnerabilities && target.Vulnerabilities.length > 0)
         .map(target => ({
           target: target.Target,
-          vulnerabilities: target.Vulnerabilities.map(v => ({
-            id: v.VulnerabilityID,
-            package: v.PkgName,
-            installed_version: v.InstalledVersion,
-            fixed_version: v.FixedVersion || null,
-            severity: v.Severity,
-            title: v.Title || '',
-            url: v.PrimaryURL || ''
-          }))
+          vulnerabilities: (target.Vulnerabilities || [])
+            .filter(v => !v.suppressed)
+            .map(v => ({
+              id: v.VulnerabilityID,
+              package: v.PkgName,
+              installed_version: v.InstalledVersion,
+              fixed_version: v.FixedVersion || null,
+              severity: v.Severity,
+              priority: v.priority ?? null,
+              kev: v.kev === true,
+              epss: v.epss ?? null,
+              title: v.Title || '',
+              url: v.PrimaryURL || '',
+            })),
         }))
+        .filter(target => target.vulnerabilities.length > 0),
     }));
-  
+
   downloadJSON(`lighthouse-scans-${new Date().toISOString().split('T')[0]}.json`, dataToExport);
   showToast('Export Successful', `Exported ${dataToExport.length} scan(s) to JSON.`, 'success');
   showExportModal.value = false;
   selectedScans.value = new Set();
 };
 
+const reportFixableOnly = ref(false);
+const reportIncludeSuppressed = ref(false);
+const reportDownloading = ref('');
+
+const downloadReport = async (format) => {
+  if (reportDownloading.value) return;
+  reportDownloading.value = format;
+  try {
+    const url = reportUrl({
+      format,
+      fixableOnly: reportFixableOnly.value,
+      includeSuppressed: reportIncludeSuppressed.value,
+    });
+    await downloadFromApi(url, downloadName('lighthouse-vulnerabilities', format));
+    showToast('Report Downloaded', `Downloaded vulnerability report as ${format.toUpperCase()}.`, 'success');
+  } catch (err) {
+    showToast('Export Failed', err.message, 'error');
+  } finally {
+    reportDownloading.value = '';
+  }
+};
+
 const showModal = ref(false);
 const showExportModal = ref(false);
-const activeScan = ref(null);
+const activeContainerId = ref(null);
 const activeContainerName = ref('');
+const detailsQuery = ref('');
+const fixableOnly = ref(false);
+const showSuppressed = ref(false);
 
-// scanAll triggers a scan for every container that isn't already scanning.
+const activeContainer = computed(() =>
+  containers.value.find(c => c.id === activeContainerId.value) || null,
+);
+const activeScanSummary = computed(() =>
+  activeContainerId.value ? scanResults.value[activeContainerId.value] || null : null,
+);
+const activeScan = computed(() => activeScanSummary.value?.data || null);
+
+const allFindings = computed(() => sortFindings(flattenFindings(activeScan.value)));
+const filteredFindings = computed(() =>
+  filterFindings(allFindings.value, {
+    fixableOnly: fixableOnly.value,
+    showSuppressed: showSuppressed.value,
+    query: detailsQuery.value,
+  }),
+);
+
+const showHistoryModal = ref(false);
+const historyImage = ref('');
+
+const openHistory = (c) => {
+  historyImage.value = c.image;
+  showHistoryModal.value = true;
+};
+
+const showSuppressionsModal = ref(false);
+const showSuppressDialog = ref(false);
+const suppressTarget = ref({ vulnId: '', image: '' });
+
+const openSuppress = (finding) => {
+  suppressTarget.value = {
+    vulnId: finding.id,
+    image: activeContainer.value?.image || '',
+  };
+  showSuppressDialog.value = true;
+};
+
 const scanAll = async () => {
   isScanningAll.value = true;
   showToast('Scan All Started', `Initiated vulnerability scans for ${scannableContainers.value.length} containers`, 'info');
-  
+
   const promises = scannableContainers.value.map(c => {
-    // Only trigger if not already scanning
     if (!scanning.value[c.id]) {
       return triggerScan(c);
     }
     return Promise.resolve();
   });
-  
+
   await Promise.all(promises);
   isScanningAll.value = false;
   showToast('Scan All Complete', 'Finished launching vulnerability scans for all containers.', 'success');
 };
 
-// parseScanResults tallies vulnerability counts by severity from a raw Trivy result.
-// A stored `{Error: "..."}` marker (persisted when the scan itself failed, e.g.
-// Trivy couldn't be pulled/run) is surfaced as `error` instead of a false "0 vulnerabilities".
-const parseScanResults = (data) => {
-  let counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
-  let total = 0;
-
-  if (data.Error) {
-    return { data, counts, total: 0, error: data.Error };
-  }
-
-  if (data.Results) {
-    for (const target of data.Results) {
-      if (target.Vulnerabilities) {
-        for (const v of target.Vulnerabilities) {
-          total++;
-          if (counts[v.Severity] !== undefined) {
-            counts[v.Severity]++;
-          }
-        }
-      }
-    }
-  }
-  return { data, counts, total };
-};
-
-// loadScanForContainer fetches and parses the latest stored scan for one
-// container's image, returning true if a result was found.
 const loadScanForContainer = async (c, oldDate = null) => {
   try {
     const token = secureStorage.getItem('token');
-    const res = await apiFetch(`/api/images/scans?image=${encodeURIComponent(c.image)}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
+    const res = await apiFetch(
+      `/api/images/scans?image=${encodeURIComponent(c.image)}&enrich=1&include_suppressed=1`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
     if (res.ok) {
       const text = await res.text();
       if (text && text.trim() !== '') {
         const wrapper = JSON.parse(text);
         const scanDate = new Date(wrapper.created_at);
-        
-        // If we are polling for a new scan, ignore old records in the DB
+
         if (oldDate && scanDate.getTime() <= oldDate.getTime()) {
           return false;
         }
-        
-        // If currently scanning, prevent the global auto-refresher from overwriting the UI with the old scan
+
         if (scanning.value[c.id] && !oldDate) {
           return false;
         }
 
-        const data = JSON.parse(wrapper.result);
-        scanResults.value[c.id] = parseScanResults(data);
-        scanResults.value[c.id].createdAt = wrapper.created_at;
+        scanResults.value[c.id] = parseScanResult(wrapper);
         return true;
       }
     }
@@ -423,8 +601,6 @@ const loadScanForContainer = async (c, oldDate = null) => {
   return false;
 };
 
-// loadAllScanHistories loads the latest stored scan (if any) for every
-// container in parallel, on mount.
 const loadAllScanHistories = async () => {
   const promises = scannableContainers.value.map(async (c) => {
     if (c.image) {
@@ -434,33 +610,33 @@ const loadAllScanHistories = async () => {
   await Promise.all(promises);
 };
 
-// triggerScan starts a background scan for one container and polls (every
-// 10s, up to 5 minutes) until a new result appears.
+const onSuppressionChanged = async () => {
+  await loadAllScanHistories();
+};
+
 const triggerScan = async (c) => {
   if (c.capabilities?.scan === false) {
     showToast('Remote workload', `Scanning on ${c.node_id} is not available yet.`, 'info');
     return;
   }
-  // Capture the old scan date before we clear it
   const oldDate = scanResults.value[c.id] ? new Date(scanResults.value[c.id].createdAt) : new Date(0);
-  
+
   scanning.value[c.id] = true;
-  scanResults.value[c.id] = null; // Clear old result during new scan
+  scanResults.value[c.id] = null;
   try {
     const token = secureStorage.getItem('token');
     const res = await apiFetch(`/api/containers/${c.id}/scan?image=${encodeURIComponent(c.image)}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` }
+      headers: { Authorization: `Bearer ${token}` },
     });
-    
+
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.error || 'Scan failed');
     }
-    
+
     showToast('Scan Started', `Vulnerability scan initiated for ${c.name.replace(/^\//, '')}`, 'success');
-    
-    // Poll for background scan completion
+
     let attempts = 0;
     const timer = setInterval(async () => {
       const loaded = await loadScanForContainer(c, oldDate);
@@ -483,17 +659,19 @@ const triggerScan = async (c) => {
   }
 };
 
-// viewDetails opens the full-findings modal for one container's scan result.
 const viewDetails = (c) => {
   if (!scanResults.value[c.id]) return;
-  activeScan.value = scanResults.value[c.id].data;
+  activeContainerId.value = c.id;
   activeContainerName.value = c.name.replace(/^\//, '');
+  detailsQuery.value = '';
+  fixableOnly.value = false;
+  showSuppressed.value = false;
   showModal.value = true;
 };
 
 const closeModal = () => {
   showModal.value = false;
-  activeScan.value = null;
+  activeContainerId.value = null;
 };
 
 watch(containers, (newVal) => {
@@ -535,10 +713,10 @@ onMounted(() => {
   margin-bottom: 1rem;
   gap: 1rem;
 }
-.card-header h3 { 
-  margin: 0; 
-  font-weight: 800; 
-  font-size: 1.1rem; 
+.card-header h3 {
+  margin: 0;
+  font-weight: 800;
+  font-size: 1.1rem;
   white-space: normal;
   overflow: hidden;
   word-break: break-all;
@@ -594,30 +772,66 @@ onMounted(() => {
   font-weight: 700;
 }
 .sev-badge.critical { background: rgba(var(--error-rgb), 0.2); color: var(--error); }
-.sev-badge.high { background: rgba(249, 115, 22, 0.2); color: #f97316; } /* Orange */
+.sev-badge.high { background: rgba(249, 115, 22, 0.2); color: #f97316; }
 .sev-badge.medium { background: rgba(var(--warning-rgb), 0.2); color: var(--warning); }
 .sev-badge.low { background: rgba(var(--text-mute-rgb), 0.2); color: var(--text-main); }
 .sev-badge.unknown { background: var(--bg-subtle); color: var(--text-mute); border: 1px solid var(--border); }
+.sev-badge.kev { background: rgba(var(--error-rgb), 0.25); color: var(--error); border: 1px solid rgba(var(--error-rgb), 0.4); }
+.sev-badge.suppressed { background: var(--bg-subtle); color: var(--text-dim); border: 1px solid var(--border); }
 .sev-badge.success { background: rgba(var(--success-rgb), 0.2); color: var(--success); }
+
+.scan-meta-line {
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-mute);
+}
 
 .card-footer {
   display: flex;
-  gap: 0.75rem;
+  gap: 0.6rem;
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 .spinning { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* Modal Styles */
-.target-group { margin-bottom: 1.5rem; }
-.target-name { 
-  font-size: 1rem; 
-  color: var(--text-main); 
-  padding-bottom: 0.5rem; 
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 1rem;
+/* Details Modal */
+.details-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
 }
+.details-image { font-size: 0.78rem; color: var(--text-mute); margin: 0.25rem 0 0; word-break: break-all; }
+.details-count { font-size: 0.8rem; color: var(--text-mute); white-space: nowrap; }
+.details-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+  margin: 0.9rem 0 1rem;
+}
+.details-input {
+  flex: 1;
+  min-width: 180px;
+  padding: 0.45rem 0.7rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.85rem;
+}
+.details-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.82rem;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
 .vuln-item {
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -625,10 +839,15 @@ onMounted(() => {
   border-radius: var(--radius-md);
   margin-bottom: 0.75rem;
 }
+.vuln-item.vuln-suppressed {
+  opacity: 0.7;
+  border-style: dashed;
+}
 .vuln-header {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  flex-wrap: wrap;
+  gap: 0.55rem;
   margin-bottom: 0.5rem;
 }
 .vuln-badge {
@@ -644,16 +863,41 @@ onMounted(() => {
 .vuln-badge.low { background: var(--bg-subtle); color: var(--text-main); }
 .vuln-badge.unknown { background: var(--bg-subtle); color: var(--text-mute); border: 1px solid var(--border); }
 
+.prio { font-size: 0.7rem; font-weight: 800; padding: 0.12rem 0.45rem; border-radius: 4px; text-transform: uppercase; }
+.prio-urgent { background: rgba(var(--error-rgb), 0.2); color: var(--error); }
+.prio-high { background: rgba(var(--warning-rgb), 0.2); color: var(--warning); }
+.prio-medium { background: rgba(var(--accent-rgb), 0.18); color: var(--accent); }
+.prio-low { background: var(--bg-subtle); color: var(--text-mute); }
+
+.epss-pill {
+  font-size: 0.72rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
 .vuln-id { font-weight: 700; color: var(--accent); text-decoration: none; }
 .vuln-id:hover { text-decoration: underline; }
-.vuln-pkg { font-size: 0.85rem; color: var(--text-dim); }
+.vuln-pkg { font-size: 0.85rem; color: var(--text-dim); font-weight: 600; }
+.vuln-target { font-size: 0.75rem; color: var(--text-mute); }
+.vuln-suppress-btn { margin-left: auto; }
 .vuln-desc { font-size: 0.85rem; color: var(--text-main); margin-bottom: 0.75rem; line-height: 1.4; }
 .vuln-meta {
   display: flex;
-  gap: 1.5rem;
+  flex-wrap: wrap;
+  gap: 1.25rem;
   font-size: 0.8rem;
   color: var(--text-mute);
 }
+.no-fix { font-style: italic; }
+.suppression-note { color: var(--text-dim); }
+
+.export-heading { margin: 0 0 0.35rem; font-size: 0.95rem; font-weight: 700; }
+.export-desc { margin: 0 0 0.75rem; font-size: 0.84rem; color: var(--text-mute); line-height: 1.4; }
+.export-toggles { display: flex; gap: 1rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
 
 @media (max-width: 640px) {
   .view-header {
