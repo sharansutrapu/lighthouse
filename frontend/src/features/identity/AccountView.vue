@@ -48,7 +48,7 @@ const mfaError = ref('');
 
 // Administrators are sent here with ?enrol=mfa while the policy requires MFA
 // and they have none; the banner and the automatic start go away once it is on.
-const needsEnrolment = computed(() => !mfa.value?.enabled && (route.query.enrol === 'mfa' || !!mfa.value?.enrolment_required));
+const needsEnrolment = computed(() => (mfa.value?.supported ?? true) && !mfa.value?.enabled && (route.query.enrol === 'mfa' || !!mfa.value?.enrolment_required));
 
 const loadMfa = async () => {
   mfaLoading.value = true;

@@ -30,11 +30,13 @@ export function isAuthRequest(path) {
   return path === '/api/token' || path.startsWith('/api/token/');
 }
 
+const defaultFetch = (...args) => globalThis.fetch(...args);
+
 // accessTokenExpiresSoon reports whether a JWT is within marginMs of expiry. A
 // value that is not a JWT never counts as expiring.
 export function accessTokenExpiresSoon(token, now = Date.now(), marginMs = EXPIRY_MARGIN_MS) {
   const claims = parseJwt(token);
-  return typeof claims?.exp === 'number' && claims.exp * 1000 - now < marginMs;
+  return Number.isFinite(claims?.exp) && claims.exp * 1000 - now < marginMs;
 }
 
 export function hasRefreshToken() {
@@ -77,7 +79,7 @@ async function requestRefresh(fetchImpl) {
 // refreshSession exchanges the refresh token for a new pair. staleToken is the
 // access token the caller used; if another tab already replaced it while this
 // one waited for the lock, the stored one is simply reused.
-export function refreshSession(staleToken, { fetchImpl = globalThis.fetch.bind(globalThis) } = {}) {
+export function refreshSession(staleToken, { fetchImpl = defaultFetch } = {}) {
   if (inflight) return inflight;
   const run = async () => {
     const current = secureStorage.getItem('token');
@@ -100,7 +102,7 @@ export async function waitForRefresh() {
 
 // endServerSession asks the server to end the current session (best effort), so
 // a copied token stops working the moment the user signs out.
-export async function endServerSession(fetchImpl = globalThis.fetch.bind(globalThis)) {
+export async function endServerSession(fetchImpl = defaultFetch) {
   const token = secureStorage.getItem('token');
   if (!token) return;
   try {

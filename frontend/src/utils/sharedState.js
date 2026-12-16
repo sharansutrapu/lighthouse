@@ -126,6 +126,7 @@ export const fetchCurrentUser = async () => {
     if (res.status === 403) {
       sharedState.currentUser = null;
       secureStorage.removeItem('token');
+      secureStorage.removeItem('refresh_token');
       secureStorage.removeItem('user');
       return { status: 'forbidden', user: null };
     }

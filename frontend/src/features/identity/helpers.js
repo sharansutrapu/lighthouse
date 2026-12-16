@@ -52,9 +52,9 @@ export function parseNetworks(text) {
   return { entries, errors };
 }
 
-// parseDomains reads a list of email domains, lower-cased.
+// parseDomains reads a list of email domains, lower-cased and deduplicated.
 export function parseDomains(text) {
-  return splitEntries(text).map((d) => d.toLowerCase());
+  return splitEntries(String(text ?? '').toLowerCase());
 }
 
 const DAY_MS = 86_400_000;
@@ -166,7 +166,7 @@ export function formToSettings(form) {
   else if (o.clientSecret) oidc.client_secret = o.clientSecret;
   return {
     require_mfa_for_admins: form.requireMfaForAdmins,
-    local_login_disabled: form.localLoginDisabled,
+    local_login_disabled: o.enabled ? !!form.localLoginDisabled : false,
     public_url: form.publicUrl.trim(),
     oidc,
   };
