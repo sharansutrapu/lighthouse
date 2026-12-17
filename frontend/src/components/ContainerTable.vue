@@ -72,6 +72,28 @@
               <div class="image-cell">
                 <span class="image-name">{{ c.image.split(":")[0] }}</span>
                 <span class="image-tag">{{ c.image.split(":")[1] || "latest" }}</span>
+                <div v-if="rowUpdateBadge(c).visible" class="update-row-meta" @click.stop>
+                  <span :class="['update-badge', rowUpdateBadge(c).tone]">
+                    {{ rowUpdateBadge(c).label }}
+                  </span>
+                  <a
+                    v-if="rowUpdateBadge(c).releaseNotesUrl"
+                    :href="rowUpdateBadge(c).releaseNotesUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="update-notes-link"
+                  >
+                    Notes ↗
+                  </a>
+                  <button
+                    v-if="!c.is_platform && c.capabilities?.actions !== false && userCanStart(sharedState.currentUser)"
+                    type="button"
+                    class="update-apply-btn"
+                    @click="openUpdateModal(c)"
+                  >
+                    Update
+                  </button>
+                </div>
               </div>
             </td>
             <td data-label="Created">
@@ -277,6 +299,49 @@
         </div>
       </Transition>
     </Teleport>
+
+    <!-- Dry-Run Update Confirm Modal -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="updateModal.open" class="modal-overlay" @click.self="updateModal.open = false">
+          <div class="modal-content shadow-2xl" style="max-width: 520px; text-align: left;">
+            <h3 style="margin: 0 0 0.4rem;">Confirm Image Update: {{ updateModal.container?.name }}</h3>
+            <p class="update-modal-sub">{{ updateModal.container?.image }}</p>
+            <div v-if="updateModal.loading" class="update-modal-box">Running dry-run preflight check…</div>
+            <template v-else>
+              <div v-if="updateModal.plan" class="update-modal-box">{{ updateModal.plan }}</div>
+              <div v-if="updateModal.error" class="update-modal-box error">{{ updateModal.error }}</div>
+              <ul v-if="updateModal.findings.length" class="update-modal-findings">
+                <li v-for="(f, idx) in updateModal.findings" :key="idx">
+                  <strong>[{{ f.severity }}]</strong> {{ f.message }}
+                </li>
+              </ul>
+            </template>
+            <div class="modal-divider"></div>
+            <div class="modal-actions">
+              <button type="button" @click="updateModal.open = false" class="modal-btn cancel">Cancel</button>
+              <button
+                v-if="updateModal.canForce && sharedState.currentUser?.is_admin"
+                type="button"
+                @click="confirmRowUpdate(true)"
+                :disabled="updateModal.applying"
+                class="modal-btn confirm error"
+              >
+                Override &amp; Update
+              </button>
+              <button
+                type="button"
+                @click="confirmRowUpdate(false)"
+                :disabled="updateModal.loading || updateModal.applying"
+                class="modal-btn confirm success"
+              >
+                {{ updateModal.applying ? 'Updating…' : 'Confirm Update' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -285,10 +350,14 @@
 // the Dashboard and Containers views. All data and actions (start/stop/
 // restart/remove/logs/shell) come from the shared useContainers() composable
 // — this component only applies its own search/state-filter narrowing on top.
-import { computed } from 'vue';
+import { computed, reactive } from 'vue';
 import { useContainers } from '../composables/useContainers';
 import AppIcon from './AppIcon.vue';
 import { sharedState, showToast, userCanStart, userCanStop, userCanRestart, userCanDelete, userCanShell } from '../utils/sharedState';
+import { api } from '../features/_shared/api.js';
+import { updateBadgeMeta } from '../features/updates/updates.js';
+
+const emit = defineEmits(['updated']);
 
 const props = defineProps({
   stateFilter: {
@@ -311,14 +380,96 @@ const props = defineProps({
     type: String,
     default: 'all',
   },
+  updatesByContainer: {
+    type: Object,
+    default: () => ({}),
+  },
 });
 
 const {
   containers, loading,
   showConfirm, pendingAction, actionClass, isActionLoading,
-  goToLogs, goToShell, goToDetail, triggerConfirm, executeAction,
+  goToLogs, goToShell, goToDetail, triggerConfirm, executeAction, fetchContainers,
   formatBytes, formatDate,
 } = useContainers();
+
+const rowUpdate = (c) => {
+  const shortId = c.id ? c.id.substring(0, 12) : '';
+  return props.updatesByContainer[c.name] || (shortId && props.updatesByContainer[shortId]) || null;
+};
+
+const rowUpdateBadge = (c) => updateBadgeMeta(rowUpdate(c));
+
+const updateModal = reactive({
+  open: false,
+  loading: false,
+  applying: false,
+  container: null,
+  info: null,
+  plan: '',
+  findings: [],
+  error: '',
+  canForce: false,
+});
+
+const openUpdateModal = async (c) => {
+  const info = rowUpdate(c);
+  updateModal.open = true;
+  updateModal.loading = true;
+  updateModal.applying = false;
+  updateModal.container = c;
+  updateModal.info = info;
+  updateModal.plan = '';
+  updateModal.findings = [];
+  updateModal.error = '';
+  updateModal.canForce = false;
+
+  const res = await api('/api/updates/apply', {
+    method: 'POST',
+    body: { subject: c.name, digest: info?.new_digest || '', dry_run: true },
+  });
+  updateModal.loading = false;
+  const report = res.data;
+  if (report?.plan || report?.findings) {
+    updateModal.plan = report.plan || '';
+    updateModal.findings = report.findings || [];
+    updateModal.canForce = report.run?.status === 'blocked' && updateModal.findings.some((f) => f.severity === 'block' && f.overridable);
+    if (report.run?.status === 'blocked') {
+      updateModal.error = report.run.message || 'Blocked by preflight check.';
+    }
+  } else if (!res.ok) {
+    updateModal.error = res.error;
+  }
+};
+
+const confirmRowUpdate = async (force) => {
+  if (!updateModal.container) return;
+  updateModal.applying = true;
+  updateModal.error = '';
+  const res = await api('/api/updates/apply', {
+    method: 'POST',
+    body: {
+      subject: updateModal.container.name,
+      digest: updateModal.info?.new_digest || '',
+      dry_run: false,
+      force,
+    },
+  });
+  updateModal.applying = false;
+  if (res.ok) {
+    const st = res.data?.status;
+    showToast(
+      st === 'rolled_back' ? 'Update rolled back' : 'Container updated',
+      res.data?.message || 'Completed.',
+      st === 'rolled_back' ? 'warning' : 'success',
+    );
+    updateModal.open = false;
+    await fetchContainers();
+    emit('updated');
+  } else {
+    updateModal.error = res.error;
+  }
+};
 
 // displayContainers applies this table instance's own search query and
 // running/stopped filter on top of the shared container list, with the
@@ -367,6 +518,36 @@ const openContainer = (container) => {
 <style>
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+.update-modal-sub {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-mute);
+  margin: 0 0 0.75rem;
+}
+
+.update-modal-box {
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-subtle);
+  font-size: 0.84rem;
+  color: var(--text-main);
+  margin-bottom: 0.65rem;
+}
+
+.update-modal-box.error {
+  border-left-color: var(--error);
+  color: var(--error);
+}
+
+.update-modal-findings {
+  margin: 0 0 0.75rem;
+  padding-left: 1.1rem;
+  font-size: 0.82rem;
+  color: var(--text-dim);
 }
 </style>
 
@@ -818,5 +999,52 @@ const openContainer = (container) => {
     max-width: 230px;
     white-space: nowrap;
   }
+}
+
+.update-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.2rem;
+}
+
+.update-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.65rem;
+  font-weight: 800;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-dim);
+}
+.update-badge.info { color: var(--accent); border-color: rgba(var(--accent-rgb), 0.35); background: var(--accent-soft); }
+.update-badge.success { color: var(--success); border-color: rgba(var(--success-rgb), 0.35); background: rgba(var(--success-rgb), 0.1); }
+.update-badge.warning { color: var(--warning); border-color: rgba(var(--warning-rgb), 0.35); background: rgba(var(--warning-rgb), 0.1); }
+.update-badge.error { color: var(--error); border-color: rgba(var(--error-rgb), 0.35); background: rgba(var(--error-rgb), 0.1); }
+
+.update-notes-link {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--accent);
+  text-decoration: none;
+}
+.update-notes-link:hover { text-decoration: underline; }
+
+.update-apply-btn {
+  padding: 0.12rem 0.48rem;
+  border-radius: 6px;
+  border: 1px solid rgba(var(--accent-rgb), 0.4);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.update-apply-btn:hover {
+  background: var(--accent);
+  color: #fff;
 }
 </style>

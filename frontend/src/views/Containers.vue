@@ -96,8 +96,10 @@
         :state-filter="stateFilter"
         :search-query="searchQuery"
         :node-filter="nodeFilter"
+        :updates-by-container="updatesByContainer"
         show-inline-stats
         embedded
+        @updated="handleUpdated"
       />
     </section>
 
@@ -114,13 +116,14 @@
 // Container fleet management page: the searchable/filterable table of all
 // containers (list data and start/stop/restart/remove actions all live in
 // the shared useContainers() composable / ContainerTable component).
-import { ref, computed, watch } from "vue";
+import { ref, computed, watch, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import ContainerTable from "../components/ContainerTable.vue";
 import ContainerCreateModal from "../components/ContainerCreateModal.vue";
 import { useContainers } from "../composables/useContainers";
-import { sharedState } from "../utils/sharedState";
+import { sharedState, showToast } from "../utils/sharedState";
 import { apiFetch } from "../utils/apiFetch";
+import { indexUpdateCheckItems } from "../features/updates/updates.js";
 
 const stateFilter = ref("all");
 const searchQuery = ref("");
@@ -130,26 +133,47 @@ const nodeFilter = ref(typeof route.query.node === "string" ? route.query.node :
 const createModalOpen = ref(false);
 const checkingUpdates = ref(false);
 const updateResults = ref([]);
+const updatesByContainer = computed(() => indexUpdateCheckItems(updateResults.value));
 
-const checkUpdates = async () => {
-  checkingUpdates.value = true;
+const loadCachedUpdates = async () => {
   try {
     const res = await apiFetch("/api/updates/check");
     if (res.ok) {
       updateResults.value = await res.json();
-      const updatesAvailable = updateResults.value.filter((u) => u.has_update);
+    }
+  } catch {
+    // non-fatal background load
+  }
+};
+
+const checkUpdates = async () => {
+  checkingUpdates.value = true;
+  try {
+    const res = await apiFetch("/api/updates/check?remote=true");
+    if (res.ok) {
+      updateResults.value = await res.json();
+      const updatesAvailable = updateResults.value.filter((u) => u.update_available);
       if (updatesAvailable.length > 0) {
-        alert(`${updatesAvailable.length} container(s) have upstream image updates available!`);
+        showToast("Updates available", `${updatesAvailable.length} container(s) have upstream image updates available.`, "warning");
       } else {
-        alert("All containers are up to date!");
+        showToast("Up to date", "All checked containers are running the latest digest.", "success");
       }
+    } else {
+      showToast("Check updates failed", `Server returned HTTP ${res.status}`, "error");
     }
   } catch (err) {
-    alert("Check updates failed: " + err.message);
+    showToast("Check updates failed", err.message, "error");
   } finally {
     checkingUpdates.value = false;
   }
 };
+
+const handleUpdated = async () => {
+  await fetchContainers();
+  await loadCachedUpdates();
+};
+
+onMounted(loadCachedUpdates);
 
 const { containers, loading, fetchContainers } = useContainers();
 

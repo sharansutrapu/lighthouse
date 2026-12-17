@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -251,19 +250,10 @@ func handlePOSTImagePull(cli *client.Client) echo.HandlerFunc {
 				targetReg = &r
 			}
 		} else {
-			// Try auto-match by image host
+			// Auto-match by exact registry host (prevents prefix spoofing like ghcr.io matching ghcr.io.evil.net).
 			var registries []db.Registry
 			db.GormDB.Find(&registries)
-			for _, r := range registries {
-				cleanURL := r.URL
-				if parsed, err := url.Parse(r.URL); err == nil && parsed.Host != "" {
-					cleanURL = parsed.Host
-				}
-				if strings.HasPrefix(req.Image, cleanURL) {
-					targetReg = &r
-					break
-				}
-			}
+			targetReg = updatesMatchRegistry(req.Image, registries)
 		}
 
 		if targetReg != nil && targetReg.Username != "" {

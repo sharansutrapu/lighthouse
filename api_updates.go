@@ -2,17 +2,12 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
-	"lighthouse/alerts"
 	"lighthouse/db"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/client"
 )
@@ -22,7 +17,7 @@ func RegisterUpdateRoutes(r *echo.Group, cli *client.Client) {
 	// GET /updates/check - inspect running containers for available image updates
 	r.GET("/updates/check", handleGETCheckUpdates(cli))
 
-	// POST /updates/apply - 1-click update with canary healthcheck rollback
+	// POST /updates/apply - safe image update via audited operation pipeline
 	r.POST("/updates/apply", handlePOSTApplyUpdateWithRollback(cli))
 
 	// GET /updates/history - view historical update & rollback events
@@ -35,6 +30,16 @@ type UpdateCheckItem struct {
 	Image           string `json:"image"`
 	CurrentImageID  string `json:"current_image_id"`
 	UpdateAvailable bool   `json:"update_available"`
+	CurrentDigest   string `json:"current_digest,omitempty"`
+	NewDigest       string `json:"new_digest,omitempty"`
+	SemverJump      string `json:"semver_jump,omitempty"`
+	ReleaseNotesURL string `json:"release_notes_url,omitempty"`
+	PolicyMode      string `json:"policy_mode,omitempty"`
+	StackName       string `json:"stack_name,omitempty"`
+	GateAllowed     *bool  `json:"gate_allowed,omitempty"`
+	Status          string `json:"status,omitempty"`
+	RemoteChecked   bool   `json:"remote_checked,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
@@ -43,12 +48,63 @@ func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 		if claims == nil {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
+		fresh := *claims
+		if db.GormDB != nil {
+			if err := refreshClaimsFromDBOpts(&fresh, false); err != nil {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "Account is not active"})
+			}
+		}
+
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 30*time.Second)
 		defer cancel()
+
+		remote := c.QueryParam("remote") == "true"
+		if remote {
+			eng := getSharedUpdatesEngine(cli)
+			cands, err := eng.RunCycle(ctx, false)
+			if err != nil {
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to list containers"})
+			}
+			items := make([]UpdateCheckItem, 0, len(cands))
+			for _, cand := range cands {
+				if !fresh.IsAdmin && !accessCanSee(&fresh, cand.Subject, cand.Image) {
+					continue
+				}
+				v := toUpdateCandidateView(cand)
+				items = append(items, UpdateCheckItem{
+					ContainerID:     cand.ContainerID,
+					ContainerName:   cand.Subject,
+					Image:           cand.Image,
+					CurrentImageID:  cand.CurrentImageID,
+					UpdateAvailable: v.UpdateAvailable,
+					CurrentDigest:   cand.CurrentDigest,
+					NewDigest:       cand.NewDigest,
+					SemverJump:      cand.SemverJump,
+					ReleaseNotesURL: cand.ReleaseNotesURL,
+					PolicyMode:      cand.PolicyMode,
+					StackName:       cand.StackName,
+					GateAllowed:     cand.GateAllowed,
+					Status:          cand.Status,
+					RemoteChecked:   true,
+					Error:           cand.LastError,
+				})
+			}
+			return c.JSON(http.StatusOK, items)
+		}
 
 		containersRes, err := cli.ContainerList(ctx, client.ContainerListOptions{})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to list containers"})
+		}
+
+		cachedBySubject := map[string]UpdateCandidate{}
+		if db.GormDB != nil {
+			var cached []UpdateCandidate
+			if err := db.GormDB.Where("node_id = ?", NodeID).Find(&cached).Error; err == nil {
+				for _, row := range cached {
+					cachedBySubject[row.Subject] = row
+				}
+			}
 		}
 
 		var items []UpdateCheckItem
@@ -57,37 +113,36 @@ func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 			if len(ctr.Names) > 0 {
 				name = strings.TrimPrefix(ctr.Names[0], "/")
 			}
-			// Skip lighthouse container self
 			if isLightHouseSelfContainer(name, ctr.Image) {
 				continue
 			}
-			// Update status of a workload the caller cannot see would reveal it.
-			if !claims.IsAdmin && !accessCanSee(claims, name, ctr.Image) {
+			if !fresh.IsAdmin && !accessCanSee(&fresh, name, ctr.Image) {
 				continue
 			}
 
+			shortID := ctr.ID
+			if len(shortID) > 12 {
+				shortID = shortID[:12]
+			}
 			item := UpdateCheckItem{
-				ContainerID:     ctr.ID[:12],
+				ContainerID:     shortID,
 				ContainerName:   name,
 				Image:           ctr.Image,
 				CurrentImageID:  ctr.ImageID,
 				UpdateAvailable: false,
 			}
-
-			// In remote mode, pull latest tag to inspect image ID
-			if c.QueryParam("remote") == "true" {
-				reader, pullErr := cli.ImagePull(ctx, ctr.Image, client.ImagePullOptions{})
-				if pullErr == nil {
-					_, _ = io.Copy(io.Discard, reader)
-					_ = reader.Close()
-
-					inspect, inspectErr := cli.ImageInspect(ctx, ctr.Image)
-					if inspectErr == nil && inspect.ID != ctr.ImageID {
-						item.UpdateAvailable = true
-					}
-				}
+			if cand, ok := cachedBySubject[name]; ok && cand.Image == ctr.Image {
+				v := toUpdateCandidateView(cand)
+				item.UpdateAvailable = v.UpdateAvailable
+				item.CurrentDigest = cand.CurrentDigest
+				item.NewDigest = cand.NewDigest
+				item.SemverJump = cand.SemverJump
+				item.ReleaseNotesURL = cand.ReleaseNotesURL
+				item.PolicyMode = cand.PolicyMode
+				item.StackName = cand.StackName
+				item.GateAllowed = cand.GateAllowed
+				item.Status = cand.Status
 			}
-
 			items = append(items, item)
 		}
 
@@ -100,166 +155,99 @@ func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanStart && !userClaims.CanRestart {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		claims, ok := updatesClaims(c)
+		if !ok {
+			return nil
+		}
+		if aerr := updatesCanRunContainerUpdate(claims); aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
 		}
 
 		var req struct {
+			Subject     string `json:"subject"`
 			ContainerID string `json:"container_id"`
+			Digest      string `json:"digest"`
+			DryRun      bool   `json:"dry_run"`
+			Force       bool   `json:"force"`
+			IgnoreGate  bool   `json:"ignore_gate"`
 		}
-		if err := c.Bind(&req); err != nil || req.ContainerID == "" {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Container ID is required"})
+		if err := c.Bind(&req); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request payload"})
+		}
+		targetRef := strings.TrimSpace(req.Subject)
+		if targetRef == "" {
+			targetRef = strings.TrimSpace(req.ContainerID)
+		}
+		if targetRef == "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "subject or container_id is required"})
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		params := map[string]string{
+			"container": targetRef,
+			"trigger":   "manual",
+		}
+		if strings.TrimSpace(req.Digest) != "" {
+			params["digest"] = strings.TrimSpace(req.Digest)
+		}
+		if req.IgnoreGate {
+			params["ignore_gate"] = "true"
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request().Context(), 6*time.Minute)
 		defer cancel()
 
-		// A user with can_start must not be able to update containers outside
-		// their visibility scope.
-		target, accessErr := resolveVisibleContainer(ctx, cli, userClaims.ID, userClaims.IsAdmin, true, req.ContainerID)
-		if accessErr != nil {
-			if accessErr.Audit {
-				logAudit(userClaims.ID, userClaims.Username, "UPDATE_APPLY", "Container:"+req.ContainerID, "Denied", accessErr.Message)
+		report, opErr := RunOperation(ctx, cli, ActorFromClaims(claims), updatesOpContainerUpdate, params, RunOptions{
+			DryRun: req.DryRun,
+			Force:  req.Force,
+		})
+		if report == nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": opErr.Error()})
+		}
+		if req.DryRun {
+			return c.JSON(statusForReport(report, opErr), report)
+		}
+
+		if report.Run.Status == RunDenied {
+			status := http.StatusForbidden
+			if report.Denial != nil && report.Denial.Status != 0 {
+				status = report.Denial.Status
 			}
-			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+			return c.JSON(status, map[string]string{"error": report.Run.Message})
 		}
-		req.ContainerID = target.ID
-
-		// 1. Inspect target container
-		inspect, err := cli.ContainerInspect(ctx, req.ContainerID, client.ContainerInspectOptions{})
-		if err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Target container not found"})
-		}
-
-		containerName := strings.TrimPrefix(inspect.Container.Name, "/")
-		imageName := inspect.Container.Config.Image
-		if isLightHouseSelfContainer(containerName, imageName) {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Cannot update the LightHouse container itself"})
-		}
-
-		originalImageID := inspect.Container.Image
-
-		// 2. Pull latest image
-		pullReader, err := cli.ImagePull(ctx, imageName, client.ImagePullOptions{})
-		if err != nil {
-			alerts.Global.TriggerContainerEvent("image_pull_error", containerName, fmt.Sprintf("Failed pulling latest image %s: %v", imageName, err))
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed pulling latest image %s: %v", imageName, err)})
-		}
-		_, _ = io.Copy(io.Discard, pullReader)
-		_ = pullReader.Close()
-
-		newImgInspect, err := cli.ImageInspect(ctx, imageName)
-		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed inspecting newly pulled image"})
-		}
-
-		if newImgInspect.ID == originalImageID {
-			return c.JSON(http.StatusOK, map[string]interface{}{
-				"status":  "up_to_date",
-				"message": "Container is already running the latest image digest",
+		if report.Run.Status == RunBlocked {
+			return c.JSON(http.StatusConflict, map[string]interface{}{
+				"status":   "blocked",
+				"error":    report.Run.Message,
+				"findings": report.Findings,
 			})
 		}
 
-		// 3. Stop old container
-		stopTimeout := 15
-		_, _ = cli.ContainerStop(ctx, inspect.Container.ID, client.ContainerStopOptions{Timeout: &stopTimeout})
-
-		// 4. Rename old container to backup
-		backupName := fmt.Sprintf("%s_rollback_bak_%d", containerName, time.Now().Unix())
-		if _, err := cli.ContainerRename(ctx, inspect.Container.ID, client.ContainerRenameOptions{NewName: backupName}); err != nil {
-			_, _ = cli.ContainerStart(ctx, inspect.Container.ID, client.ContainerStartOptions{})
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to stage backup container"})
+		if data := report.Result.Data; data != nil {
+			if st, _ := data["status"].(string); st == outcomeRolledBack {
+				return c.JSON(http.StatusOK, map[string]interface{}{
+					"status":  outcomeRolledBack,
+					"message": report.Result.Message,
+					"run_id":  data["run_id"],
+				})
+			}
 		}
 
-		// 5. Create new container with identical configuration and latest image
-		createOpts := client.ContainerCreateOptions{
-			Config:     inspect.Container.Config,
-			HostConfig: inspect.Container.HostConfig,
-			Name:       containerName,
-		}
-		createResp, err := cli.ContainerCreate(ctx, createOpts)
-		if err != nil {
-			// Rollback rename & restart old container
-			_, _ = cli.ContainerRename(ctx, inspect.Container.ID, client.ContainerRenameOptions{NewName: containerName})
-			_, _ = cli.ContainerStart(ctx, inspect.Container.ID, client.ContainerStartOptions{})
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed to create new container: %v", err)})
-		}
-
-		// 6. Start new container
-		if _, err := cli.ContainerStart(ctx, createResp.ID, client.ContainerStartOptions{}); err != nil {
-			// Rollback!
-			_, _ = cli.ContainerRemove(ctx, createResp.ID, client.ContainerRemoveOptions{Force: true})
-			_, _ = cli.ContainerRename(ctx, inspect.Container.ID, client.ContainerRenameOptions{NewName: containerName})
-			_, _ = cli.ContainerStart(ctx, inspect.Container.ID, client.ContainerStartOptions{})
-
-			db.GormDB.Create(&db.UpdateRollbackLog{
-				ContainerName: containerName,
-				OldImageID:    originalImageID[:12],
-				NewImageID:    newImgInspect.ID[:12],
-				Status:        "rolled_back",
-				Message:       fmt.Sprintf("Failed to start new container: %v. Automatically rolled back.", err),
-			})
+		if opErr != nil {
 			return c.JSON(http.StatusUnprocessableEntity, map[string]interface{}{
-				"status":  "rolled_back",
-				"message": "New container failed to start. Automatically rolled back to previous version.",
-				"error":   err.Error(),
+				"status": "failed",
+				"error":  opErr.Error(),
+				"run":    report.Run,
 			})
 		}
 
-		// 7. Canary Healthcheck Verification (monitor for 5 seconds)
-		time.Sleep(5 * time.Second)
-		verifyInspect, err := cli.ContainerInspect(ctx, createResp.ID, client.ContainerInspectOptions{})
-		isUnhealthy := false
-		if err != nil || !verifyInspect.Container.State.Running {
-			isUnhealthy = true
-		} else if verifyInspect.Container.State.Health != nil && verifyInspect.Container.State.Health.Status == "unhealthy" {
-			isUnhealthy = true
+		resp := map[string]interface{}{
+			"status":  "success",
+			"message": report.Result.Message,
 		}
-
-		if isUnhealthy {
-			// Trigger Automated Canary Rollback
-			log.Printf("[Watchtower] Canary health check failed for %s. Executing automatic rollback...", containerName)
-			stopT := 5
-			_, _ = cli.ContainerStop(ctx, createResp.ID, client.ContainerStopOptions{Timeout: &stopT})
-			_, _ = cli.ContainerRemove(ctx, createResp.ID, client.ContainerRemoveOptions{Force: true})
-			_, _ = cli.ContainerRename(ctx, inspect.Container.ID, client.ContainerRenameOptions{NewName: containerName})
-			_, _ = cli.ContainerStart(ctx, inspect.Container.ID, client.ContainerStartOptions{})
-
-			db.GormDB.Create(&db.UpdateRollbackLog{
-				ContainerName: containerName,
-				OldImageID:    originalImageID[:12],
-				NewImageID:    newImgInspect.ID[:12],
-				Status:        "rolled_back",
-				Message:       "Canary health check failed or container crashed. Rolled back successfully.",
-			})
-
-			logAudit(userClaims.ID, userClaims.Username, "UPDATE_ROLLBACK", "Container:"+containerName, "Rollback", "Canary check failed, rolled back to original image")
-			return c.JSON(http.StatusOK, map[string]interface{}{
-				"status":  "rolled_back",
-				"message": "New image crashed or failed health check during canary verification. Container was automatically rolled back safely.",
-			})
+		for k, v := range report.Result.Data {
+			resp[k] = v
 		}
-
-		// Success! Safe to clean up the backup container
-		_, _ = cli.ContainerRemove(ctx, inspect.Container.ID, client.ContainerRemoveOptions{Force: true})
-
-		db.GormDB.Create(&db.UpdateRollbackLog{
-			ContainerName: containerName,
-			OldImageID:    originalImageID[:12],
-			NewImageID:    newImgInspect.ID[:12],
-			Status:        "success",
-			Message:       "Container updated and verified healthy.",
-		})
-
-		logAudit(userClaims.ID, userClaims.Username, "UPDATE_APPLIED", "Container:"+containerName, "Success", fmt.Sprintf("Updated image to %s (%s)", imageName, newImgInspect.ID[:12]))
-		return c.JSON(http.StatusOK, map[string]interface{}{
-			"status":       "success",
-			"message":      "Container updated successfully and verified healthy",
-			"container_id": createResp.ID[:12],
-			"image":        imageName,
-		})
+		return c.JSON(http.StatusOK, resp)
 	}
 }
 
