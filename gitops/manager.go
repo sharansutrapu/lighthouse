@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,7 +44,29 @@ func ValidateRepoURL(raw string) error {
 	if !allowedRepoScheme.MatchString(raw) {
 		return fmt.Errorf("repo_url must use http://, https://, git://, or ssh://")
 	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return fmt.Errorf("invalid repo_url")
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("repo_url host %q is not permitted", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("repo_url IP %q is not permitted", host)
+		}
+	}
 	return nil
+}
+
+func sanitizeRepoURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	return u.String()
 }
 
 // StartManager starts the GitOps background worker
@@ -125,8 +149,11 @@ func processProject(p db.GitProject) error {
 		if err := ValidateRepoURL(p.RepoURL); err != nil {
 			return err
 		}
+		if p.Branch == "" || strings.HasPrefix(p.Branch, "-") || strings.Contains(p.Branch, "..") || strings.ContainsAny(p.Branch, " \t\r\n") {
+			return fmt.Errorf("invalid git branch %q", p.Branch)
+		}
 		// Build a sanitized URL for logging (no credentials in it).
-		sanitizedURL := p.RepoURL
+		sanitizedURL := sanitizeRepoURL(p.RepoURL)
 
 		env := os.Environ()
 		if p.AuthToken != "" {
@@ -185,14 +212,28 @@ func processProject(p db.GitProject) error {
 	})
 
 	// Run docker-compose up
-	cleanPath := filepath.Clean(p.ComposePath)
-	if strings.Contains(cleanPath, "..") {
-		cleanPath = "."
+	rawPath := strings.TrimSpace(p.ComposePath)
+	if filepath.IsAbs(rawPath) {
+		return fmt.Errorf("invalid compose path %q", p.ComposePath)
+	}
+	cleanPath := filepath.Clean(rawPath)
+	if cleanPath == ".." || strings.HasPrefix(cleanPath, ".."+string(filepath.Separator)) || strings.Contains(cleanPath, "..") {
+		return fmt.Errorf("invalid compose path %q", p.ComposePath)
 	}
 	composeDir := filepath.Join(workDir, filepath.Dir(cleanPath))
 	composeFile := filepath.Base(cleanPath)
 	if composeFile == "" || composeFile == "." {
 		composeFile = "docker-compose.yml"
+	}
+	if evalBase, err := filepath.EvalSymlinks(workDir); err == nil {
+		if evalDir, err := filepath.EvalSymlinks(composeDir); err != nil || (evalDir != evalBase && !strings.HasPrefix(evalDir, evalBase+string(filepath.Separator))) {
+			return fmt.Errorf("compose directory escapes repository workspace")
+		}
+		if evalFile, err := filepath.EvalSymlinks(filepath.Join(composeDir, composeFile)); err == nil {
+			if evalFile != evalBase && !strings.HasPrefix(evalFile, evalBase+string(filepath.Separator)) {
+				return fmt.Errorf("compose file escapes repository workspace")
+			}
+		}
 	}
 
 	deployCmd := execCommand("docker", "compose", "-f", composeFile, "up", "-d")

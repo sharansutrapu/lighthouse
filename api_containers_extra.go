@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
@@ -78,6 +77,20 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 		req.Image = strings.TrimSpace(req.Image)
 		if req.Image == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Container image is required"})
+		}
+		if req.Name != "" {
+			if !isValidContainerID(req.Name) {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container name"})
+			}
+			if !userClaims.IsAdmin && isExcludedContainer(req.Name, req.Image) {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "Cannot create a container with an excluded or platform name"})
+			}
+		}
+		if !userClaims.IsAdmin && strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Network)), "container:") {
+			targetCtr := strings.TrimSpace(req.Network[len("container:"):])
+			if isExcludedContainer(targetCtr, "") {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "Cannot attach to an excluded or platform container network"})
+			}
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 60*time.Second)
@@ -230,13 +243,18 @@ type ContainerUpdateRequest struct {
 
 func handlePOSTContainersUpdate(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
 		if !userClaims.IsAdmin && !userClaims.CanStart {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
 
 		id := c.Param("id")
+		if !isValidContainerID(id) {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID"})
+		}
 		var req ContainerUpdateRequest
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid update payload"})

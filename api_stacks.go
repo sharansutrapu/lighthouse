@@ -14,7 +14,6 @@ import (
 	"lighthouse/alerts"
 	"lighthouse/db"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -158,6 +157,9 @@ func handleGETStackByID(cli *client.Client) echo.HandlerFunc {
 				if len(ctr.Names) > 0 {
 					name = strings.TrimPrefix(ctr.Names[0], "/")
 				}
+				if !claims.IsAdmin && isExcludedContainer(name, ctr.Image) {
+					continue
+				}
 				stackContainers = append(stackContainers, map[string]interface{}{
 					"id":      ctr.ID[:12],
 					"name":    name,
@@ -202,8 +204,8 @@ func handlePOSTCreateStack() echo.HandlerFunc {
 		}
 
 		req.Name = strings.TrimSpace(strings.ToLower(req.Name))
-		if req.Name == "" {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Stack name is required"})
+		if !isValidStackName(req.Name) {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Stack name must be 1-64 lowercase letters, digits, '-' or '_' starting with a letter or digit"})
 		}
 		if req.ComposeContent == "" {
 			req.ComposeContent = "version: '3.8'\nservices:\n"
@@ -282,19 +284,24 @@ func handlePUTUpdateStack() echo.HandlerFunc {
 
 func handleDELETEStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
-		}
-
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
+		if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, stack.Name) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access denied to this stack"})
 		}
 
 		if c.QueryParam("down") == "true" {
@@ -392,19 +399,24 @@ func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTStopStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanStop {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
-		}
-
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+		if !userClaims.IsAdmin && !userClaims.CanStop {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
+		if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, stack.Name) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access denied to this stack"})
 		}
 
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "stop")
@@ -484,19 +496,24 @@ func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTRestartStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanRestart {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
-		}
-
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+		if !userClaims.IsAdmin && !userClaims.CanRestart {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
+		if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, stack.Name) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access denied to this stack"})
 		}
 
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "restart")
@@ -518,11 +535,21 @@ func handlePOSTRestartStack(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTValidateCompose() echo.HandlerFunc {
 	return func(c echo.Context) error {
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+		if !userClaims.IsAdmin && !canViewStacks(userClaims) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
 		var req struct {
 			ComposeContent string `json:"compose_content"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
+		}
+		if len(req.ComposeContent) > 512*1024 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Compose content exceeds 512 KiB limit"})
 		}
 
 		tmpDir, err := os.MkdirTemp("", "lh-validate-*")
@@ -567,9 +594,34 @@ func handlePOSTValidateCompose() echo.HandlerFunc {
 	}
 }
 
+func isValidStackName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 // runComposeCommand stages compose & env content into an isolated stack directory and executes docker compose.
 func runComposeCommand(projectName, composeYAML, envContent string, args ...string) ([]byte, error) {
-	stackDir := filepath.Join(os.TempDir(), "lighthouse-stacks", projectName)
+	if !isValidStackName(projectName) {
+		return nil, fmt.Errorf("invalid stack project name %q", projectName)
+	}
+	baseDir := filepath.Join(os.TempDir(), "lighthouse-stacks")
+	stackDir := filepath.Join(baseDir, projectName)
+	rel, err := filepath.Rel(baseDir, stackDir)
+	if err != nil || strings.HasPrefix(rel, "..") || rel == "." {
+		return nil, fmt.Errorf("invalid stack workspace path")
+	}
 	if err := os.MkdirAll(stackDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create stack workspace: %w", err)
 	}

@@ -431,6 +431,10 @@ func mcpGetContainerLogsHandler(cli *client.Client) server.ToolHandlerFunc {
 			return mcp.NewToolResultError("container_id is required"), nil
 		}
 
+		if !isValidContainerID(containerID) {
+			return mcp.NewToolResultError("Invalid container_id"), nil
+		}
+
 		isAdmin := getMCPUserIsAdmin(claims.ID)
 
 		container, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
@@ -491,6 +495,10 @@ func mcpInspectContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 			return mcp.NewToolResultError("container_id is required"), nil
 		}
 
+		if !isValidContainerID(containerID) {
+			return mcp.NewToolResultError("Invalid container_id"), nil
+		}
+
 		isAdmin := getMCPUserIsAdmin(claims.ID)
 
 		container, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
@@ -518,12 +526,12 @@ func mcpInspectContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpStartContainerHandler implements the "start_container" MCP tool.
 func mcpStartContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, errRes := mcpCaller(ctx)
+		if errRes != nil {
+			return errRes, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !containerActionEnvAllowed("start") {
 			return mcp.NewToolResultError("Start action is disabled on this server"), nil
 		}
@@ -534,6 +542,9 @@ func mcpStartContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		containerID, err := request.RequireString("container_id")
 		if err != nil {
 			return mcp.NewToolResultError("container_id is required"), nil
+		}
+		if !isValidContainerID(containerID) {
+			return mcp.NewToolResultError("Invalid container_id"), nil
 		}
 
 		container, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
@@ -559,12 +570,12 @@ func mcpStartContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpStopContainerHandler implements the "stop_container" MCP tool.
 func mcpStopContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, errRes := mcpCaller(ctx)
+		if errRes != nil {
+			return errRes, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !containerActionEnvAllowed("stop") {
 			return mcp.NewToolResultError("Stop action is disabled on this server"), nil
 		}
@@ -575,6 +586,9 @@ func mcpStopContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		containerID, err := request.RequireString("container_id")
 		if err != nil {
 			return mcp.NewToolResultError("container_id is required"), nil
+		}
+		if !isValidContainerID(containerID) {
+			return mcp.NewToolResultError("Invalid container_id"), nil
 		}
 
 		container, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
@@ -603,12 +617,12 @@ func mcpStopContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 // mcpRestartContainerHandler implements the "restart_container" MCP tool.
 func mcpRestartContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		claims, ok := ctx.Value("userClaims").(*UserClaims)
-		if !ok {
-			return mcp.NewToolResultError("Unauthorized"), nil
+		claims, errRes := mcpCaller(ctx)
+		if errRes != nil {
+			return errRes, nil
 		}
 
-		isAdmin := getMCPUserIsAdmin(claims.ID)
+		isAdmin := claims.IsAdmin
 		if !isAdmin && !containerActionEnvAllowed("restart") {
 			return mcp.NewToolResultError("Restart action is disabled on this server"), nil
 		}
@@ -619,6 +633,9 @@ func mcpRestartContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		containerID, err := request.RequireString("container_id")
 		if err != nil {
 			return mcp.NewToolResultError("container_id is required"), nil
+		}
+		if !isValidContainerID(containerID) {
+			return mcp.NewToolResultError("Invalid container_id"), nil
 		}
 
 		container, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
@@ -1578,9 +1595,10 @@ func mcpTriggerVulnerabilityScanHandler(cli *client.Client) server.ToolHandlerFu
 				return mcp.NewToolResultError("Unauthorized access to this container"), nil
 			}
 
-			if imageName == "" {
-				imageName = containerImage
+			if imageName != "" && imageName != containerImage {
+				return mcp.NewToolResultError("Provided image_name does not match the specified container's image"), nil
 			}
+			imageName = containerImage
 		}
 
 		if imageName == "" {
@@ -1772,9 +1790,10 @@ func mcpGetVulnerabilityScanHandler(cli *client.Client) server.ToolHandlerFunc {
 				return mcp.NewToolResultError("Unauthorized access to this container"), nil
 			}
 
-			if imageName == "" {
-				imageName = containerImage
+			if imageName != "" && imageName != containerImage {
+				return mcp.NewToolResultError("Provided image_name does not match the specified container's image"), nil
 			}
+			imageName = containerImage
 		}
 
 		if !isAdmin && containerID == "" {

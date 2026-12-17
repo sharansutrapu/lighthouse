@@ -1470,6 +1470,7 @@ func handleGETAuthGoogle() echo.HandlerFunc {
 func handleGETAuthGoogleCallback() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		stateCookie, err := c.Cookie("oauth_state")
+		c.SetCookie(&http.Cookie{Name: "oauth_state", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 		if err != nil || c.QueryParam("state") != stateCookie.Value {
 			return c.Redirect(http.StatusTemporaryRedirect, "/?error="+url.QueryEscape("Invalid OAuth state. Please try again."))
 		}
@@ -1503,12 +1504,16 @@ func handleGETAuthGoogleCallback() echo.HandlerFunc {
 		defer resp.Body.Close()
 
 		var userInfo struct {
-			Id    string `json:"id"`
-			Email string `json:"email"`
-			Name  string `json:"name"`
+			Id            string `json:"id"`
+			Email         string `json:"email"`
+			Name          string `json:"name"`
+			VerifiedEmail *bool  `json:"verified_email"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
 			return c.Redirect(http.StatusTemporaryRedirect, "/?error="+url.QueryEscape("Failed to parse user info from Google."))
+		}
+		if (userInfo.VerifiedEmail != nil && !*userInfo.VerifiedEmail) || strings.TrimSpace(userInfo.Email) == "" {
+			return c.Redirect(http.StatusTemporaryRedirect, "/?error="+url.QueryEscape("Google account email must be verified."))
 		}
 
 		nameToUse := userInfo.Name
@@ -4452,7 +4457,7 @@ func handlePOSTGitopsProjects() echo.HandlerFunc {
 			TargetNode:     req.TargetNode,
 		}
 
-		if strings.HasPrefix(project.Branch, "-") || strings.HasPrefix(project.RepoURL, "-") {
+		if strings.HasPrefix(project.Branch, "-") || strings.ContainsAny(project.Branch, " \t\r\n") || strings.HasPrefix(project.RepoURL, "-") {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid branch or repo URL"})
 		}
 		if project.SourceType != "inline" {
@@ -4525,7 +4530,7 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
 		}
 
-		if strings.HasPrefix(updateData.Branch, "-") {
+		if strings.HasPrefix(updateData.Branch, "-") || strings.ContainsAny(updateData.Branch, " \t\r\n") {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid branch"})
 		}
 		if updateData.RepoURL != "" {
@@ -4537,9 +4542,16 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid Compose path"})
 		}
 
+		newName := strings.TrimSpace(updateData.Name)
+		if newName == "" {
+			newName = project.Name
+		} else if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, newName) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to rename this project to the target name."})
+		}
+
 		updates := map[string]interface{}{
 			"status": "pending", // Trigger a redeploy
-			"name":   updateData.Name,
+			"name":   newName,
 		}
 
 		if updateData.RepoURL != "" {
@@ -5027,6 +5039,9 @@ func handleGETWsEvents(cli *client.Client) echo.HandlerFunc {
 					containerName := msg.Actor.Attributes["name"]
 					if containerName == "" {
 						continue // If name is empty, skip for restricted users
+					}
+					if isExcludedContainer(containerName, msg.Actor.Attributes["image"]) {
+						continue
 					}
 					patterns := getAuthorizedPatterns(userClaims.ID)
 					authorized := false

@@ -6,7 +6,13 @@ package main
 
 import (
 	"os"
+	"regexp"
 	"strings"
+)
+
+var (
+	inlineURLCredsRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@`)
+	pemPrivateKeyRe  = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
 // excludedContainerNames is the parsed EXCLUDE_CONTAINERS allow-list,
@@ -81,13 +87,29 @@ func sanitizeContainerEnv(env []string) []string {
 			continue
 		}
 		k := strings.ToLower(parts[0])
+		v := parts[1]
 		if strings.Contains(k, "pass") ||
 			strings.Contains(k, "secret") ||
 			strings.Contains(k, "key") ||
 			strings.Contains(k, "token") ||
 			strings.Contains(k, "auth") ||
 			strings.Contains(k, "pwd") ||
-			strings.Contains(k, "db_") {
+			strings.Contains(k, "db_") ||
+			strings.Contains(k, "database_url") ||
+			strings.Contains(k, "redis_url") ||
+			strings.Contains(k, "mongo_uri") ||
+			strings.Contains(k, "dsn") ||
+			strings.Contains(k, "connection_string") ||
+			strings.Contains(k, "credential") ||
+			strings.Contains(k, "private") ||
+			strings.Contains(k, "jwt") ||
+			strings.Contains(k, "signing") ||
+			strings.Contains(k, "salt") ||
+			strings.Contains(k, "cert") ||
+			strings.Contains(k, "aws_") ||
+			strings.Contains(k, "smtp_") ||
+			inlineURLCredsRe.MatchString(v) ||
+			pemPrivateKeyRe.MatchString(v) {
 			sanitized[i] = parts[0] + "=••••••••••••"
 			continue
 		}

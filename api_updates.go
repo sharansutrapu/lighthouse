@@ -67,7 +67,7 @@ func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 			}
 			items := make([]UpdateCheckItem, 0, len(cands))
 			for _, cand := range cands {
-				if !fresh.IsAdmin && !accessCanSee(&fresh, cand.Subject, cand.Image) {
+				if !fresh.IsAdmin && (isExcludedContainer(cand.Subject, cand.Image) || !accessCanSee(&fresh, cand.Subject, cand.Image)) {
 					continue
 				}
 				v := toUpdateCandidateView(cand)
@@ -116,7 +116,7 @@ func handleGETCheckUpdates(cli *client.Client) echo.HandlerFunc {
 			if isLightHouseSelfContainer(name, ctr.Image) {
 				continue
 			}
-			if !fresh.IsAdmin && !accessCanSee(&fresh, name, ctr.Image) {
+			if !fresh.IsAdmin && (isExcludedContainer(name, ctr.Image) || !accessCanSee(&fresh, name, ctr.Image)) {
 				continue
 			}
 
@@ -181,15 +181,24 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 		if targetRef == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "subject or container_id is required"})
 		}
+		if !isValidContainerID(targetRef) {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container reference"})
+		}
 
 		params := map[string]string{
 			"container": targetRef,
 			"trigger":   "manual",
 		}
-		if strings.TrimSpace(req.Digest) != "" {
-			params["digest"] = strings.TrimSpace(req.Digest)
+		if dig := strings.TrimSpace(req.Digest); dig != "" {
+			if !isValidSHA256Digest(dig) {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid sha256 digest format"})
+			}
+			params["digest"] = dig
 		}
 		if req.IgnoreGate {
+			if !claims.IsAdmin {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin privileges required to ignore vulnerability gate"})
+			}
 			params["ignore_gate"] = "true"
 		}
 
@@ -249,6 +258,18 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 		}
 		return c.JSON(http.StatusOK, resp)
 	}
+}
+
+func isValidSHA256Digest(d string) bool {
+	if !strings.HasPrefix(d, "sha256:") || len(d) != 7+64 {
+		return false
+	}
+	for _, ch := range d[7:] {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func handleGETUpdateHistory() echo.HandlerFunc {

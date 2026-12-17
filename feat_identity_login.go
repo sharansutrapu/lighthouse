@@ -351,6 +351,18 @@ func handlePOSTApiTokenRefresh() echo.HandlerFunc {
 				return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid refresh token"})
 			}
 		} else {
+			exp := time.Now().UTC().Add(24 * time.Hour)
+			if claims.ExpiresAt != nil {
+				exp = claims.ExpiresAt.Time
+			}
+			spendKey := "legacy-refresh:" + claims.RegisteredClaims.ID
+			if claims.RegisteredClaims.ID == "" {
+				spendKey = fmt.Sprintf("legacy-refresh:%d:%d", claims.ID, exp.Unix())
+			}
+			if !identitySpendOnce(spendKey, exp) {
+				loginRateLimit.recordFailure(rateKey)
+				return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid refresh token"})
+			}
 			accessToken, newRefreshToken, err = identityStartSession(c, claims, authMethodLegacy)
 		}
 		if err != nil {

@@ -382,8 +382,10 @@ func isWebOriginAllowed(r *http.Request) bool {
 		return refererMatchesAllowed(referer, r)
 	}
 	switch r.Header.Get("Sec-Fetch-Site") {
-	case "same-origin", "same-site":
+	case "same-origin":
 		return requestHostAllowed(r)
+	case "same-site":
+		return len(allowedOrigins) > 0 && requestHostAllowed(r)
 	}
 	return false
 }
@@ -880,7 +882,7 @@ func securityHeadersMiddleware() echo.MiddlewareFunc {
 			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-			if c.Scheme() == "https" {
+			if requestScheme(c.Request()) == "https" {
 				h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 			}
 			return next(c)
