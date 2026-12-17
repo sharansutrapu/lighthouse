@@ -73,6 +73,7 @@ let socket = null;
 let resizeObserver = null;
 let reconnectTimer = null;
 let reconnectFailures = 0;
+let textDecoder = new TextDecoder("utf-8");
 
 const containerId = computed(() => String(route.query.c || ""));
 const shortId = computed(() => (containerId.value ? containerId.value.slice(0, 12) : "—"));
@@ -103,12 +104,19 @@ function disposeTerminal() {
   fitAddon = null;
 }
 
+function sendResizeFrame(cols, rows) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (!cols || !rows || cols < 1 || rows < 1) return;
+  socket.send(JSON.stringify({ type: "resize", cols, rows }));
+}
+
 // initTerminal creates a fresh xterm.js terminal, wiring keystrokes straight
 // through to the WebSocket (if open) and fitting it to its container element.
 function initTerminal() {
   disposeTerminal();
   terminal = new Terminal({
     cursorBlink: true,
+    scrollback: 5000,
     fontFamily: "JetBrains Mono, monospace",
     fontSize: 13,
     lineHeight: 1.35,
@@ -129,13 +137,18 @@ function initTerminal() {
       socket.send(data);
     }
   });
+  terminal.onResize(({ cols, rows }) => {
+    sendResizeFrame(cols, rows);
+  });
   terminal.writeln("\x1b[1;36m[LightHouse]\x1b[0m Connecting to container shell...");
 }
 
-// fitTerminal resizes the terminal grid to fill its host element.
+// fitTerminal resizes the terminal grid to fill its host element and informs
+// the backend PTY of the updated dimensions.
 function fitTerminal() {
   if (!terminal || !fitAddon || !terminalHost.value) return;
   fitAddon.fit();
+  sendResizeFrame(terminal.cols, terminal.rows);
 }
 
 // closeSocket cleanly tears down the current WebSocket (and any pending
@@ -196,9 +209,10 @@ function connectWebSocket() {
   if (!terminal) {
     initTerminal();
   } else {
-    terminal.clear();
-    terminal.writeln("\x1b[1;36m[LightHouse]\x1b[0m Connecting to container shell...");
+    // Preserve scrollback across reconnects (B-12).
+    terminal.writeln("\r\n\x1b[1;36m[LightHouse]\x1b[0m Reconnecting to container shell...");
   }
+  textDecoder = new TextDecoder("utf-8");
 
   const shell = encodeURIComponent(selectedShell.value);
   const path = `/ws/shell/${containerId.value}?shell=${shell}`;
@@ -230,7 +244,7 @@ function connectWebSocket() {
       return;
     }
     if (event.data instanceof ArrayBuffer) {
-      terminal?.write(new TextDecoder().decode(event.data));
+      terminal?.write(textDecoder.decode(event.data, { stream: true }));
     }
   };
 
@@ -250,11 +264,13 @@ function connectWebSocket() {
 }
 
 // reconnect is the user-triggered "reconnect" button handler: resets the
-// backoff counter and starts a brand new session.
+// backoff counter and opens a fresh session without wiping existing scrollback.
 function reconnect() {
   reconnectFailures = 0;
   sessionEnded.value = false;
-  initTerminal();
+  if (!terminal) {
+    initTerminal();
+  }
   connectWebSocket();
 }
 
