@@ -489,3 +489,14 @@ func SendExecInput(nodeID, execID string, input []byte) error {
 	}
 	return writeToSpoke(nodeID, payload)
 }
+
+// SendExecResize forwards a terminal resize (columns x rows) to a Spoke exec session.
+func SendExecResize(nodeID, execID string, cols, rows int) error {
+	payload := map[string]interface{}{
+		"type":    "exec_resize",
+		"exec_id": execID,
+		"cols":    cols,
+		"rows":    rows,
+	}
+	return writeToSpoke(nodeID, payload)
+}

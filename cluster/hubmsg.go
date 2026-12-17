@@ -429,6 +429,7 @@ func handleSpokeAudit(nodeID string, data json.RawMessage) {
 		rows = append(rows, db.AuditLog{
 			NodeID:    nodeID,
 			Username:  "spoke:" + nodeID,
+			ActorType: "spoke",
 			Action:    "SPOKE_" + strings.ToUpper(logSafe(strings.ReplaceAll(ev.Action, " ", "_"), 40)),
 			Resource:  logSafe(ev.Resource, 200),
 			Status:    normalizeAuditStatus(ev.Status),
@@ -441,7 +442,14 @@ func handleSpokeAudit(nodeID string, data json.RawMessage) {
 
 	if len(rows) > 0 {
 		ensureFleetSchema()
-		if err := db.GormDB.Create(&rows).Error; err != nil {
+		if db.AuditWriterHook != nil {
+			for i := range rows {
+				if err := db.AuditWriterHook(&rows[i]); err != nil {
+					log.Printf("[Hub] failed to store audit events from spoke %s: %v", nodeID, err)
+					return
+				}
+			}
+		} else if err := db.GormDB.Create(&rows).Error; err != nil {
 			log.Printf("[Hub] failed to store audit events from spoke %s: %v", nodeID, err)
 			return
 		}

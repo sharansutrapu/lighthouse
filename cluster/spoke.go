@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -48,6 +49,7 @@ type execConnection interface {
 }
 
 type activeExecSession struct {
+	execID string
 	conn   execConnection
 	cancel context.CancelFunc
 }
@@ -363,6 +365,8 @@ func handleHubMessage(msg []byte) {
 		StreamID    string          `json:"stream_id,omitempty"`
 		RequestID   string          `json:"request_id,omitempty"`
 		Shell       string          `json:"shell,omitempty"`
+		Cols        int             `json:"cols,omitempty"`
+		Rows        int             `json:"rows,omitempty"`
 		Data        json.RawMessage `json:"data,omitempty"`
 	}
 	if err := json.Unmarshal(msg, &payload); err != nil {
@@ -378,6 +382,20 @@ func handleHubMessage(msg []byte) {
 		var input []byte
 		if err := json.Unmarshal(payload.Data, &input); err == nil {
 			writeExecInput(payload.ExecID, input)
+		}
+	case "exec_resize":
+		cols, rows := payload.Cols, payload.Rows
+		if cols <= 0 || rows <= 0 {
+			var dims struct {
+				Cols int `json:"cols"`
+				Rows int `json:"rows"`
+			}
+			if err := json.Unmarshal(payload.Data, &dims); err == nil {
+				cols, rows = dims.Cols, dims.Rows
+			}
+		}
+		if cols > 0 && cols <= 1000 && rows > 0 && rows <= 500 {
+			resizeExecSession(payload.ExecID, cols, rows)
 		}
 	case "exec_stop":
 		stopExecSession(payload.ExecID)
@@ -887,7 +905,7 @@ func handleExecSession(execID, containerID, shell string) {
 		previous.cancel()
 		_ = previous.conn.Close()
 	}
-	activeExecSessions.sessions[execID] = activeExecSession{conn: attached.Conn, cancel: cancel}
+	activeExecSessions.sessions[execID] = activeExecSession{execID: execResult.ID, conn: attached.Conn, cancel: cancel}
 	for _, input := range activeExecSessions.pending[execID] {
 		_, _ = attached.Conn.Write(input)
 	}
@@ -904,12 +922,20 @@ func handleExecSession(execID, containerID, shell string) {
 	}()
 
 	buffer := make([]byte, 4096)
+	var utf8Pending []byte
 	for {
 		count, readErr := attached.Reader.Read(buffer)
 		if count > 0 {
-			PushToHub("exec_output", execStreamMessage{ExecID: execID, Data: string(buffer[:count])})
+			out, rest := splitCompleteUTF8(utf8Pending, buffer[:count])
+			utf8Pending = rest
+			if len(out) > 0 {
+				PushToHub("exec_output", execStreamMessage{ExecID: execID, Data: out})
+			}
 		}
 		if readErr != nil {
+			if len(utf8Pending) > 0 {
+				PushToHub("exec_output", execStreamMessage{ExecID: execID, Data: strings.ToValidUTF8(string(utf8Pending), "\uFFFD")})
+			}
 			if readErr != io.EOF && ctx.Err() == nil {
 				PushToHub("exec_error", execStreamMessage{ExecID: execID, Error: "Remote terminal session ended unexpectedly"})
 			}
@@ -947,6 +973,48 @@ func stopExecSession(execID string) {
 		session.cancel()
 		_ = session.conn.Close()
 	}
+}
+
+func resizeExecSession(execID string, cols, rows int) {
+	if dockerClient == nil || cols <= 0 || rows <= 0 {
+		return
+	}
+	activeExecSessions.Lock()
+	session, ok := activeExecSessions.sessions[execID]
+	activeExecSessions.Unlock()
+	if !ok || session.execID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = dockerClient.ExecResize(ctx, session.execID, client.ExecResizeOptions{
+		Height: uint(rows),
+		Width:  uint(cols),
+	})
+}
+
+// splitCompleteUTF8 separates complete UTF-8 runes from up to 3 trailing bytes
+// of an incomplete multi-byte sequence so 4 KiB reads never split characters.
+func splitCompleteUTF8(pending, chunk []byte) (string, []byte) {
+	combined := make([]byte, 0, len(pending)+len(chunk))
+	combined = append(combined, pending...)
+	combined = append(combined, chunk...)
+	if len(combined) == 0 {
+		return "", nil
+	}
+	cut := len(combined)
+	for back := 1; back <= 3 && back <= len(combined); back++ {
+		tail := combined[len(combined)-back:]
+		if utf8.RuneStart(tail[0]) {
+			if !utf8.FullRune(tail) {
+				cut = len(combined) - back
+			}
+			break
+		}
+	}
+	rest := append([]byte(nil), combined[cut:]...)
+	valid := strings.ToValidUTF8(string(combined[:cut]), "\uFFFD")
+	return valid, rest
 }
 
 func cancelAllExecSessions() {

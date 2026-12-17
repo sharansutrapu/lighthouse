@@ -110,17 +110,25 @@ type SystemStat struct {
 }
 
 // AuditLog is a permanent record of one sensitive action (login, container
-// start/stop, settings change, etc.), written by logAudit in package main.
+// start/stop, settings change, etc.), written by logAudit / logAuditCtx in
+// package main. Records carry a SHA-256 hash chain (PrevHash -> Hash) for
+// tamper detection.
 type AuditLog struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	NodeID    string    `gorm:"index" json:"node_id"`
-	UserID    uint      `json:"user_id"`
-	Username  string    `json:"username"`
-	Action    string    `json:"action"`
+	UserID    uint      `gorm:"index" json:"user_id"`
+	Username  string    `gorm:"index" json:"username"`
+	ActorType string    `gorm:"index" json:"actor_type"` // user|pat|agent|automation|schedule|system|spoke
+	IP        string    `json:"ip"`
+	RequestID string    `gorm:"index" json:"request_id"`
+	Category  string    `gorm:"index" json:"category"` // auth|access|container|stack|gitops|settings|alerts|shell|files|backup|system
+	Action    string    `gorm:"index" json:"action"`
 	Resource  string    `json:"resource"`
-	Status    string    `json:"status"`
+	Status    string    `gorm:"index" json:"status"`
 	Message   string    `json:"message"`
 	Details   string    `json:"details"`
+	PrevHash  string    `json:"prev_hash"`
+	Hash      string    `gorm:"index" json:"hash"`
 	Timestamp time.Time `gorm:"index;autoCreateTime" json:"timestamp"`
 }
 
@@ -364,6 +372,11 @@ type UpdateRollbackLog struct {
 
 // OnAuditLogged can be set to be called whenever an audit log is created.
 var OnAuditLogged func(action, resource, status, details string)
+
+// AuditWriterHook, when set by the audit subsystem in package main, persists
+// an audit row under the hash-chain mutex so spoke-forwarded and system events
+// enter the same tamper-evident chain.
+var AuditWriterHook func(entry *AuditLog) error
 
 // InitDB opens the database connection (SQLite by default, or PostgreSQL if
 // DB_TYPE=postgres / DB_DSN is set), tunes connection-pool and SQLite pragma

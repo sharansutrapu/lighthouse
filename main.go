@@ -183,6 +183,9 @@ type User struct {
 // (login, container start/stop, settings change, etc). Failures to write are
 // logged but never block the caller's request.
 func logAudit(userID int, username, action, resource, status, message string) {
+	if userID < 0 {
+		userID = 0
+	}
 	entry := db.AuditLog{
 		UserID:   uint(userID),
 		Username: username,
@@ -191,7 +194,7 @@ func logAudit(userID int, username, action, resource, status, message string) {
 		Status:   status,
 		Message:  message,
 	}
-	if err := db.GormDB.Create(&entry).Error; err != nil {
+	if err := writeAuditEntry(&entry); err != nil {
 		log.Printf("Failed to write audit log: %v", err)
 	}
 
@@ -345,6 +348,7 @@ func main() {
 		},
 	}))
 	e.Use(middleware.Recover())
+	e.Use(auditRequestIDMiddleware())
 	e.Use(securityHeadersMiddleware())
 	e.Use(bodyLimitMiddleware())
 	e.Use(middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
@@ -1149,10 +1153,9 @@ func pruneOldStats() {
 	db.GormDB.Where("timestamp < ?", cutoff).Delete(&db.Stat{})
 	db.GormDB.Where("timestamp < ?", cutoff).Delete(&db.SystemStat{})
 
-	// Prune audit logs and alert history at 3x the metrics retention window.
-	// Audit and alert history are critical records — we keep them much longer than raw metrics.
+	// Audit logs are pruned on their own independent retention schedule
+	// (audit.retention_days, default 400) with signed prune checkpoints.
 	auditCutoff := time.Now().AddDate(0, 0, -(retentionDays * 3))
-	db.GormDB.Where("timestamp < ?", auditCutoff).Delete(&db.AuditLog{})
 	db.GormDB.Where("timestamp < ?", auditCutoff).Delete(&db.AlertHistory{})
 }
 
@@ -1753,6 +1756,11 @@ func handleGETContainers(cli *client.Client) echo.HandlerFunc {
 		// In hub mode we must inject NodeID into spoke containers — use a copy only
 		// for those entries so the shared cache is never mutated.
 		var containers []map[string]interface{}
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
 		if LighthouseMode == "hub" {
 			containers = make([]map[string]interface{}, len(baseContainers))
 			copy(containers, baseContainers)
@@ -2004,6 +2012,11 @@ func handleGETContainersIdInspect(cli *client.Client) echo.HandlerFunc {
 		db.GormDB.Select("is_admin").First(&u, userClaims.ID)
 		dbIsAdmin := u.IsAdmin
 
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
 		if LighthouseMode == "hub" {
 			nodeID, containerName, containerImage, remote := cluster.FindSpokeContainer(id)
 			if remote {
@@ -2109,6 +2122,11 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			}
 		}
 
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
 		if LighthouseMode == "hub" {
 			nodeID, targetName, targetImage, remote := cluster.FindSpokeContainer(id)
 			if remote {
@@ -2184,7 +2202,12 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 		switch action {
 		case "start":
 			// Check if it belongs to a spoke
-			if LighthouseMode == "hub" {
+			shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
+		if LighthouseMode == "hub" {
 				nodeID := ""
 				cluster.GlobalHub.RLock()
 				for nID, spContainers := range cluster.GlobalHub.SpokeContainers {
@@ -2209,7 +2232,12 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			}
 		case "stop":
 			// Check if it belongs to a spoke
-			if LighthouseMode == "hub" {
+			shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
+		if LighthouseMode == "hub" {
 				nodeID := ""
 				cluster.GlobalHub.RLock()
 				for nID, spContainers := range cluster.GlobalHub.SpokeContainers {
@@ -2236,7 +2264,12 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			_, err = cli.ContainerRestart(ctx, id, client.ContainerRestartOptions{Timeout: &timeout})
 		case "remove":
 			// Check if it belongs to a spoke
-			if LighthouseMode == "hub" {
+			shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
+		if LighthouseMode == "hub" {
 				nodeID := ""
 				cluster.GlobalHub.RLock()
 				for nID, spContainers := range cluster.GlobalHub.SpokeContainers {
@@ -2337,6 +2370,11 @@ func handlePOSTContainersIdScan(cli *client.Client) echo.HandlerFunc {
 		id := c.Param("id")
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		}
+
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
 		}
 
 		if LighthouseMode == "hub" {
@@ -2894,6 +2932,11 @@ func handleGETContainersIdHistory(cli *client.Client) echo.HandlerFunc {
 
 		var stats []db.Stat
 		query := db.GormDB.Where("container_id = ?", longID)
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
 		if LighthouseMode == "hub" {
 			query = query.Where("node_id = ? OR node_id = ''", NodeID)
 		}
@@ -2955,6 +2998,11 @@ func handleGETSystemHistory() echo.HandlerFunc {
 
 		var systemStats []db.SystemStat
 		query := db.GormDB
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
 		if LighthouseMode == "hub" {
 			if targetNodeID == "" || targetNodeID == NodeID {
 				query = query.Where("node_id = ? OR node_id = ''", NodeID)
@@ -3382,6 +3430,7 @@ func handlePOSTUserChangePassword() echo.HandlerFunc {
 			}
 			if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(currentPassword)) != nil {
 				loginRateLimit.recordFailure(rateKey)
+				logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionPasswordChanged, "User:"+userClaims.Username, "Failed", "Current password is incorrect")
 				return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Current password is incorrect"})
 			}
 		}
@@ -3395,7 +3444,7 @@ func handlePOSTUserChangePassword() echo.HandlerFunc {
 			"password_version": gorm.Expr("COALESCE(password_version, 1) + 1"),
 		})
 		identityRevokeAllAudited(user.ID, "password changed")
-		logAudit(userClaims.ID, userClaims.Username, "PASSWORD_CHANGED", "User:"+userClaims.Username, "Success", "User changed their password; every session was signed out")
+		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionPasswordChanged, "User:"+userClaims.Username, "Success", "User changed their password; every session was signed out")
 
 		log.Printf("Password successfully updated for user %d", user.ID)
 		return c.NoContent(http.StatusOK)
@@ -3535,6 +3584,8 @@ func handlePOSTTeams() echo.HandlerFunc {
 		if err := db.GormDB.Create(&team).Error; err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Failed to create team, maybe name already exists"})
 		}
+		uid, uname := auditActorFromContext(c)
+		logAuditCtx(c, uid, uname, auditActionTeamCreate, "Team:"+team.Name, "Success", "Created team: "+team.Name)
 		return c.NoContent(http.StatusCreated)
 	}
 }
@@ -3593,6 +3644,12 @@ func handlePUTTeamsId() echo.HandlerFunc {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update team"})
 		}
 		patternGeneration.Add(1)
+		uid, uname := auditActorFromContext(c)
+		teamRes := name
+		if teamRes == "" {
+			teamRes = idParam
+		}
+		logAuditCtx(c, uid, uname, auditActionTeamUpdate, "Team:"+teamRes, "Success", "Updated team ID: "+idParam)
 		return c.NoContent(http.StatusOK)
 	}
 }
@@ -3606,10 +3663,18 @@ func handleDELETETeamsId() echo.HandlerFunc {
 		if err != nil || id <= 0 {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid team ID format"})
 		}
+		var existingTeam db.Team
+		_ = db.GormDB.Select("name").Where("id = ?", id).First(&existingTeam).Error
 		if err := db.GormDB.Where("id = ?", id).Delete(&db.Team{}).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete team"})
 		}
 		patternGeneration.Add(1)
+		uid, uname := auditActorFromContext(c)
+		teamLabel := idParam
+		if existingTeam.Name != "" {
+			teamLabel = existingTeam.Name
+		}
+		logAuditCtx(c, uid, uname, auditActionTeamDelete, "Team:"+teamLabel, "Success", "Deleted team: "+teamLabel)
 		return c.NoContent(http.StatusOK)
 	}
 }
@@ -3975,35 +4040,11 @@ func handleDELETEUsersId() echo.HandlerFunc {
 	}
 }
 
-// handleGETAudit returns up to the 1000 most recent audit-log entries,
-// optionally filtered to a from/to timestamp range.
+// handleGETAudit returns audit-log entries, supporting legacy array responses
+// and Audit v2 cursor pagination + server-side filters (see feat_audit_query.go).
 func handleGETAudit() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		from := c.QueryParam("from")
-		to := c.QueryParam("to")
-
-		query := db.GormDB.Model(&db.AuditLog{})
-		if from != "" && to != "" {
-			query = query.Where("timestamp BETWEEN ? AND ?", from, to)
-		}
-
-		var logs []db.AuditLog
-		query.Order("timestamp DESC").Limit(1000).Find(&logs)
-
-		logsList := make([]map[string]interface{}, 0)
-		for _, l := range logs {
-			logsList = append(logsList, map[string]interface{}{
-				"id":        l.ID,
-				"user_id":   l.UserID,
-				"username":  l.Username,
-				"action":    l.Action,
-				"resource":  l.Resource,
-				"status":    l.Status,
-				"message":   l.Message,
-				"timestamp": l.Timestamp,
-			})
-		}
-		return c.JSON(http.StatusOK, logsList)
+		return handleGETAuditV2(c)
 	}
 }
 
@@ -4045,6 +4086,8 @@ func handlePOSTRoleTemplates() echo.HandlerFunc {
 		if err := db.GormDB.Create(&rt).Error; err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to create role template"})
 		}
+		uid, uname := auditActorFromContext(c)
+		logAuditCtx(c, uid, uname, auditActionRoleTemplateCreate, "RoleTemplate:"+rt.Name, "Success", "Created role template: "+rt.Name)
 		return c.NoContent(http.StatusCreated)
 	}
 }
@@ -4059,7 +4102,15 @@ func handleDELETERoleTemplatesId() echo.HandlerFunc {
 		if err != nil || id <= 0 {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid role template ID format"})
 		}
+		var existingRT db.RoleTemplate
+		_ = db.GormDB.Select("name").Where("id = ?", id).First(&existingRT).Error
 		db.GormDB.Delete(&db.RoleTemplate{}, id)
+		uid, uname := auditActorFromContext(c)
+		rtLabel := idParam
+		if existingRT.Name != "" {
+			rtLabel = existingRT.Name
+		}
+		logAuditCtx(c, uid, uname, auditActionRoleTemplateDelete, "RoleTemplate:"+rtLabel, "Success", "Deleted role template: "+rtLabel)
 		return c.NoContent(http.StatusOK)
 	}
 }
@@ -4210,7 +4261,7 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 			"scheduled_scan_enabled": payload.ScheduledScanEnabled,
 			"scheduled_scan_cron":    payload.ScheduledScanCron,
 		}
-		for column, value := range vaultSecretUpdates(map[string]vaultSecretInput{
+		secretUpdates := vaultSecretUpdates(map[string]vaultSecretInput{
 			"smtp_pass":            {payload.SmtpPass, payload.ClearSmtpPass},
 			"google_client_secret": {payload.GoogleClientSecret, payload.ClearGoogleClientSecret},
 			"slack_webhook_url":    {payload.SlackWebhookUrl, payload.ClearSlackWebhookUrl},
@@ -4221,7 +4272,8 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 			"backup_auth2":         {payload.BackupAuth2, payload.ClearBackupAuth2},
 			"archival_auth1":       {payload.ArchivalAuth1, payload.ClearArchivalAuth1},
 			"archival_auth2":       {payload.ArchivalAuth2, payload.ClearArchivalAuth2},
-		}) {
+		})
+		for column, value := range secretUpdates {
 			updates[column] = value
 		}
 
@@ -4232,9 +4284,9 @@ func handlePUTSettings(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update settings"})
 		}
 
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		logAudit(userClaims.ID, userClaims.Username, "UPDATE_SETTINGS", "GlobalSettings", "Success", "Updated global settings including SMTP, OAuth, and Backups")
+		uid, uname := auditActorFromContext(c)
+		diffSummary, diffDetails := auditSettingsDiff(s, updates, secretUpdates)
+		logAuditDetailsCtx(c, uid, uname, auditActionUpdateSettings, "GlobalSettings", "Success", diffSummary, diffDetails)
 
 		// Reload schedulers
 		backup.ReloadSchedule()
@@ -4459,6 +4511,7 @@ func handlePOSTGitopsProjects() echo.HandlerFunc {
 			log.Printf("Failed to create GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to create project"})
 		}
+		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsCreate, "GitOps:"+project.Name, "Success", fmt.Sprintf("Created GitOps project %s (%s)", project.Name, project.SourceType))
 		return c.JSON(http.StatusOK, toGitProjectView(project))
 	}
 }
@@ -4555,6 +4608,11 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 			log.Printf("Failed to update GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update project"})
 		}
+		projName := updateData.Name
+		if projName == "" {
+			projName = project.Name
+		}
+		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsUpdate, "GitOps:"+projName, "Success", fmt.Sprintf("Updated GitOps project %d (%s)", project.ID, projName))
 		return c.JSON(http.StatusOK, toGitProjectView(project))
 	}
 }
@@ -4600,6 +4658,7 @@ func handlePOSTGitopsProjectsIdSync() echo.HandlerFunc {
 			log.Printf("Failed to trigger sync: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to trigger sync"})
 		}
+		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsSync, "GitOps:"+project.Name, "Success", fmt.Sprintf("Triggered manual sync for GitOps project %s", project.Name))
 		return c.JSON(http.StatusOK, map[string]string{"message": "Sync triggered"})
 	}
 }
@@ -4645,6 +4704,7 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 			log.Printf("Failed to delete GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete project"})
 		}
+		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsDelete, "GitOps:"+project.Name, "Success", fmt.Sprintf("Deleted GitOps project %d (%s)", project.ID, project.Name))
 		return c.JSON(http.StatusOK, map[string]string{"status": "deleted"})
 	}
 }
@@ -4821,7 +4881,15 @@ func handlePUTAlertsRulesIdToggle(alertMgr *alerts.AlertManager) echo.HandlerFun
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
 		}
 		enabled := c.FormValue("enabled") != "false"
+		var existingRule alerts.AlertRule
+		_ = db.GormDB.Select("name").Where("id = ?", id).First(&existingRule).Error
 		db.GormDB.Model(&alerts.AlertRule{}).Where("id = ?", id).Update("enabled", enabled)
+		uid, uname := auditActorFromContext(c)
+		ruleLabel := id
+		if existingRule.Name != "" {
+			ruleLabel = existingRule.Name
+		}
+		logAuditCtx(c, uid, uname, auditActionToggleAlertRule, "Rule:"+ruleLabel, "Success", fmt.Sprintf("Toggled alert rule %s (enabled=%t)", ruleLabel, enabled))
 		alertMgr.ReloadRules()
 		return c.NoContent(http.StatusOK)
 	}
@@ -4896,6 +4964,8 @@ func handleDELETEAlertsHistory() echo.HandlerFunc {
 		if err := db.GormDB.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&alerts.AlertDelivery{}).Error; err != nil {
 			log.Printf("[API] Failed to clear alert deliveries: %v", err)
 		}
+		uid, uname := auditActorFromContext(c)
+		logAuditCtx(c, uid, uname, auditActionWipeAlertHistory, "AlertHistory", "Success", "Cleared all alert history")
 		return c.NoContent(http.StatusOK)
 	}
 }
@@ -5038,6 +5108,11 @@ func handleGETWsLogsId(cli *client.Client) echo.HandlerFunc {
 		userClaims, err := authenticateWS(c)
 		if err != nil {
 			return wsAuthError(c, err)
+		}
+
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
 		}
 
 		if LighthouseMode == "hub" {
@@ -5204,6 +5279,11 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Shell access is not permitted for this account."})
 		}
 
+		shellUsername := userClaims.Username
+		if shellUsername == "" {
+			shellUsername = shellUser.Username
+		}
+
 		if LighthouseMode == "hub" {
 			nodeID, containerName, containerImage, remote := cluster.FindSpokeContainer(id)
 			if remote {
@@ -5237,8 +5317,15 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 					return nil
 				}
 				defer ws.Close()
+				_, cancel := context.WithCancel(context.Background())
+				defer cancel()
 				execID := generateSecureCode()
-				cluster.RegisterExecStream(execID, ws)
+				sess := beginShellSession(c, userClaims.ID, shellUsername, id, containerName, nodeID, shellCmd, execID, cancel, func() {
+					_ = ws.Close()
+				})
+				defer sess.Close(c)
+				recWS := &shellRecordingWSConn{ws: ws, rec: sess}
+				cluster.RegisterExecStream(execID, recWS)
 				defer cluster.UnregisterExecStream(execID)
 				defer cluster.SendExecStop(nodeID, execID)
 				if err := cluster.SendExecStart(nodeID, execID, id, shellCmd); err != nil {
@@ -5251,6 +5338,12 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 					if err != nil {
 						return nil
 					}
+					if cols, rows, isResize := parseShellResizeControl(input); isResize {
+						sess.recorder.RecordResize(cols, rows)
+						_ = cluster.SendExecResize(nodeID, execID, cols, rows)
+						continue
+					}
+					sess.recorder.RecordInput(input)
 					if err := cluster.SendExecInput(nodeID, execID, input); err != nil {
 						return nil
 					}
@@ -5321,10 +5414,13 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 			Cmd:          []string{shellCmd},
 		}
 
-		// Interactive shells are audited: they are shell-equivalent access, and the
-		// out-of-band exec detection relies on this entry to tell them from a
-		// docker exec made outside LightHouse.
-		logAudit(userClaims.ID, userClaims.Username, "SHELL", "Container:"+containerName, "Success", "Opened an interactive shell ("+shellCmd+")")
+		// Interactive shells are audited (SHELL) and recorded as asciicast v2;
+		// the out-of-band exec detection relies on the SHELL entry to tell them
+		// from a docker exec made outside LightHouse.
+		sess := beginShellSession(c, userClaims.ID, shellUsername, id, containerName, NodeID, shellCmd, "", cancel, func() {
+			_ = ws.Close()
+		})
+		defer sess.Close(c)
 
 		execResult, err := cli.ExecCreate(ctx, id, execConfig)
 		if err != nil {
@@ -5352,6 +5448,17 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 					errChan <- err
 					return
 				}
+				if cols, rows, isResize := parseShellResizeControl(msg); isResize {
+					sess.recorder.RecordResize(cols, rows)
+					resizeCtx, resizeCancel := context.WithTimeout(ctx, 5*time.Second)
+					_, _ = cli.ExecResize(resizeCtx, execResult.ID, client.ExecResizeOptions{
+						Height: uint(rows),
+						Width:  uint(cols),
+					})
+					resizeCancel()
+					continue
+				}
+				sess.recorder.RecordInput(msg)
 
 				_, err = attachResult.Conn.Write(msg)
 				if err != nil {
@@ -5363,16 +5470,25 @@ func handleGETWsShellId(cli *client.Client) echo.HandlerFunc {
 
 		go func() {
 			buf := make([]byte, 4096)
+			var utf8Pending []byte
 			for {
 				n, err := attachResult.Reader.Read(buf)
 				if n > 0 {
-					err = ws.WriteMessage(websocket.TextMessage, buf[:n])
-					if err != nil {
-						errChan <- err
-						return
+					sess.recorder.RecordOutput(buf[:n])
+					valid, rest := auditSplitCompleteUTF8(utf8Pending, buf[:n])
+					utf8Pending = rest
+					if valid != "" {
+						err = ws.WriteMessage(websocket.TextMessage, []byte(valid))
+						if err != nil {
+							errChan <- err
+							return
+						}
 					}
 				}
 				if err != nil {
+					if len(utf8Pending) > 0 {
+						_ = ws.WriteMessage(websocket.TextMessage, []byte(strings.ToValidUTF8(string(utf8Pending), "\uFFFD")))
+					}
 					errChan <- err
 					return
 				}
