@@ -40,23 +40,27 @@ func RegisterContainerExtraRoutes(r *echo.Group, cli *client.Client) {
 // ─── 1. Container Creation Wizard ─────────────────────────────────────────────
 
 type ContainerCreateRequest struct {
-	Name          string   `json:"name"`
-	Image         string   `json:"image"`
-	Command       string   `json:"command"`
-	Ports         []string `json:"ports"`          // e.g. ["8080:80", "3000:3000/tcp"]
-	Env           []string `json:"env"`            // e.g. ["PORT=3000", "ENV=prod"]
-	Volumes       []string `json:"volumes"`        // e.g. ["my-data:/data", "/host/path:/container/path:rw"]
-	RestartPolicy string   `json:"restart_policy"` // "no", "always", "unless-stopped", "on-failure"
-	Network       string   `json:"network"`
-	MemoryMB      int64    `json:"memory_mb"`
-	CPUShares     int64    `json:"cpu_shares"`
-	Start         bool     `json:"start"`
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	Command       string            `json:"command"`
+	Ports         []string          `json:"ports"`          // e.g. ["8080:80", "3000:3000/tcp"]
+	Env           []string          `json:"env"`            // e.g. ["PORT=3000", "ENV=prod"]
+	Volumes       []string          `json:"volumes"`        // e.g. ["my-data:/data", "/host/path:/container/path:rw"]
+	RestartPolicy string            `json:"restart_policy"` // "no", "always", "unless-stopped", "on-failure"
+	Network       string            `json:"network"`
+	MemoryMB      int64             `json:"memory_mb"`
+	CPUShares     int64             `json:"cpu_shares"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Start         bool              `json:"start"`
+	ApprovalID    uint              `json:"approval_id,omitempty"`
 }
 
 func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
 		if !userClaims.IsAdmin && !userClaims.CanCreateDeployments && !userClaims.CanStart {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
@@ -79,10 +83,22 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 60*time.Second)
 		defer cancel()
 
+		policyQuotaMu.Lock()
+		policyRes, approvalID, policyStatus, policyErr := policyEnforceContainerCreate(ctx, cli, userClaims, req)
+		if policyStatus != http.StatusOK {
+			policyQuotaMu.Unlock()
+			return c.JSON(policyStatus, map[string]interface{}{
+				"error":       policyErr,
+				"policy":      policyRes,
+				"approval_id": approvalID,
+			})
+		}
+
 		// Prepare container config
 		cfg := &container.Config{
-			Image: req.Image,
-			Env:   req.Env,
+			Image:  req.Image,
+			Env:    req.Env,
+			Labels: req.Labels,
 		}
 
 		if strings.TrimSpace(req.Command) != "" {
@@ -170,9 +186,11 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 		}
 
 		if err != nil {
+			policyQuotaMu.Unlock()
 			logAudit(userClaims.ID, userClaims.Username, "CREATE_FAILED", "Container:"+req.Name, "Failed", err.Error())
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed to create container: %v", err)})
 		}
+		policyQuotaMu.Unlock()
 
 		// Optionally auto-start
 		if req.Start {
@@ -188,11 +206,15 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 		}
 
 		logAudit(userClaims.ID, userClaims.Username, "CREATE", "Container:"+createResp.ID[:12], "Success", fmt.Sprintf("Created container %s with image %s", req.Name, req.Image))
-		return c.JSON(http.StatusCreated, map[string]interface{}{
+		respBody := map[string]interface{}{
 			"id":       createResp.ID,
 			"warnings": createResp.Warnings,
 			"started":  req.Start,
-		})
+		}
+		if len(policyRes.Warnings) > 0 {
+			respBody["policy_warnings"] = policyRes.Warnings
+		}
+		return c.JSON(http.StatusCreated, respBody)
 	}
 }
 

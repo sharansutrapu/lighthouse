@@ -75,9 +75,10 @@ func handleGETOperations() echo.HandlerFunc {
 }
 
 type opRunRequest struct {
-	Params map[string]string `json:"params"`
-	DryRun bool              `json:"dry_run"`
-	Force  bool              `json:"force"`
+	Params     map[string]string `json:"params"`
+	DryRun     bool              `json:"dry_run"`
+	Force      bool              `json:"force"`
+	ApprovalID uint              `json:"approval_id,omitempty"`
 }
 
 // handlePOSTOperationRun executes (or dry-runs) one operation as the caller.
@@ -95,7 +96,7 @@ func handlePOSTOperationRun(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request"})
 		}
 
-		report, err := RunOperation(c.Request().Context(), cli, ActorFromClaims(claims), c.Param("id"), req.Params, RunOptions{DryRun: req.DryRun, Force: req.Force})
+		report, err := RunOperation(c.Request().Context(), cli, ActorFromClaims(claims), c.Param("id"), req.Params, RunOptions{DryRun: req.DryRun, Force: req.Force, ApprovalID: req.ApprovalID})
 		if report == nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
@@ -170,6 +171,7 @@ func registerOperationMCP(s *server.MCPServer, cli *client.Client) {
 		mcp.WithString("operation", mcp.Required(), mcp.Description("Operation ID, e.g. container.restart")),
 		mcp.WithObject("params", mcp.Description("Operation parameters as a string map, e.g. {\"container\": \"web\"}")),
 		mcp.WithBoolean("dry_run", mcp.Description("Only report what would happen.")),
+		mcp.WithNumber("approval_id", mcp.Description("Optional approved ApprovalRequest ID for policy-gated operations.")),
 	), mcpRunOperationHandler(cli))
 }
 
@@ -207,8 +209,9 @@ func mcpRunOperationHandler(cli *client.Client) server.ToolHandlerFunc {
 			}
 		}
 		dry, _ := request.GetArguments()["dry_run"].(bool)
+		approvalID := uint(getMCPIntParam(request, "approval_id", 0))
 
-		report, err := RunOperation(ctx, cli, Actor{Kind: ActorMCP, UserID: caller.ID, Username: caller.Username}, opID, params, RunOptions{DryRun: dry})
+		report, err := RunOperation(ctx, cli, Actor{Kind: ActorMCP, UserID: caller.ID, Username: caller.Username}, opID, params, RunOptions{DryRun: dry, ApprovalID: approvalID})
 		if report == nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

@@ -239,6 +239,8 @@
             </label>
           </div>
         </div>
+
+        <FeatureSlot name="container-create-policy" :context="{ form }" />
       </div>
 
       <div class="modal-actions">
@@ -260,6 +262,7 @@
 <script setup>
 import { ref } from "vue";
 import { apiFetch } from "../utils/apiFetch";
+import FeatureSlot from "../features/FeatureSlot.vue";
 
 const emit = defineEmits(["close", "created"]);
 
@@ -347,7 +350,8 @@ const submitCreate = async () => {
     restart_policy: form.value.restart_policy,
     memory_mb: form.value.memory_mb || 0,
     cpu_shares: form.value.cpu_shares || 0,
-    start: form.value.start
+    start: form.value.start,
+    ...(form.value.approval_id ? { approval_id: Number(form.value.approval_id) } : {})
   };
 
   try {
