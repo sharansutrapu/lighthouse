@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -187,6 +186,7 @@ services:
 		dupSpec := env.getSpec(t, adminUser(), "web")
 		dupSpec.Ports = nil
 		dupSpec.Devices = nil
+		dupSpec.Networks = nil
 		dupSpec.NetworkMode = "host"
 		dupRes := duplicate(t, env, adminUser(), "web", map[string]interface{}{"name": "web-host-copy", "spec": dupSpec})
 		assert.Equal(t, http.StatusConflict, dupRes.Code, string(dupRes.Raw))
@@ -204,6 +204,10 @@ func TestPolicyApprovalsLifecycle(t *testing.T) {
 
 	// Enable team approvers and add another member to team 1 ("deployers").
 	require.NoError(t, SetFeatureSetting(policySettingTeamApprovers, "true"))
+	require.NoError(t, db.GormDB.Model(&db.User{}).Where("id = ?", mcpTeamDeploy).Updates(map[string]interface{}{
+		"can_delete_deployments": true,
+		"allowed_containers":     ".*",
+	}).Error)
 	teamID := uint(1)
 	require.NoError(t, db.GormDB.Create(&db.User{
 		ID: 42, Username: "teammate", Email: "teammate@t", IsActive: true,

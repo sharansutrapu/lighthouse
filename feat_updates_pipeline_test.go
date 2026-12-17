@@ -109,11 +109,18 @@ func newUpdatesDockerHarness(t *testing.T) *updatesDockerHarness {
 			}
 			h.mu.Lock()
 			h.pullCount++
-			if next, ok := h.pullTarget[ref]; ok {
+			shortRef := strings.TrimPrefix(ref, "docker.io/library/")
+			next, ok := h.pullTarget[ref]
+			if !ok && shortRef != ref {
+				next, ok = h.pullTarget[shortRef]
+			}
+			if ok {
 				h.imageMeta[ref] = next
+				h.imageMeta[shortRef] = next
 				h.imageMeta[next.ID] = next
 				h.fd.mu.Lock()
 				h.fd.images[ref] = true
+				h.fd.images[shortRef] = true
 				h.fd.images[next.ID] = true
 				h.fd.mu.Unlock()
 			}
@@ -347,7 +354,7 @@ func TestUpdatesApply_StandaloneRecreateGateRollbackComposeAndPlatformRefusal(t 
 	assert.Equal(t, 1, h.pullCount)
 	assert.Contains(t, alertsSeen, "update_applied:web")
 
-	require.Len(t, h.fd.creates, 1)
+	require.Len(t, h.fd.creates, 1, applyRec.Body.String())
 	assert.Equal(t, "nginx:1.25", h.fd.creates[0].Req.Config.Image)
 	require.NotEmpty(t, h.fd.connects, "extra network (backend) must be re-attached")
 	assert.Equal(t, "backend", h.fd.connects[0].Network)
@@ -415,6 +422,7 @@ func TestUpdatesApply_StandaloneRecreateGateRollbackComposeAndPlatformRefusal(t 
 
 func TestUpdatesPermissionsVisibilityAndMCP(t *testing.T) {
 	h := newUpdatesDockerHarness(t)
+	setMCPGlobals(t, true, true, true, true)
 
 	// Seed two candidates: web (visible to mcpStarter ^web$) and db (hidden from mcpStarter).
 	require.NoError(t, db.GormDB.Create(&UpdateCandidate{
@@ -442,7 +450,7 @@ func TestUpdatesPermissionsVisibilityAndMCP(t *testing.T) {
 
 	// Starter cannot apply update to db (outside visibility).
 	dbApply := updatesRequest(t, h.cli, mcpStarter, http.MethodPost, "/api/updates/apply", `{"subject":"db"}`)
-	assert.Equal(t, http.StatusNotFound, dbApply.Code)
+	assert.Equal(t, http.StatusForbidden, dbApply.Code)
 
 	// Starter sees only web in /api/updates/candidates (not db, not lighthouse).
 	candRec := updatesRequest(t, h.cli, mcpStarter, http.MethodGet, "/api/updates/candidates", "")

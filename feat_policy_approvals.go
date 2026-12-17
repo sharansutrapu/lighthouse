@@ -678,6 +678,9 @@ func policyEnforceOpResult(
 	res PolicyEvalResult,
 	q *PolicyQuotaCheck,
 ) []Finding {
+	if ownerTeamID == 0 && oc.Claims != nil {
+		ownerTeamID, _ = policyCallerTeam(oc.Claims)
+	}
 	policyMergeQuota(&res, q)
 
 	if len(res.Violations) == 0 && res.ApprovalRequired {

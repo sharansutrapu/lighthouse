@@ -1756,10 +1756,6 @@ func handleGETContainers(cli *client.Client) echo.HandlerFunc {
 		// In hub mode we must inject NodeID into spoke containers — use a copy only
 		// for those entries so the shared cache is never mutated.
 		var containers []map[string]interface{}
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
 
 		if LighthouseMode == "hub" {
 			containers = make([]map[string]interface{}, len(baseContainers))
@@ -2012,11 +2008,6 @@ func handleGETContainersIdInspect(cli *client.Client) echo.HandlerFunc {
 		db.GormDB.Select("is_admin").First(&u, userClaims.ID)
 		dbIsAdmin := u.IsAdmin
 
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
-
 		if LighthouseMode == "hub" {
 			nodeID, containerName, containerImage, remote := cluster.FindSpokeContainer(id)
 			if remote {
@@ -2122,11 +2113,6 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			}
 		}
 
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
-
 		if LighthouseMode == "hub" {
 			nodeID, targetName, targetImage, remote := cluster.FindSpokeContainer(id)
 			if remote {
@@ -2202,11 +2188,6 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 		switch action {
 		case "start":
 			// Check if it belongs to a spoke
-			shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
-
 		if LighthouseMode == "hub" {
 				nodeID := ""
 				cluster.GlobalHub.RLock()
@@ -2232,11 +2213,6 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			}
 		case "stop":
 			// Check if it belongs to a spoke
-			shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
-
 		if LighthouseMode == "hub" {
 				nodeID := ""
 				cluster.GlobalHub.RLock()
@@ -2264,11 +2240,6 @@ func handlePOSTContainersIdAction(cli *client.Client) echo.HandlerFunc {
 			_, err = cli.ContainerRestart(ctx, id, client.ContainerRestartOptions{Timeout: &timeout})
 		case "remove":
 			// Check if it belongs to a spoke
-			shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
-
 		if LighthouseMode == "hub" {
 				nodeID := ""
 				cluster.GlobalHub.RLock()
@@ -2370,11 +2341,6 @@ func handlePOSTContainersIdScan(cli *client.Client) echo.HandlerFunc {
 		id := c.Param("id")
 		if !isValidContainerID(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
-		}
-
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
 		}
 
 		if LighthouseMode == "hub" {
@@ -2932,10 +2898,6 @@ func handleGETContainersIdHistory(cli *client.Client) echo.HandlerFunc {
 
 		var stats []db.Stat
 		query := db.GormDB.Where("container_id = ?", longID)
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
 
 		if LighthouseMode == "hub" {
 			query = query.Where("node_id = ? OR node_id = ''", NodeID)
@@ -2998,10 +2960,6 @@ func handleGETSystemHistory() echo.HandlerFunc {
 
 		var systemStats []db.SystemStat
 		query := db.GormDB
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
-		}
 
 		if LighthouseMode == "hub" {
 			if targetNodeID == "" || targetNodeID == NodeID {
@@ -5108,11 +5066,6 @@ func handleGETWsLogsId(cli *client.Client) echo.HandlerFunc {
 		userClaims, err := authenticateWS(c)
 		if err != nil {
 			return wsAuthError(c, err)
-		}
-
-		shellUsername := userClaims.Username
-		if shellUsername == "" {
-			shellUsername = shellUser.Username
 		}
 
 		if LighthouseMode == "hub" {

@@ -358,6 +358,7 @@ func TestPolicyOverridePrecedence(t *testing.T) {
 	w.MemoryBytes = 0
 	w.MemoryMB = 0
 	w.Labels = map[string]string{"lighthouse.owner": "deployers", "lighthouse.project": "billing", "lighthouse.env": "prod"}
+	w.Environment = ""
 	policyFinalizeWorkload(&w)
 
 	teamDeployer := &UserClaims{ID: mcpTeamDeploy, Username: "teamdeployer"}

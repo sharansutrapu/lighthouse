@@ -352,7 +352,7 @@ func runContainerUpdate(oc OpContext) (OpResult, error) {
 	pullErr := updatesPullImageWithAuth(pullCtx, oc.Cli, imageName)
 	pullCancel()
 	if pullErr != nil {
-		updatesEmitAlert("image_pull_error", containerName, fmt.Sprintf("Failed pulling %s: %v", imageName, pullErr))
+		updatesEmitAlert("image_pull_error", containerName, fmt.Sprintf("Failed pulling latest image %s: %v", imageName, pullErr))
 		run := recordUpdateRun(UpdateRun{
 			Subject: containerName, Kind: "container", NodeID: NodeID, StackName: stackName,
 			Image: imageName, PreviousImageID: oldImageID, PreviousDigest: oldDigest,

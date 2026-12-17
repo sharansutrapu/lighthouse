@@ -233,7 +233,7 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 		}
 
 		if opErr != nil {
-			return c.JSON(http.StatusUnprocessableEntity, map[string]interface{}{
+			return c.JSON(http.StatusInternalServerError, map[string]interface{}{
 				"status": "failed",
 				"error":  opErr.Error(),
 				"run":    report.Run,

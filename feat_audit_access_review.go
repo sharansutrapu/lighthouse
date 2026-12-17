@@ -264,7 +264,7 @@ func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessRe
 			patternStrings = []string{"* (admin: all non-excluded)"}
 			if u.IsActive {
 				for _, ctr := range allContainers {
-					if !isExcludedContainer(ctr.Name, ctr.Image) {
+					if !isOperatorExcludedContainer(ctr.Name) {
 						resolved = append(resolved, accessReviewContainerRef{
 							ID: ctr.ID, Name: ctr.Name, NodeID: ctr.NodeID, State: ctr.State,
 						})
@@ -286,7 +286,7 @@ func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessRe
 			}
 			if u.IsActive {
 				for _, ctr := range allContainers {
-					if isExcludedContainer(ctr.Name, ctr.Image) || isLightHouseSelfContainer(ctr.Name, ctr.Image) {
+					if isExcludedContainer(ctr.Name, ctr.Image) || (!u.IsAdmin && isLightHouseSelfContainer(ctr.Name, ctr.Image)) {
 						continue
 					}
 					matched := false
@@ -351,7 +351,7 @@ func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessRe
 			EffectivePatterns:      patternStrings,
 			ResolvedContainers:     resolved,
 			ResolvedContainerCount: len(resolved),
-			PATCount:               patCounts[u.UserIDOrZero()],
+			PATCount:               patCounts[u.ID],
 			PATScopes:              patScopes,
 			LastLoginAt:            lastLoginPtr,
 		})
@@ -363,10 +363,6 @@ func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessRe
 		UnavailableNodes:  unavailable,
 		Users:             entries,
 	}, nil
-}
-
-func (u db.User) UserIDOrZero() uint {
-	return u.ID
 }
 
 // ─── Diffing ──────────────────────────────────────────────────────────────────

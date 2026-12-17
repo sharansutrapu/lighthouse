@@ -362,6 +362,40 @@ var auditEventCatalogue = map[string]string{
 	auditActionSystemPrune:          auditCatSystem,
 	auditActionAuditExport:          auditCatSystem,
 	auditActionAuditPruneCheckpoint: auditCatSystem,
+
+	// Safety Recycle Bin
+	"RESTORE": auditCatContainer,
+	"PURGE":   auditCatSystem,
+
+	// Policy, Approvals & Break-Glass
+	"POLICY_CONFIG_UPDATE":    auditCatSettings,
+	"POLICY_RULE_CREATE":      auditCatSettings,
+	"POLICY_RULE_UPDATE":      auditCatSettings,
+	"POLICY_RULE_DELETE":      auditCatSettings,
+	"POLICY_OVERRIDE_UPDATE":  auditCatSettings,
+	"POLICY_OVERRIDE_DELETE":  auditCatSettings,
+	"POLICY_QUOTA_UPDATE":     auditCatSettings,
+	"POLICY_DENY":             auditCatAccess,
+	"POLICY_WARN":             auditCatAccess,
+	"APPROVAL_REQUESTED":      auditCatAccess,
+	"APPROVAL_SELF_DENIED":    auditCatAccess,
+	"APPROVAL_CONSUMED":       auditCatAccess,
+	"APPROVAL_EXPIRED":        auditCatAccess,
+	"BREAK_GLASS_REQUESTED":   auditCatAccess,
+	"BREAK_GLASS_GRANTED":     auditCatAccess,
+	"BREAK_GLASS_DENIED":      auditCatAccess,
+	"BREAK_GLASS_SELF_DENIED": auditCatAccess,
+	"BREAK_GLASS_REVOKED":     auditCatAccess,
+	"BREAK_GLASS_EXPIRED":     auditCatAccess,
+	"BREAK_GLASS_USED":        auditCatAccess,
+
+	// Updates v2
+	"UPDATE_POLICY_CREATE":    auditCatSettings,
+	"UPDATE_POLICY_UPDATE":    auditCatSettings,
+	"UPDATE_POLICY_DELETE":    auditCatSettings,
+	"UPDATE_APPROVAL_REQUEST": auditCatContainer,
+	"UPDATE_APPROVE":          auditCatContainer,
+	"UPDATE_DENY":             auditCatContainer,
 }
 
 // auditAllCategories lists the supported filter categories in display order.

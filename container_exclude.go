@@ -44,14 +44,9 @@ func isLightHouseSelfContainer(name, image string) bool {
 	return strings.Contains(strings.ToLower(image), "lighthouse")
 }
 
-// isExcludedContainer reports whether a container should be hidden: either
-// it's the LightHouse platform container, or its name matches an entry in
-// EXCLUDE_CONTAINERS.
-func isExcludedContainer(name, image string) bool {
-	if isLightHouseSelfContainer(name, image) {
-		return true
-	}
-
+// isOperatorExcludedContainer reports whether a container name matches an entry
+// in the operator-configured EXCLUDE_CONTAINERS list.
+func isOperatorExcludedContainer(name string) bool {
 	name = strings.TrimPrefix(strings.TrimSpace(name), "/")
 	for _, excluded := range excludedContainerNames {
 		if excluded == "" {
@@ -62,6 +57,16 @@ func isExcludedContainer(name, image string) bool {
 		}
 	}
 	return false
+}
+
+// isExcludedContainer reports whether a container should be hidden: either
+// it's the LightHouse platform container, or its name matches an entry in
+// EXCLUDE_CONTAINERS.
+func isExcludedContainer(name, image string) bool {
+	if isLightHouseSelfContainer(name, image) {
+		return true
+	}
+	return isOperatorExcludedContainer(name)
 }
 
 // sanitizeContainerEnv redacts the values of environment variables whose

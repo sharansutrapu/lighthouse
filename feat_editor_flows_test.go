@@ -572,6 +572,7 @@ func TestDuplicate(t *testing.T) {
 
 	t.Run("a failed network attachment removes the half-made copy", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		env.fd.failOn["connect backend web-copy"] = 500
 		spec := env.getSpec(t, adminUser(), "web")
 		spec.Ports = nil
@@ -804,6 +805,7 @@ func TestRecreateOperation_DryRunPlansWithoutTouchingAnything(t *testing.T) {
 
 	// A copy that keeps the original's host ports would be blocked (the original
 	// still holds them), so the copy is prepared without ports.
+	require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 	noPorts := env.getSpec(t, adminUser(), "web")
 	noPorts.Ports = nil
 	copyRef := putPendingSpec(pendingSpec{UserID: mcpAdmin, Container: "web", Spec: noPorts, Kind: "duplicate"})

@@ -114,7 +114,7 @@ func TestAuditShell_ResizeControlFrameAndTerminateFakeWS(t *testing.T) {
 	// Fake WebSocket connection backed by httptest + gorilla/websocket
 	upgraderTest := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	closedCh := make(chan struct{})
-	var sess *shellRecorderSession
+	sessReady := make(chan *shellRecorderSession, 1)
 
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgraderTest.Upgrade(w, r, nil)
@@ -126,26 +126,27 @@ func TestAuditShell_ResizeControlFrameAndTerminateFakeWS(t *testing.T) {
 		defer cancel()
 
 		e := echo.New()
-		c := e.NewContext(r, nil)
-		sess = beginShellSession(c, int(staff.ID), staff.Username, "cid-1", "web-1", "local", "/bin/sh", "", cancel, func() {
+		c := e.NewContext(r, httptest.NewRecorder())
+		s := beginShellSession(c, int(staff.ID), staff.Username, "cid-1", "web-1", "local", "/bin/sh", "", cancel, func() {
 			_ = conn.Close()
 		})
+		sessReady <- s
 		defer func() {
-			sess.Close(c)
+			s.Close(c)
 			close(closedCh)
 		}()
 
-		sess.recorder.RecordOutput([]byte("root@web-1:/# "))
+		s.recorder.RecordOutput([]byte("root@web-1:/# "))
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
 				return
 			}
 			if cCols, cRows, isResize := parseShellResizeControl(msg); isResize {
-				sess.recorder.RecordResize(cCols, cRows)
+				s.recorder.RecordResize(cCols, cRows)
 				continue
 			}
-			sess.recorder.RecordInput(msg)
+			s.recorder.RecordInput(msg)
 			_ = ctx
 		}
 	}))
@@ -164,11 +165,15 @@ func TestAuditShell_ResizeControlFrameAndTerminateFakeWS(t *testing.T) {
 	}
 	defer clientConn.Close()
 
+	var sess *shellRecorderSession
+	select {
+	case sess = <-sessReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shell recorder session")
+	}
+
 	// Send resize frame over real WS
 	require.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":110,"rows":36}`)))
-	require.Eventually(t, func() bool {
-		return sess != nil
-	}, 2*time.Second, 10*time.Millisecond)
 
 	e := echo.New()
 	callShellAdmin := func(u *db.User, method, target, sid string, h echo.HandlerFunc) *httptest.ResponseRecorder {
