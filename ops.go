@@ -82,12 +82,13 @@ const (
 
 // OpContext is everything an operation needs while it runs.
 type OpContext struct {
-	Ctx    context.Context
-	Cli    *client.Client
-	Actor  Actor
-	Claims *UserClaims // freshly read; never trust a caller-supplied snapshot
-	Params map[string]string
-	DryRun bool
+	Ctx        context.Context
+	Cli        *client.Client
+	Actor      Actor
+	Claims     *UserClaims // freshly read; never trust a caller-supplied snapshot
+	Params     map[string]string
+	DryRun     bool
+	ApprovalID uint
 }
 
 // OpResult is what a successful operation reports.
@@ -135,6 +136,8 @@ type RunOptions struct {
 	DryRun bool
 	// Force lets an admin proceed past findings marked Overridable.
 	Force bool
+	// ApprovalID supplies a single-use approved ApprovalRequest bound to this operation.
+	ApprovalID uint
 }
 
 // Run statuses recorded in OperationRun.Status.
@@ -386,7 +389,7 @@ func RunOperation(ctx context.Context, cli *client.Client, actor Actor, opID str
 	}
 	actor.Username = report.Run.ActorName
 
-	oc := OpContext{Ctx: ctx, Cli: cli, Actor: actor, Claims: claims, Params: clean, DryRun: opts.DryRun}
+	oc := OpContext{Ctx: ctx, Cli: cli, Actor: actor, Claims: claims, Params: clean, DryRun: opts.DryRun, ApprovalID: opts.ApprovalID}
 
 	if aerr := op.Authorize(oc); aerr != nil {
 		report.Denial = aerr

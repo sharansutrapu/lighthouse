@@ -170,6 +170,7 @@ type ApplyOptions struct {
 	HealthTimeout             *int   `json:"health_timeout"`
 	StopTimeout               *int   `json:"stop_timeout"`
 	Force                     bool   `json:"force"`
+	ApprovalID                uint   `json:"approval_id,omitempty"`
 }
 
 func (o ApplyOptions) validate() string {
@@ -390,7 +391,7 @@ func respondRun(c echo.Context, report *RunReport, err error) error {
 func runSpecOperation(c echo.Context, cli *client.Client, claims *UserClaims, id string, spec ContainerSpec, kind string, opts ApplyOptions) error {
 	ref := putPendingSpec(pendingSpec{UserID: claims.ID, Container: id, Spec: spec, Note: cleanNote(opts.Note), Kind: kind})
 	defer dropPendingSpec(ref)
-	report, err := RunOperation(c.Request().Context(), cli, ActorFromClaims(claims), opRecreate, opts.params(id, ref), RunOptions{Force: opts.Force})
+	report, err := RunOperation(c.Request().Context(), cli, ActorFromClaims(claims), opRecreate, opts.params(id, ref), RunOptions{Force: opts.Force, ApprovalID: opts.ApprovalID})
 	return respondRun(c, report, err)
 }
 
@@ -502,9 +503,10 @@ func handlePOSTContainerSpecRevert(cli *client.Client) echo.HandlerFunc {
 }
 
 type duplicateRequest struct {
-	Name  string         `json:"name"`
-	Spec  *ContainerSpec `json:"spec"`
-	Start bool           `json:"start"`
+	Name       string         `json:"name"`
+	Spec       *ContainerSpec `json:"spec"`
+	Start      bool           `json:"start"`
+	ApprovalID uint           `json:"approval_id,omitempty"`
 }
 
 // handlePOSTContainerDuplicate creates a copy of a container, optionally with
@@ -537,7 +539,7 @@ func handlePOSTContainerDuplicate(cli *client.Client) echo.HandlerFunc {
 			defer dropPendingSpec(ref)
 			params["spec_ref"] = ref
 		}
-		report, err := RunOperation(c.Request().Context(), cli, ActorFromClaims(claims), opDuplicate, params, RunOptions{})
+		report, err := RunOperation(c.Request().Context(), cli, ActorFromClaims(claims), opDuplicate, params, RunOptions{ApprovalID: req.ApprovalID})
 		return respondRun(c, report, err)
 	}
 }

@@ -205,6 +205,7 @@ func TestDangerousSettings_OnlyAdministratorsMayIntroduceOrChangeThem(t *testing
 
 func TestDangerousSettings_AnAdministratorsChangeGoesThrough(t *testing.T) {
 	env := newEditorEnv(t)
+	require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 	spec := env.getSpec(t, adminUser(), "web")
 	spec.Privileged = true
 	res := env.apply(t, adminUser(), "web", spec, nil)
@@ -390,6 +391,7 @@ func TestRevert_RejectsBadAndForeignRevisions(t *testing.T) {
 
 func TestRevert_CannotSmuggleInDangerousSettingsForANonAdministrator(t *testing.T) {
 	env := newEditorEnv(t)
+	require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 	risky := baseSpec()
 	risky.Privileged = true
 	id, err := saveSpecRevision("web", revisionApply, "admin's privileged setup", mcpAdmin, "admin", risky, nil)
@@ -430,6 +432,7 @@ func duplicate(t *testing.T, env *editorEnv, claims *UserClaims, id string, body
 func TestDuplicate(t *testing.T) {
 	t.Run("creates a copy with changes and leaves the original alone", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		orig := env.fd.byName("web")
 		origID := orig.ID
 		orig.Config.Labels["com.docker.compose.project"] = "shop"
@@ -465,6 +468,7 @@ func TestDuplicate(t *testing.T) {
 
 	t.Run("start it right away", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		spec := env.getSpec(t, adminUser(), "web")
 		spec.Ports = nil
 		res := duplicate(t, env, adminUser(), "web", map[string]interface{}{"name": "web-two", "spec": spec, "start": true})
@@ -476,6 +480,7 @@ func TestDuplicate(t *testing.T) {
 
 	t.Run("a copy that cannot start is reported, not hidden", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		env.fd.failOn["start web-two"] = 500
 		spec := env.getSpec(t, adminUser(), "web")
 		spec.Ports = nil
@@ -488,6 +493,7 @@ func TestDuplicate(t *testing.T) {
 
 	t.Run("the same host ports as the original are a conflict", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		res := duplicate(t, env, adminUser(), "web", map[string]interface{}{"name": "web-copy"})
 		assert.Equal(t, http.StatusConflict, res.Code, string(res.Raw))
 		assert.NotNil(t, res.finding("port_conflict"))
@@ -496,6 +502,7 @@ func TestDuplicate(t *testing.T) {
 
 	t.Run("a name in use", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		spec := env.getSpec(t, adminUser(), "web")
 		spec.Ports = nil
 		res := duplicate(t, env, adminUser(), "web", map[string]interface{}{"name": "db", "spec": spec})
@@ -549,6 +556,7 @@ func TestDuplicate(t *testing.T) {
 
 	t.Run("links make a copy ambiguous, anonymous volumes do not", func(t *testing.T) {
 		env := newEditorEnv(t)
+		require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 		web := env.fd.byName("web")
 		web.Mounts = append(web.Mounts, container.MountPoint{Type: "volume", Name: strings.Repeat("ef", 32), Destination: "/scratch"})
 		spec := env.getSpec(t, adminUser(), "web")

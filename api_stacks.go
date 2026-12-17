@@ -184,8 +184,10 @@ func handleGETStackByID(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTCreateStack() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
 		if !userClaims.IsAdmin && !userClaims.CanCreateDeployments {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
@@ -207,6 +209,13 @@ func handlePOSTCreateStack() echo.HandlerFunc {
 			req.ComposeContent = "version: '3.8'\nservices:\n"
 		}
 
+		if policyRes, _, policyStatus, policyErr := policyEnforceStackCompose(c.Request().Context(), nil, userClaims, req.Name, req.ComposeContent, req.EnvContent, policyActionCompose, false, 0); policyStatus != http.StatusOK {
+			return c.JSON(policyStatus, map[string]interface{}{
+				"error":  policyErr,
+				"policy": policyRes,
+			})
+		}
+
 		stack := db.Stack{
 			Name:           req.Name,
 			ComposeContent: req.ComposeContent,
@@ -225,16 +234,18 @@ func handlePOSTCreateStack() echo.HandlerFunc {
 
 func handlePUTUpdateStack() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanEditDeployments {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
-		}
-
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+		if !userClaims.IsAdmin && !userClaims.CanEditDeployments {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
@@ -247,6 +258,13 @@ func handlePUTUpdateStack() echo.HandlerFunc {
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
+		}
+
+		if policyRes, _, policyStatus, policyErr := policyEnforceStackCompose(c.Request().Context(), nil, userClaims, stack.Name, req.ComposeContent, req.EnvContent, policyActionCompose, false, 0); policyStatus != http.StatusOK {
+			return c.JSON(policyStatus, map[string]interface{}{
+				"error":  policyErr,
+				"policy": policyRes,
+			})
 		}
 
 		stack.ComposeContent = req.ComposeContent
@@ -300,8 +318,14 @@ var composeRunner = runComposeCommand
 
 func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		id, ok := parseUintParam(c.Param("id"))
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
 		if !userClaims.IsAdmin && !userClaims.CanCreateDeployments {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
@@ -310,16 +334,38 @@ func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_START flag"})
 		}
 
-		id, ok := parseUintParam(c.Param("id"))
-		if !ok {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		var approvalID uint
+		if rawApp := strings.TrimSpace(c.QueryParam("approval_id")); rawApp != "" {
+			if parsed, ok := parseUintParam(rawApp); ok {
+				approvalID = parsed
+			}
+		} else if c.Request().ContentLength != 0 {
+			var body struct {
+				ApprovalID uint `json:"approval_id"`
+			}
+			if err := c.Bind(&body); err == nil && body.ApprovalID > 0 {
+				approvalID = body.ApprovalID
+			}
 		}
+
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
 
+		policyQuotaMu.Lock()
+		policyRes, createdApprovalID, policyStatus, policyErr := policyEnforceStackCompose(c.Request().Context(), cli, userClaims, stack.Name, stack.ComposeContent, stack.EnvContent, policyActionCompose, true, approvalID)
+		if policyStatus != http.StatusOK {
+			policyQuotaMu.Unlock()
+			return c.JSON(policyStatus, map[string]interface{}{
+				"error":       policyErr,
+				"policy":      policyRes,
+				"approval_id": createdApprovalID,
+			})
+		}
+
 		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
+		policyQuotaMu.Unlock()
 		if err != nil {
 			db.GormDB.Model(&stack).Update("status", "failed")
 			logAudit(userClaims.ID, userClaims.Username, "DEPLOY_FAILED", "Stack:"+stack.Name, "Failed", string(out))
@@ -333,10 +379,14 @@ func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 		db.GormDB.Model(&stack).Update("status", "running")
 		recordStackDeploy(stack, userClaims.ID, userClaims.Username)
 		logAudit(userClaims.ID, userClaims.Username, "DEPLOY", "Stack:"+stack.Name, "Success", "Stack deployed successfully")
-		return c.JSON(http.StatusOK, map[string]interface{}{
+		respBody := map[string]interface{}{
 			"message": "Stack deployed successfully",
 			"output":  string(out),
-		})
+		}
+		if len(policyRes.Warnings) > 0 {
+			respBody["policy_warnings"] = policyRes.Warnings
+		}
+		return c.JSON(http.StatusOK, respBody)
 	}
 }
 
@@ -376,19 +426,43 @@ func handlePOSTStopStack(cli *client.Client) echo.HandlerFunc {
 
 func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
-		}
-
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
+		}
+
+		var approvalID uint
+		if rawApp := strings.TrimSpace(c.QueryParam("approval_id")); rawApp != "" {
+			if parsed, ok := parseUintParam(rawApp); ok {
+				approvalID = parsed
+			}
+		} else if c.Request().ContentLength != 0 {
+			var body struct {
+				ApprovalID uint `json:"approval_id"`
+			}
+			if err := c.Bind(&body); err == nil && body.ApprovalID > 0 {
+				approvalID = body.ApprovalID
+			}
+		}
+
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
+		}
+
+		if policyRes, createdAppID, policyStatus, policyErr := policyEnforceStackDelete(userClaims, stack, approvalID); policyStatus != http.StatusOK {
+			return c.JSON(policyStatus, map[string]interface{}{
+				"error":       policyErr,
+				"policy":      policyRes,
+				"approval_id": createdAppID,
+			})
 		}
 
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "down")
@@ -476,10 +550,20 @@ func handlePOSTValidateCompose() echo.HandlerFunc {
 			}
 		}
 
-		return c.JSON(http.StatusOK, map[string]interface{}{
+		respBody := map[string]interface{}{
 			"valid":   true,
 			"message": "Docker Compose YAML is valid",
-		})
+		}
+		if claims := claimsFromContext(c); claims != nil {
+			fresh := *claims
+			if db.GormDB != nil && refreshClaimsFromDBOpts(&fresh, false) == nil {
+				claims = &fresh
+			}
+			if sim, simErr := policyRunSimulation(c.Request().Context(), nil, claims, policySimulateInput{ComposeContent: req.ComposeContent}); simErr == nil {
+				respBody["policy"] = sim
+			}
+		}
+		return c.JSON(http.StatusOK, respBody)
 	}
 }
 

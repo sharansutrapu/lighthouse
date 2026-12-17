@@ -895,6 +895,7 @@ func TestPreflightREST_Container(t *testing.T) {
 
 func TestStackDeployOperation_RunsThePreflight(t *testing.T) {
 	opsTestEnv(t)
+	require.NoError(t, SetFeatureSetting(policySettingAdminExempt, "true"))
 	prevDisk := diskUsageFn
 	diskUsageFn = func() (int64, int64, error) { return 100 << 30, 10 << 30, nil }
 	t.Cleanup(func() { diskUsageFn = prevDisk })

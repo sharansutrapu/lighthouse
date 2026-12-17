@@ -1,0 +1,215 @@
+/* Policy guardrails, approvals, and break-glass styles (pol- prefix). */
+
+.pol-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  padding-bottom: 2rem;
+}
+
+.pol-tabs {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.5rem;
+}
+
+.pol-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 0.45rem 0.9rem;
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pol-tab[aria-selected='true'] {
+  background: var(--accent-soft, rgba(59, 130, 246, 0.14));
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb, 59, 130, 246), 0.35);
+}
+
+.pol-panel {
+  background: var(--glass-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 1rem 1.25rem;
+  color: var(--text-main);
+}
+
+.pol-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+}
+
+.pol-head h2,
+.pol-head h3 {
+  margin: 0;
+}
+
+.pol-muted {
+  color: var(--text-dim);
+  font-size: 0.84rem;
+  margin: 0.25rem 0 0.75rem;
+}
+
+.pol-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.9rem;
+}
+
+.pol-card {
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.03));
+  border-radius: var(--radius-md);
+  padding: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.pol-card.selected {
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb, 59, 130, 246), 0.08);
+}
+
+.pol-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border: 1px solid var(--border);
+  background: var(--bg-input, var(--bg-subtle));
+  color: var(--text-main);
+  border-radius: var(--radius-sm);
+  padding: 0.42rem 0.85rem;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pol-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pol-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.pol-btn-danger {
+  color: var(--error);
+  border-color: rgba(var(--error-rgb, 239, 68, 68), 0.4);
+}
+
+.pol-input,
+.pol-textarea,
+.pol-select {
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input, rgba(0, 0, 0, 0.25));
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.85rem;
+}
+
+.pol-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+}
+
+.pol-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.83rem;
+}
+
+.pol-table th {
+  text-align: left;
+  color: var(--text-mute);
+  font-weight: 600;
+  padding: 0.55rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.pol-table td {
+  padding: 0.55rem 0.5rem;
+  border-top: 1px solid var(--border-subtle, var(--border));
+  vertical-align: top;
+}
+
+.pol-findings {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.pol-finding {
+  display: flex;
+  gap: 0.55rem;
+  align-items: flex-start;
+  font-size: 0.82rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--border);
+}
+
+.pol-remediation {
+  display: block;
+  color: var(--text-dim);
+  font-size: 0.77rem;
+  margin-top: 0.2rem;
+}
+
+.pol-state {
+  padding: 0.75rem 0.9rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-mute);
+  font-size: 0.84rem;
+}
+
+.pol-state-error {
+  border-style: solid;
+  border-color: rgba(var(--error-rgb, 239, 68, 68), 0.45);
+  color: var(--error);
+}
+
+.pol-row {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.pol-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+  margin-top: 0.25rem;
+}
+
+.pol-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}

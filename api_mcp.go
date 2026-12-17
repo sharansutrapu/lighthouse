@@ -225,6 +225,7 @@ func registerMCPRoutes(r *echo.Group, cli *client.Client) {
 	mcpServer.AddTool(mcp.NewTool("deploy_stack",
 		mcp.WithDescription("Deploy a Docker Compose stack by name or ID (runs `docker compose up -d`)."),
 		mcp.WithString("stack_name", mcp.Required(), mcp.Description("Name or ID of the stack to deploy.")),
+		mcp.WithNumber("approval_id", mcp.Description("Optional approved ApprovalRequest ID if policy requires approval.")),
 	), mcpDeployStackHandler(cli))
 
 	mcpServer.AddTool(mcp.NewTool("stop_stack",
@@ -238,7 +239,10 @@ func registerMCPRoutes(r *echo.Group, cli *client.Client) {
 		mcp.WithString("name", mcp.Required(), mcp.Description("Container name.")),
 		mcp.WithString("image", mcp.Required(), mcp.Description("Image tag (e.g. redis:alpine).")),
 		mcp.WithString("command", mcp.Description("Optional startup command.")),
+		mcp.WithString("network", mcp.Description("Optional network mode (e.g. bridge, host).")),
+		mcp.WithNumber("memory_mb", mcp.Description("Optional memory limit in MB.")),
 		mcp.WithBoolean("start", mcp.Description("Start container immediately after creation (default true).")),
+		mcp.WithNumber("approval_id", mcp.Description("Optional approved ApprovalRequest ID if policy requires approval.")),
 	), mcpCreateContainerHandler(cli))
 
 	mcpServer.AddTool(mcp.NewTool("update_container_resources",
@@ -2417,7 +2421,18 @@ func mcpDeployStackHandler(cli *client.Client) server.ToolHandlerFunc {
 		if !CanStart {
 			return mcp.NewToolResultError("Host server policy forbids container start operations (ALLOW_START=false)"), nil
 		}
+		approvalID := uint(getMCPIntParam(request, "approval_id", 0))
+		policyQuotaMu.Lock()
+		policyRes, createdApprovalID, policyStatus, policyErr := policyEnforceStackCompose(ctx, cli, caller, stack.Name, stack.ComposeContent, stack.EnvContent, policyActionCompose, true, approvalID)
+		if policyStatus != http.StatusOK {
+			policyQuotaMu.Unlock()
+			if createdApprovalID > 0 {
+				return mcp.NewToolResultError(fmt.Sprintf("%s (approval_id=%d)", policyErr, createdApprovalID)), nil
+			}
+			return mcp.NewToolResultError(policyErr), nil
+		}
 		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
+		policyQuotaMu.Unlock()
 		if err != nil {
 			db.GormDB.Model(&stack).Update("status", "failed")
 			mcpAudit(caller, "DEPLOY_FAILED", "Stack:"+stack.Name, "Failed", "deploy failed")
@@ -2426,7 +2441,11 @@ func mcpDeployStackHandler(cli *client.Client) server.ToolHandlerFunc {
 		db.GormDB.Model(&stack).Update("status", "running")
 		recordStackDeploy(stack, caller.ID, caller.Username)
 		mcpAudit(caller, "DEPLOY", "Stack:"+stack.Name, "Success", "stack deployed")
-		return mcp.NewToolResultText(fmt.Sprintf("Stack %s successfully deployed:\n%s", stack.Name, string(out))), nil
+		extra := ""
+		if len(policyRes.Warnings) > 0 {
+			extra = fmt.Sprintf("\nPolicy warnings (%d): %s", len(policyRes.Warnings), policyRes.Warnings[0].Message)
+		}
+		return mcp.NewToolResultText(fmt.Sprintf("Stack %s successfully deployed:\n%s%s", stack.Name, string(out), extra)), nil
 	}
 }
 
@@ -2474,6 +2493,9 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		name := getMCPStringParam(request, "name")
 		imageName := getMCPStringParam(request, "image")
 		command := getMCPStringParam(request, "command")
+		networkMode := getMCPStringParam(request, "network")
+		memoryMB := int64(getMCPIntParam(request, "memory_mb", 0))
+		approvalID := uint(getMCPIntParam(request, "approval_id", 0))
 		start := true
 		if args := getMCPArguments(request); args != nil {
 			if val, ok := args["start"].(bool); ok {
@@ -2483,12 +2505,36 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		if name == "" || imageName == "" {
 			return mcp.NewToolResultError("name and image are required"), nil
 		}
+		createReq := ContainerCreateRequest{
+			Name:       name,
+			Image:      imageName,
+			Command:    command,
+			Network:    networkMode,
+			MemoryMB:   memoryMB,
+			Start:      start,
+			ApprovalID: approvalID,
+		}
+		policyQuotaMu.Lock()
+		policyRes, createdApprovalID, policyStatus, policyErr := policyEnforceContainerCreate(ctx, cli, caller, createReq)
+		if policyStatus != http.StatusOK {
+			policyQuotaMu.Unlock()
+			if createdApprovalID > 0 {
+				return mcp.NewToolResultError(fmt.Sprintf("%s (approval_id=%d)", policyErr, createdApprovalID)), nil
+			}
+			return mcp.NewToolResultError(policyErr), nil
+		}
 		cfg := &container.Config{Image: imageName}
 		if command != "" {
 			cfg.Cmd = strings.Fields(command)
 		}
 		hostCfg := &container.HostConfig{
 			RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		}
+		if networkMode != "" && networkMode != "default" {
+			hostCfg.NetworkMode = container.NetworkMode(networkMode)
+		}
+		if memoryMB > 0 {
+			hostCfg.Memory = memoryMB * 1024 * 1024
 		}
 		createOpts := client.ContainerCreateOptions{
 			Config:     cfg,
@@ -2504,6 +2550,7 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 				resp, err = cli.ContainerCreate(ctx, createOpts)
 			}
 		}
+		policyQuotaMu.Unlock()
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to create container: %v", err)), nil
 		}
@@ -2511,7 +2558,11 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 			_, _ = cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{})
 		}
 		mcpAudit(caller, "CREATE_CONTAINER", "Container:"+name, "Success", fmt.Sprintf("created from image %s (started: %t)", imageName, start))
-		return mcp.NewToolResultText(fmt.Sprintf("Container %s created successfully with ID %s (started: %t)", name, resp.ID[:12], start)), nil
+		extra := ""
+		if len(policyRes.Warnings) > 0 {
+			extra = fmt.Sprintf(" (policy warnings: %d)", len(policyRes.Warnings))
+		}
+		return mcp.NewToolResultText(fmt.Sprintf("Container %s created successfully with ID %s (started: %t)%s", name, resp.ID[:12], start, extra)), nil
 	}
 }
 
