@@ -66,12 +66,11 @@ func createUpgradeSnapshot() (SnapshotInfo, error) {
 		}
 	}
 
-	pruneUpgradeSnapshots(dir, onboardingRetainSnapshots)
-
 	st, err := os.Stat(dest)
 	if err != nil {
 		return SnapshotInfo{}, err
 	}
+	pruneUpgradeSnapshots(dir, onboardingRetainSnapshots)
 	return SnapshotInfo{
 		Filename:  name,
 		Path:      dest,
@@ -129,7 +128,10 @@ func listUpgradeSnapshots(dir string) ([]SnapshotInfo, error) {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt > out[j].CreatedAt
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].Filename > out[j].Filename
 	})
 	return out, nil
 }

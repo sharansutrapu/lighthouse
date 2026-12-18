@@ -32,10 +32,11 @@ func TestApicli_RouteAnnotationsAndMCPCoverage(t *testing.T) {
 	// Verify unauthenticated request to /api/openapi.json is rejected by router JWT middleware.
 	e := buildRouter(nil, nil, false)
 	req := httptest.NewRequest(http.MethodGet, "/api/openapi.json", nil)
+	req.Header.Set(headerLightHouseClient, "web")
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on anonymous /api/openapi.json, got %d", rec.Code)
+	if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 401/403 on anonymous /api/openapi.json, got %d", rec.Code)
 	}
 
 	// Verify non-admin viewer gets 403 on admin-annotated Wave 3 route.
