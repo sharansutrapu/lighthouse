@@ -327,6 +327,7 @@ func main() {
 
 	// Seed Admin
 	seedAdmin()
+	seedDemoData()
 	cleanupStaleAlerts()
 
 	e := echo.New()
@@ -350,6 +351,7 @@ func main() {
 	e.Use(auditRequestIDMiddleware())
 	e.Use(securityHeadersMiddleware())
 	e.Use(bodyLimitMiddleware())
+	e.Use(demoReadOnlyMiddleware())
 	e.Use(middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
 		Skipper: func(c echo.Context) bool {
 			p := c.Request().URL.Path
@@ -1699,6 +1701,7 @@ func handleGETApiConfig() echo.HandlerFunc {
 			"mode":          LighthouseMode,
 			"node_id":       NodeID,
 			"client_access": clientAccessConfig(),
+			"demo_mode":     isDemoMode(),
 		})
 	}
 }

@@ -411,6 +411,29 @@ var auditEventCatalogue = map[string]string{
 	"LOG_VIEW_CREATE":          auditCatSettings,
 	"LOG_VIEW_UPDATE":          auditCatSettings,
 	"LOG_VIEW_DELETE":          auditCatSettings,
+
+	// Wave 3 (Onboarding, Catalog, Topology, Reports, AgentOps)
+	"SUPPORT_BUNDLE_EXPORT":      auditCatSystem,
+	"UPGRADE_SNAPSHOT":           auditCatSystem,
+	"SETUP_WIZARD_UPDATED":       auditCatSettings,
+	"CATALOG_DEPLOY":             auditCatStack,
+	"CATALOG_TEMPLATE_SAVE":      auditCatStack,
+	"CATALOG_TEMPLATE_DELETE":    auditCatStack,
+	"CATALOG_IMPORT":             auditCatStack,
+	"STACK_CLONE":                auditCatStack,
+	"DIAGNOSTICS_NETWORK":        auditCatSystem,
+	"VOLUME_BROWSE":              auditCatFiles,
+	"DEBUG_SIDECAR_START":        auditCatContainer,
+	"DEBUG_SIDECAR_STOP":         auditCatContainer,
+	"REPORT_SUBSCRIPTION_SAVE":   auditCatSettings,
+	"REPORT_SUBSCRIPTION_DELETE": auditCatSettings,
+	"REPORT_SEND":                auditCatSystem,
+	"ONCALL_ROTATION_SAVE":       auditCatAlerts,
+	"ONCALL_ROTATION_DELETE":     auditCatAlerts,
+	"ONCALL_ACK":                 auditCatAlerts,
+	"MSP_TENANT_SAVE":            auditCatSettings,
+	"MSP_TENANT_DELETE":          auditCatSettings,
+	"AI_ASSIST_RUN":              auditCatSystem,
 }
 
 // auditAllCategories lists the supported filter categories in display order.

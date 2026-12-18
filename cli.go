@@ -56,6 +56,24 @@ func dispatchCLI(args []string) (exit bool, exitCode int) {
 			return true, 1
 		}
 		return true, 0
+	case "doctor":
+		if err := runDoctorCLI(args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "lighthouse doctor: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+	case "snapshot":
+		if err := runSnapshotCLI(args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "lighthouse snapshot: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+	case "rollback-db":
+		if err := runRollbackDBCLI(args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "lighthouse rollback-db: %v\n", err)
+			return true, 1
+		}
+		return true, 0
 	case "version", "-v", "--version":
 		printVersion()
 		return true, 0
@@ -202,6 +220,9 @@ Commands:
   secrets         Inspect, migrate, rotate or export the key that encrypts stored secrets
   restore         Verify a backup and stage it to replace the database at the next start
   reset-mfa       Remove a user's two-factor authentication
+  doctor          Run runtime, security, storage, and configuration self-checks
+  snapshot        Create a pre-upgrade SQLite database snapshot
+  rollback-db     Restore a SQLite database snapshot
   config          Print effective non-secret configuration
   version         Print version
   help            Show this help
