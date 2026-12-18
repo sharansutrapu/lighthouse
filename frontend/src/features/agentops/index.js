@@ -18,7 +18,7 @@ export default {
     },
   ],
   nav: [
-    { label: 'Agents', to: '/admin/agents', icon: 'bot', adminOnly: true, order: 80 },
+    { label: 'Agents', to: '/admin/agents', icon: 'bot', visible: (u) => !!u?.is_admin, order: 80 },
   ],
-  slots: {},
+  slots: [],
 }

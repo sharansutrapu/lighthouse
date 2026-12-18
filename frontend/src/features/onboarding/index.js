@@ -20,12 +20,10 @@ export default {
     },
   ],
   nav: [
-    { label: 'Doctor', to: '/doctor', icon: 'stethoscope', adminOnly: true, order: 85 },
+    { label: 'Doctor', to: '/doctor', icon: 'stethoscope', visible: (u) => !!u?.is_admin, order: 85 },
   ],
-  slots: {
-    'dashboard-top': [
-      { id: 'onboarding-demo-banner', component: DemoBanner, order: 1 },
-      { id: 'onboarding-setup-card', component: SetupHealthCard, order: 5 },
-    ],
-  },
+  slots: [
+    { slot: 'dashboard-top', component: DemoBanner, order: 1 },
+    { slot: 'dashboard-top', component: SetupHealthCard, order: 5 },
+  ],
 }

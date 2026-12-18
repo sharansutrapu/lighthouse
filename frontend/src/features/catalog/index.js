@@ -14,9 +14,7 @@ export default {
   nav: [
     { label: 'Catalog', to: '/catalog', icon: 'grid', order: 25 },
   ],
-  slots: {
-    'stack-detail': [
-      { id: 'catalog-stack-actions', component: StackCatalogActions, order: 20 },
-    ],
-  },
+  slots: [
+    { slot: 'stack-detail', component: StackCatalogActions, order: 20 },
+  ],
 }

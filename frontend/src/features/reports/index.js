@@ -25,8 +25,8 @@ export default {
     },
   ],
   nav: [
-    { label: 'Reports', to: '/reports', icon: 'file-text', adminOnly: true, order: 70 },
+    { label: 'Reports', to: '/reports', icon: 'file-text', visible: (u) => !!u?.is_admin, order: 70 },
     { label: 'On-Call', to: '/oncall', icon: 'phone', order: 72 },
   ],
-  slots: {},
+  slots: [],
 }

@@ -21,9 +21,7 @@ export default {
   nav: [
     { label: 'Topology', to: '/topology', icon: 'share-2', order: 35 },
   ],
-  slots: {
-    'container-detail': [
-      { id: 'topology-blast-radius', component: ContainerBlastRadiusCard, order: 40 },
-    ],
-  },
+  slots: [
+    { slot: 'container-detail', component: ContainerBlastRadiusCard, order: 40 },
+  ],
 }
