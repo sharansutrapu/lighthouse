@@ -9,7 +9,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -2449,260 +2448,107 @@ func handleGETImagesScans(cli *client.Client) echo.HandlerFunc {
 	}
 }
 
-// handleGETContainersIdLogsDownload streams a container's full stdout/stderr
-// history back as a downloadable `.log` attachment.
+// handleGETContainersIdLogsDownload streams a container's stdout/stderr
+// history back as a downloadable `.log` attachment (bounded by logsMaxDownloadBytes).
 func handleGETContainersIdLogsDownload(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		userClaims := claimsFromContext(c)
+		if userClaims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-
-		container, err := cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
-		if err != nil {
-			return c.NoContent(http.StatusNotFound)
-		}
-		downloadImage := ""
-		if container.Container.Config != nil {
-			downloadImage = container.Container.Config.Image
-		}
-		if inspectContainerExcluded(userClaims.IsAdmin, container.Container.Name, downloadImage) {
-			return c.NoContent(http.StatusNotFound)
-		}
-		containerName := strings.TrimPrefix(container.Container.Name, "/")
-
-		if !userClaims.IsAdmin {
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(containerName) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
+		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
+			if accessErr.Status == http.StatusForbidden {
 				return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission Denied: Download restricted for this resource."})
 			}
+			if accessErr.Status == http.StatusNotFound {
+				return c.NoContent(http.StatusNotFound)
+			}
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
 		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Timestamps: true,
-			Follow:     false,
-		}
-
-		out, err := cli.ContainerLogs(context.Background(), id, options)
-		if err != nil {
-			log.Printf("Failed to fetch container logs for %s: %v", id, err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
-		}
-		defer out.Close()
 
 		logAudit(userClaims.ID, userClaims.Username, "DOWNLOAD_LOGS", id, "Success", "Full log archive exported")
-
-		c.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename=\""+id+"_full.log\"")
-		c.Response().Header().Set(echo.HeaderContentType, "text/plain")
-		c.Response().WriteHeader(http.StatusOK)
-
-		_, err = io.Copy(c.Response().Writer, out)
-		return err
+		if err := logsHandleBoundedDownload(c, cli, id); err != nil {
+			log.Printf("Failed to fetch container logs for %s: %v", id, err)
+			if !c.Response().Committed {
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
+			}
+			return err
+		}
+		return nil
 	}
 }
 
-// handleGETContainersIdLogs returns a page of container log lines for the
-// in-app viewer: the most recent 100 lines by default, or up to 100 lines
-// before the `until` timestamp when paging further back into history.
+// handleGETContainersIdLogs returns a bounded page of container log lines for the
+// in-app viewer, supporting tail/limit and before/until/after/since cursor paging.
 func handleGETContainersIdLogs(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		userClaims := claimsFromContext(c)
+		if userClaims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		untilStr := c.QueryParam("until")
+		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		}
 
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		q, err := logsParsePageQuery(c)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 
-		container, err := cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
+		isTTY, err := logsInspectIsTTY(c.Request().Context(), cli, id)
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
 		}
-		logsImage := ""
-		if container.Container.Config != nil {
-			logsImage = container.Container.Config.Image
-		}
-		if inspectContainerExcluded(userClaims.IsAdmin, container.Container.Name, logsImage) {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
-		}
 
-		if !userClaims.IsAdmin {
-			containerName := strings.TrimPrefix(container.Container.Name, "/")
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(containerName) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-			}
-		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Timestamps: true,
-			Follow:     false,
-		}
-
-		out, err := cli.ContainerLogs(context.Background(), id, options)
+		lines, truncated, nextCursor, prevCursor, err := logsReadPage(c.Request().Context(), cli, id, isTTY, q)
 		if err != nil {
 			log.Printf("Failed to fetch container logs: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
 		}
-		defer out.Close()
 
-		var output bytes.Buffer
-		if container.Container.Config.Tty {
-			io.Copy(&output, out)
-		} else {
-			stdcopy.StdCopy(&output, &output, out)
+		if truncated {
+			c.Response().Header().Set(logsHeaderTruncated, "true")
 		}
-
-		allLines := strings.Split(output.String(), "\n")
-		var logs []string
-
-		if untilStr == "" {
-			// Initial load - just get last 100
-			for _, line := range allLines {
-				if line != "" {
-					logs = append(logs, line)
-				}
-			}
-			if len(logs) > 100 {
-				logs = logs[len(logs)-100:]
-			}
-		} else {
-			// Historical fetch - get 100 lines before 'until'
-			var untilTime time.Time
-			var parseErr error
-			// Try parsing as RFC3339Nano (Docker's default)
-			untilTime, parseErr = time.Parse(time.RFC3339Nano, untilStr)
-			if parseErr != nil {
-				// Fallback to RFC3339
-				untilTime, parseErr = time.Parse(time.RFC3339, untilStr)
-				if parseErr != nil {
-					// Fallback to Unix
-					if unix, err := strconv.ParseInt(untilStr, 10, 64); err == nil {
-						untilTime = time.Unix(unix, 0)
-						parseErr = nil
-					}
-				}
-			}
-			if parseErr != nil {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid 'until' timestamp format"})
-			}
-
-			var filtered []string
-			for _, line := range allLines {
-				if line == "" {
-					continue
-				}
-				// Extract timestamp from line
-				parts := strings.SplitN(line, " ", 2)
-				if len(parts) > 0 {
-					ts, err := time.Parse(time.RFC3339Nano, parts[0])
-					if err != nil {
-						ts, err = time.Parse(time.RFC3339, parts[0])
-					}
-
-					if err == nil {
-						// Be inclusive (!After) to ensure no logs are missed;
-						// the frontend will handle deduplication of the boundary log.
-						if !ts.After(untilTime) {
-							filtered = append(filtered, line)
-						}
-					}
-				}
-			}
-
-			if len(filtered) > 100 {
-				logs = filtered[len(filtered)-100:]
-			} else {
-				logs = filtered
-			}
+		if nextCursor != "" {
+			c.Response().Header().Set(logsHeaderNextCursor, nextCursor)
 		}
-
-		log.Printf("[API] Found %d lines for %s (until: %s)", len(logs), id, untilStr)
-		return c.JSON(http.StatusOK, logs)
+		if prevCursor != "" {
+			c.Response().Header().Set(logsHeaderPrevCursor, prevCursor)
+		}
+		return c.JSON(http.StatusOK, lines)
 	}
 }
 
 // handleGETContainersIdLogsCount returns the total number of log lines
-// currently available for a container, used by the UI to size its scrollback.
+// currently available for a container, streamed with a byte cap so huge logs
+// cannot exhaust memory.
 func handleGETContainersIdLogsCount(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		userClaims := claimsFromContext(c)
+		if userClaims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		}
 
-		container, err := cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
+		isTTY, err := logsInspectIsTTY(c.Request().Context(), cli, id)
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
 		}
-		countImage := ""
-		if container.Container.Config != nil {
-			countImage = container.Container.Config.Image
-		}
-		if inspectContainerExcluded(userClaims.IsAdmin, container.Container.Name, countImage) {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
-		}
 
-		if !userClaims.IsAdmin {
-			containerName := strings.TrimPrefix(container.Container.Name, "/")
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(containerName) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-			}
-		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Follow:     false,
-		}
-
-		out, err := cli.ContainerLogs(context.Background(), id, options)
+		count, truncated, err := logsCountLines(c.Request().Context(), cli, id, isTTY)
 		if err != nil {
 			log.Printf("Failed to fetch container logs: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
 		}
-		defer out.Close()
-
-		var output bytes.Buffer
-		if container.Container.Config.Tty {
-			io.Copy(&output, out)
-		} else {
-			stdcopy.StdCopy(&output, &output, out)
+		if truncated {
+			c.Response().Header().Set(logsHeaderTruncated, "true")
 		}
-
-		count := strings.Count(output.String(), "\n")
-		return c.JSON(http.StatusOK, map[string]int{"total": count})
+		return c.JSON(http.StatusOK, map[string]interface{}{"total": count, "truncated": truncated})
 	}
 }
 
