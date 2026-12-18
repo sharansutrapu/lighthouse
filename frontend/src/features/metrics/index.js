@@ -48,14 +48,12 @@ export default {
       visible: (u) => !!u && (u.is_admin || u.can_view_system_health),
     },
   ],
-  slots: {
-    'container-detail': [
-      {
-        id: 'metrics-container-cards',
-        order: 45,
-        component: defineAsyncComponent(() => import('../../components/ContainerMetricsCards.vue')),
-        visible: (u) => !!u,
-      },
-    ],
-  },
+  slots: [
+    {
+      slot: 'container-detail',
+      order: 45,
+      component: defineAsyncComponent(() => import('../../components/ContainerMetricsCards.vue')),
+      visible: (u) => !!u,
+    },
+  ],
 };

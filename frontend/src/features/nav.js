@@ -80,7 +80,7 @@ export function isActive(item, path) {
 export function buildSlots(features) {
   return features
     .flatMap((f) =>
-      (f.slots || []).map((s, index) => ({
+      (Array.isArray(f.slots) ? f.slots : []).map((s, index) => ({
         order: f.order,
         ...s,
         featureId: f.id,
