@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  LightHouse provides real-time log streaming, RBAC, audit logging, system monitoring, Docker container management, and optional Kubernetes visibility in a clean modern interface.
+  LightHouse provides real-time log streaming, RBAC, audit logging, system monitoring, and Docker container management in a clean modern interface.
 </p>
 
 <p align="center">

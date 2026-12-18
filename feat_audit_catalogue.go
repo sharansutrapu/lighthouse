@@ -434,6 +434,8 @@ var auditEventCatalogue = map[string]string{
 	"MSP_TENANT_SAVE":            auditCatSettings,
 	"MSP_TENANT_DELETE":          auditCatSettings,
 	"AI_ASSIST_RUN":              auditCatSystem,
+	"EVENT_WEBHOOK_SAVE":         auditCatSettings,
+	"EVENT_WEBHOOK_DELETE":       auditCatSettings,
 }
 
 // auditAllCategories lists the supported filter categories in display order.

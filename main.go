@@ -330,6 +330,68 @@ func main() {
 	seedDemoData()
 	cleanupStaleAlerts()
 
+	// Docker Client
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		log.Fatalf("Failed to create Docker client: %v", err)
+	}
+
+	// Start Background Collector
+	startStatsCollector(cli)
+
+	// Start Alerting Engine
+	alertMgr := alerts.NewAlertManager(cli)
+	alertMgr.Start()
+
+	// Start background backup scheduler
+	backup.InitScheduler()
+
+	// Start archival scheduler
+	archival.InitScheduler()
+
+	// Setup scanner alert callback and start scheduler. Scan notifications (one
+	// grouped alert per image and new CVE, attention items) live in the supply
+	// feature.
+	scanner.AlertCallback = supplyOnScanComplete
+	scanner.ReloadSchedule(cli)
+
+	gitops.StartManager()
+	defer alertMgr.Stop()
+
+	if LighthouseMode == "spoke" {
+		hubURL := os.Getenv("HUB_URL")
+		hubToken := os.Getenv("HUB_TOKEN")
+		if hubURL == "" || hubToken == "" {
+			log.Fatalf("Spoke mode requires HUB_URL and HUB_TOKEN")
+		}
+
+		// In spoke mode, the API server doesn't run, we just connect to hub and wait
+		log.Printf("Starting Spoke mode connected to %s", hubURL)
+
+		cluster.StartSpokeAgent(hubURL, hubToken, NodeID, cli)
+		return
+	}
+
+	featureCtx, stopFeatures := context.WithCancel(context.Background())
+	defer stopFeatures()
+	startFeatureWorkers(featureCtx, cli)
+
+	e := buildRouter(cli, alertMgr, serveFrontend)
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8000"
+	}
+	if !strings.HasPrefix(port, ":") {
+		port = ":" + port
+	}
+
+	log.Printf("LightHouse %s listening on %s\n", Version, port)
+	configureServerTimeouts(e)
+	e.Logger.Fatal(e.Start(port))
+}
+
+func buildRouter(cli *client.Client, alertMgr *alerts.AlertManager, includeFrontend bool) *echo.Echo {
 	e := echo.New()
 	if TrustProxy {
 		e.IPExtractor = echo.ExtractIPFromXFFHeader()
@@ -390,52 +452,6 @@ func main() {
 			return next(c)
 		}
 	})
-
-	// Docker Client
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		log.Fatalf("Failed to create Docker client: %v", err)
-	}
-
-	// Start Background Collector
-	startStatsCollector(cli)
-
-	// Start Alerting Engine
-	alertMgr := alerts.NewAlertManager(cli)
-	alertMgr.Start()
-
-	// Start background backup scheduler
-	backup.InitScheduler()
-
-	// Start archival scheduler
-	archival.InitScheduler()
-
-	// Setup scanner alert callback and start scheduler. Scan notifications (one
-	// grouped alert per image and new CVE, attention items) live in the supply
-	// feature.
-	scanner.AlertCallback = supplyOnScanComplete
-	scanner.ReloadSchedule(cli)
-
-	gitops.StartManager()
-	defer alertMgr.Stop()
-
-	if LighthouseMode == "spoke" {
-		hubURL := os.Getenv("HUB_URL")
-		hubToken := os.Getenv("HUB_TOKEN")
-		if hubURL == "" || hubToken == "" {
-			log.Fatalf("Spoke mode requires HUB_URL and HUB_TOKEN")
-		}
-
-		// In spoke mode, the API server doesn't run, we just connect to hub and wait
-		log.Printf("Starting Spoke mode connected to %s", hubURL)
-
-		cluster.StartSpokeAgent(hubURL, hubToken, NodeID, cli)
-		return
-	}
-
-	featureCtx, stopFeatures := context.WithCancel(context.Background())
-	defer stopFeatures()
-	startFeatureWorkers(featureCtx, cli)
 
 	if LighthouseMode == "hub" {
 		hubToken := os.Getenv("HUB_TOKEN")
@@ -675,21 +691,10 @@ func main() {
 	e.GET("/ws/shell/:id", handleGETWsShellId(cli))
 
 	// Serve Frontend (skipped in agent-only mode)
-	if serveFrontend {
+	if includeFrontend {
 		registerFrontendRoutes(e)
 	}
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8000"
-	}
-	if !strings.HasPrefix(port, ":") {
-		port = ":" + port
-	}
-
-	log.Printf("LightHouse %s listening on %s\n", Version, port)
-	configureServerTimeouts(e)
-	e.Logger.Fatal(e.Start(port))
+	return e
 }
 
 func registerFrontendRoutes(e *echo.Echo) {
