@@ -1,16 +1,155 @@
 <template>
   <div class="container-table" :class="{ embedded }">
+    <!-- Table View Controls & Bulk Action Bar -->
+    <div class="ux-table-controls">
+      <div v-if="selectedKeys.size > 0" class="ux-bulk-bar" role="region" aria-label="Bulk container actions">
+        <span class="ux-bulk-count">{{ t('containers.selectedCount', { count: selectedKeys.size }) }}</span>
+        <div class="ux-bulk-actions">
+          <button
+            v-if="userCanStart(sharedState.currentUser)"
+            type="button"
+            class="ux-bulk-btn start"
+            :disabled="bulkRunning"
+            @click="runBulkOperation('start')"
+          >
+            {{ t('containers.bulkStart') }}
+          </button>
+          <button
+            v-if="userCanStop(sharedState.currentUser)"
+            type="button"
+            class="ux-bulk-btn stop"
+            :disabled="bulkRunning"
+            @click="runBulkOperation('stop')"
+          >
+            {{ t('containers.bulkStop') }}
+          </button>
+          <button
+            v-if="userCanRestart(sharedState.currentUser)"
+            type="button"
+            class="ux-bulk-btn restart"
+            :disabled="bulkRunning"
+            @click="runBulkOperation('restart')"
+          >
+            {{ t('containers.bulkRestart') }}
+          </button>
+          <button
+            v-if="userCanDelete(sharedState.currentUser)"
+            type="button"
+            class="ux-bulk-btn delete"
+            :disabled="bulkRunning"
+            @click="runBulkOperation('remove')"
+          >
+            {{ t('containers.bulkRemove') }}
+          </button>
+          <button
+            type="button"
+            class="ux-bulk-btn clear"
+            :disabled="bulkRunning"
+            @click="clearSelection"
+          >
+            {{ t('containers.clearSelection') }}
+          </button>
+        </div>
+      </div>
+
+      <div class="ux-view-toggles">
+        <button
+          type="button"
+          class="ux-toggle-chip"
+          :class="{ active: prefs.groupByStack }"
+          :aria-pressed="prefs.groupByStack"
+          @click="toggleGroupByStack"
+        >
+          {{ t('containers.groupByStack') }}
+        </button>
+
+        <div class="ux-col-menu-wrap">
+          <button
+            type="button"
+            class="ux-toggle-chip"
+            :aria-expanded="columnsMenuOpen"
+            aria-haspopup="true"
+            @click="columnsMenuOpen = !columnsMenuOpen"
+          >
+            {{ t('containers.columns') }} ▾
+          </button>
+          <div v-if="columnsMenuOpen" class="ux-col-menu" role="menu">
+            <label class="ux-col-option">
+              <input type="checkbox" v-model="prefs.columns.created" />
+              <span>Created</span>
+            </label>
+            <label class="ux-col-option">
+              <input type="checkbox" v-model="prefs.columns.health" />
+              <span>{{ t('containers.health') }}</span>
+            </label>
+            <label class="ux-col-option">
+              <input type="checkbox" v-model="prefs.columns.ports" />
+              <span>{{ t('containers.ports') }}</span>
+            </label>
+            <label class="ux-col-option">
+              <input type="checkbox" v-model="prefs.columns.ip" />
+              <span>{{ t('containers.ip') }}</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="premium-table-container" :class="{ embedded }">
       <table class="premium-table containers-table">
         <thead>
           <tr>
-            <th>Container</th>
-            <th v-if="isHubMode">Node</th>
-            <th>Image</th>
-            <th>Created</th>
-            <th>Status</th>
-            <th>State</th>
-            <th class="text-right" v-if="!embedded">Actions</th>
+            <th class="ux-select-col">
+              <input
+                type="checkbox"
+                :checked="allVisibleSelected"
+                :indeterminate="someVisibleSelected"
+                aria-label="Select all visible containers"
+                @change="toggleSelectAll"
+              />
+            </th>
+            <th :aria-sort="ariaSort('name')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('name')">
+                Container <span class="ux-sort-ind">{{ sortIndicator('name') }}</span>
+              </button>
+            </th>
+            <th v-if="isHubMode" :aria-sort="ariaSort('node')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('node')">
+                Node <span class="ux-sort-ind">{{ sortIndicator('node') }}</span>
+              </button>
+            </th>
+            <th :aria-sort="ariaSort('image')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('image')">
+                Image <span class="ux-sort-ind">{{ sortIndicator('image') }}</span>
+              </button>
+            </th>
+            <th v-if="prefs.columns.created" :aria-sort="ariaSort('created')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('created')">
+                Created <span class="ux-sort-ind">{{ sortIndicator('created') }}</span>
+              </button>
+            </th>
+            <th v-if="prefs.columns.health" :aria-sort="ariaSort('health')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('health')">
+                {{ t('containers.health') }} <span class="ux-sort-ind">{{ sortIndicator('health') }}</span>
+              </button>
+            </th>
+            <th v-if="prefs.columns.ports">{{ t('containers.ports') }}</th>
+            <th v-if="prefs.columns.ip" :aria-sort="ariaSort('ip')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('ip')">
+                {{ t('containers.ip') }} <span class="ux-sort-ind">{{ sortIndicator('ip') }}</span>
+              </button>
+            </th>
+            <th :aria-sort="ariaSort('status')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('status')">
+                Status <span class="ux-sort-ind">{{ sortIndicator('status') }}</span>
+              </button>
+            </th>
+            <th :aria-sort="ariaSort('state')">
+              <button type="button" class="ux-sort-btn" @click="toggleSort('state')">
+                State <span class="ux-sort-ind">{{ sortIndicator('state') }}</span>
+              </button>
+            </th>
+            <th class="text-right">Actions</th>
           </tr>
         </thead>
         <tbody v-if="loading">
@@ -23,222 +162,234 @@
           </tr>
         </tbody>
         <tbody v-else-if="displayContainers.length > 0">
-          <tr
-            v-for="c in displayContainers"
-            :key="`${c.node_id || sharedState.localNodeId || 'local'}:${c.id}`"
-            class="container-row"
-            :class="{
-              'is-running': c.state === 'running',
-              'is-platform': c.is_platform,
-            }"
-          >
-            <td data-label="Container">
-              <div
-                class="name-cell clickable"
-                @click="openContainer(c)"
-              >
-                <div class="container-avatar" :class="c.state === 'running' ? 'running' : 'stopped'">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
-                  </svg>
-                </div>
-                <div class="name-main">
-                  <span class="container-title">
-                    {{ c.name }}
-                    <span v-if="c.is_platform" class="platform-badge">⚡ PLATFORM</span>
-                  </span>
-                  <span class="container-id">{{ c.id.substring(0, 12) }}</span>
-                  <div
-                    v-if="showInlineStats && c.state === 'running' && !c.is_remote"
-                    class="inline-stats"
-                  >
-                    <span class="stat-chip live">
-                      CPU {{ c.cpu?.toFixed(1) ?? "0.0" }}%
-                    </span>
-                    <span class="stat-chip live">
-                      {{ formatBytes(c.memory) }}
-                    </span>
-                  </div>
-                  <span v-else-if="showInlineStats && c.is_remote" class="remote-summary">Summary only</span>
-                </div>
-              </div>
-            </td>
-            <td v-if="isHubMode" data-label="Node">
-              <span :class="['node-badge', { remote: c.is_remote }]">
-                {{ c.node_id || sharedState.localNodeId || "local" }}
-              </span>
-            </td>
-            <td data-label="Image">
-              <div class="image-cell">
-                <span class="image-name">{{ c.image.split(":")[0] }}</span>
-                <span class="image-tag">{{ c.image.split(":")[1] || "latest" }}</span>
-                <div v-if="rowUpdateBadge(c).visible" class="update-row-meta" @click.stop>
-                  <span :class="['update-badge', rowUpdateBadge(c).tone]">
-                    {{ rowUpdateBadge(c).label }}
-                  </span>
-                  <a
-                    v-if="rowUpdateBadge(c).releaseNotesUrl"
-                    :href="rowUpdateBadge(c).releaseNotesUrl"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="update-notes-link"
-                  >
-                    Notes ↗
-                  </a>
-                  <button
-                    v-if="!c.is_platform && c.capabilities?.actions !== false && userCanStart(sharedState.currentUser)"
-                    type="button"
-                    class="update-apply-btn"
-                    @click="openUpdateModal(c)"
-                  >
-                    Update
-                  </button>
-                </div>
-              </div>
-            </td>
-            <td data-label="Created">
-              <span class="date-label">{{ formatDate(c.created) }}</span>
-            </td>
-            <td data-label="Status">
-              <span
-                :class="[
-                  'uptime-label',
-                  c.state === 'running' ? 'is-running' : 'is-stopped',
-                ]"
-              >
-                {{ c.status }}
-              </span>
-            </td>
-            <td data-label="State">
-              <div
-                :class="[
-                  'status-pill',
-                  c.state === 'running' ? 'is-running' : 'is-stopped',
-                ]"
-              >
-                <span class="pulse-dot"></span>
-                {{ c.state.toUpperCase() }}
-              </div>
-            </td>
-            <td class="text-right" data-label="Actions" v-if="!embedded">
-              <div class="action-group justify-end" @click.stop>
-                <span v-if="c.capabilities?.actions === false" class="remote-limited" data-tooltip="Remote operations are not available yet">Summary only</span>
-                <div class="action-cluster primary-actions">
-                  <button
-                    v-if="c.capabilities?.actions !== false && userCanStart(sharedState.currentUser) && c.state !== 'running'"
-                    @click="triggerConfirm(c.id, 'start')"
-                    class="icon-btn start"
-                    data-tooltip="Start"
-                  >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="16"
-                    height="16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"
-                  >
-                    <polygon points="5 3 19 12 5 21 5 3"></polygon>
-                  </svg>
-                </button>
+          <template v-for="group in groupedRows" :key="group.stack">
+            <tr v-if="prefs.groupByStack" class="ux-group-row">
+              <td :colspan="columnCount">
                 <button
-                  v-if="c.capabilities?.actions !== false && !c.is_platform && userCanStop(sharedState.currentUser) && c.state === 'running'"
-                  @click="triggerConfirm(c.id, 'stop')"
-                  class="icon-btn stop"
-                  data-tooltip="Stop"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="16"
-                    height="16"
-                    fill="currentColor"
-                    stroke="currentColor"
-                    stroke-width="3"
-                  >
-                    <rect x="6" y="6" width="12" height="12"></rect>
-                  </svg>
-                </button>
-                <button
-                  v-if="c.capabilities?.actions !== false && userCanRestart(sharedState.currentUser)"
-                  @click="triggerConfirm(c.id, 'restart')"
-                  class="icon-btn restart"
-                  data-tooltip="Restart"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="16"
-                    height="16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"
-                  >
-                    <path d="M23 4v6h-6"></path>
-                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-                  </svg>
-                </button>
-                </div>
-                <div class="action-cluster secondary-actions">
-                <button
-                  v-if="c.capabilities?.shell !== false && !c.is_platform && userCanShell(sharedState.currentUser) && c.state === 'running'"
-                  @click="goToShell(c.id)"
-                  class="icon-btn shell"
                   type="button"
-                  aria-label="Open container shell"
-                  data-tooltip="Open shell"
+                  class="ux-group-toggle"
+                  :aria-expanded="!collapsedStacks.has(group.stack)"
+                  @click="toggleStackCollapse(group.stack)"
                 >
-                  <AppIcon name="terminal" :size="16" :stroke-width="2.25" />
+                  <span class="ux-group-chevron">{{ collapsedStacks.has(group.stack) ? '▸' : '▾' }}</span>
+                  <span class="ux-group-name">{{ group.stack }}</span>
+                  <span class="ux-group-count">{{ group.containers.length }}</span>
                 </button>
-                <button
-                  v-if="c.capabilities?.logs !== false"
-                  @click="goToLogs(c.id)"
-                  class="icon-btn logs"
-                  data-tooltip="View logs"
+              </td>
+            </tr>
+            <tr
+              v-for="c in group.containers"
+              v-show="!prefs.groupByStack || !collapsedStacks.has(group.stack)"
+              :key="rowKey(c)"
+              class="container-row"
+              :class="{
+                'is-running': c.state === 'running',
+                'is-platform': c.is_platform,
+                'is-selected': selectedKeys.has(rowKey(c)),
+              }"
+            >
+              <td class="ux-select-col" data-label="Select" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="selectedKeys.has(rowKey(c))"
+                  :aria-label="`Select container ${c.name}`"
+                  @change="toggleRowSelect(c)"
+                />
+              </td>
+              <td data-label="Container">
+                <div
+                  class="name-cell clickable"
+                  role="button"
+                  tabindex="0"
+                  @click="openContainer(c)"
+                  @keydown.enter="openContainer(c)"
+                  @keydown.space.prevent="openContainer(c)"
                 >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="16"
-                    height="16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <polyline points="4 17 10 11 4 5"></polyline>
-                    <line x1="12" y1="19" x2="20" y2="19"></line>
-                  </svg>
-                </button>
-                <button
-                  v-if="c.capabilities?.actions !== false && !c.is_platform && userCanDelete(sharedState.currentUser)"
-                  @click="triggerConfirm(c.id, 'remove')"
-                  class="icon-btn delete"
-                  data-tooltip="Delete"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="16"
-                    height="16"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"
-                  >
-                    <polyline points="3 6 5 6 21 6"></polyline>
-                    <path
-                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
-                    ></path>
-                  </svg>
-                </button>
+                  <div class="container-avatar" :class="c.state === 'running' ? 'running' : 'stopped'">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+                    </svg>
+                  </div>
+                  <div class="name-main">
+                    <span class="container-title">
+                      {{ c.name }}
+                      <span v-if="c.is_platform" class="platform-badge">⚡ PLATFORM</span>
+                    </span>
+                    <span class="container-id">{{ c.id.substring(0, 12) }}</span>
+                    <div
+                      v-if="showInlineStats && c.state === 'running' && !c.is_remote"
+                      class="inline-stats"
+                    >
+                      <span class="stat-chip live">
+                        CPU {{ c.cpu?.toFixed(1) ?? "0.0" }}%
+                      </span>
+                      <span class="stat-chip live">
+                        {{ formatBytes(c.memory) }}
+                      </span>
+                    </div>
+                    <span v-else-if="showInlineStats && c.is_remote" class="remote-summary">Summary only</span>
+                  </div>
                 </div>
-              </div>
-            </td>
-          </tr>
+              </td>
+              <td v-if="isHubMode" data-label="Node">
+                <span :class="['node-badge', { remote: c.is_remote }]">
+                  {{ c.node_id || sharedState.localNodeId || "local" }}
+                </span>
+              </td>
+              <td data-label="Image">
+                <div class="image-cell">
+                  <span class="image-name">{{ c.image.split(":")[0] }}</span>
+                  <span class="image-tag">{{ c.image.split(":")[1] || "latest" }}</span>
+                  <div v-if="rowUpdateBadge(c).visible" class="update-row-meta" @click.stop>
+                    <span :class="['update-badge', rowUpdateBadge(c).tone]">
+                      {{ rowUpdateBadge(c).label }}
+                    </span>
+                    <a
+                      v-if="rowUpdateBadge(c).releaseNotesUrl"
+                      :href="rowUpdateBadge(c).releaseNotesUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="update-notes-link"
+                    >
+                      Notes ↗
+                    </a>
+                    <button
+                      v-if="!c.is_platform && c.capabilities?.actions !== false && userCanStart(sharedState.currentUser)"
+                      type="button"
+                      class="update-apply-btn"
+                      @click="openUpdateModal(c)"
+                    >
+                      Update
+                    </button>
+                  </div>
+                </div>
+              </td>
+              <td v-if="prefs.columns.created" data-label="Created">
+                <span class="date-label">{{ formatDate(c.created) }}</span>
+              </td>
+              <td v-if="prefs.columns.health" data-label="Health">
+                <span :class="['ux-health-badge', extractHealthStatus(c).tone]">
+                  {{ extractHealthStatus(c).label }}
+                </span>
+              </td>
+              <td v-if="prefs.columns.ports" data-label="Ports">
+                <span class="ux-mono-cell">{{ extractPortsSummary(c) }}</span>
+              </td>
+              <td v-if="prefs.columns.ip" data-label="IP">
+                <span class="ux-mono-cell">{{ extractIPAddress(c) }}</span>
+              </td>
+              <td data-label="Status">
+                <span
+                  :class="[
+                    'uptime-label',
+                    c.state === 'running' ? 'is-running' : 'is-stopped',
+                  ]"
+                >
+                  {{ c.status }}
+                </span>
+              </td>
+              <td data-label="State">
+                <div
+                  :class="[
+                    'status-pill',
+                    c.state === 'running' ? 'is-running' : 'is-stopped',
+                  ]"
+                >
+                  <span class="pulse-dot" aria-hidden="true"></span>
+                  {{ c.state.toUpperCase() }}
+                </div>
+              </td>
+              <td class="text-right" data-label="Actions">
+                <div class="action-group justify-end" @click.stop>
+                  <span v-if="c.capabilities?.actions === false" class="remote-limited" data-tooltip="Remote operations are not available yet">Summary only</span>
+                  <div class="action-cluster primary-actions">
+                    <button
+                      v-if="c.capabilities?.actions !== false && userCanStart(sharedState.currentUser) && c.state !== 'running'"
+                      type="button"
+                      @click="triggerConfirm(c.id, 'start')"
+                      class="icon-btn start"
+                      :aria-label="`Start ${c.name}`"
+                      data-tooltip="Start"
+                    >
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                        <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                      </svg>
+                    </button>
+                    <button
+                      v-if="c.capabilities?.actions !== false && !c.is_platform && userCanStop(sharedState.currentUser) && c.state === 'running'"
+                      type="button"
+                      @click="triggerConfirm(c.id, 'stop')"
+                      class="icon-btn stop"
+                      :aria-label="`Stop ${c.name}`"
+                      data-tooltip="Stop"
+                    >
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                        <rect x="6" y="6" width="12" height="12"></rect>
+                      </svg>
+                    </button>
+                    <button
+                      v-if="c.capabilities?.actions !== false && userCanRestart(sharedState.currentUser)"
+                      type="button"
+                      @click="triggerConfirm(c.id, 'restart')"
+                      class="icon-btn restart"
+                      :aria-label="`Restart ${c.name}`"
+                      data-tooltip="Restart"
+                    >
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                        <path d="M23 4v6h-6"></path>
+                        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="action-cluster secondary-actions">
+                    <button
+                      v-if="c.capabilities?.shell !== false && !c.is_platform && userCanShell(sharedState.currentUser) && c.state === 'running'"
+                      @click="goToShell(c.id)"
+                      class="icon-btn shell"
+                      type="button"
+                      :aria-label="`Open shell for ${c.name}`"
+                      data-tooltip="Open shell"
+                    >
+                      <AppIcon name="terminal" :size="16" :stroke-width="2.25" />
+                    </button>
+                    <button
+                      v-if="c.capabilities?.logs !== false"
+                      type="button"
+                      @click="goToLogs(c.id)"
+                      class="icon-btn logs"
+                      :aria-label="`View logs for ${c.name}`"
+                      data-tooltip="View logs"
+                    >
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 17 10 11 4 5"></polyline>
+                        <line x1="12" y1="19" x2="20" y2="19"></line>
+                      </svg>
+                    </button>
+                    <button
+                      v-if="c.capabilities?.actions !== false && !c.is_platform && userCanDelete(sharedState.currentUser)"
+                      type="button"
+                      @click="triggerConfirm(c.id, 'remove')"
+                      class="icon-btn delete"
+                      :aria-label="`Remove ${c.name}`"
+                      data-tooltip="Delete"
+                    >
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                        <polyline points="3 6 5 6 21 6"></polyline>
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </template>
         </tbody>
         <tbody v-else>
           <tr>
             <td :colspan="columnCount">
               <div class="empty-state-wrapper">
                 <div class="empty-state-content">
-                  <div class="empty-icon-box">
+                  <div class="empty-icon-box" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                       <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
                       <line x1="8" y1="21" x2="16" y2="21"></line>
@@ -246,9 +397,7 @@
                     </svg>
                   </div>
                   <h4 class="empty-title">{{ emptyTitle }}</h4>
-                  <p class="empty-text">
-                    {{ emptyMessage }}
-                  </p>
+                  <p class="empty-text">{{ emptyMessage }}</p>
                 </div>
               </div>
             </td>
@@ -263,9 +412,9 @@
     <!-- Unified Action Confirmation Modal -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showConfirm" class="modal-overlay">
-          <div class="modal-content shadow-2xl">
-            <div :class="['modal-icon', actionClass]">
+        <div v-if="showConfirm" class="modal-overlay" role="presentation" @click.self="showConfirm = false">
+          <div class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="ctr-confirm-title">
+            <div :class="['modal-icon', actionClass]" aria-hidden="true">
               <svg v-if="pendingAction === 'start'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
               <svg v-else-if="pendingAction === 'stop'" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.5"><rect x="6" y="6" width="12" height="12"></rect></svg>
               <svg v-else-if="pendingAction === 'restart'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M23 4v6h-6"></path><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
@@ -275,13 +424,13 @@
               </svg>
             </div>
             <div class="modal-text-center">
-              <h3>Confirm Operation</h3>
+              <h3 id="ctr-confirm-title">Confirm Operation</h3>
               <p>Are you sure you want to <strong>{{ pendingAction }}</strong> this container? This may affect active services.</p>
             </div>
             <div class="modal-divider"></div>
             <div class="modal-actions">
-              <button @click="showConfirm = false" class="modal-btn cancel">Cancel</button>
-              <button @click="executeAction" :class="['modal-btn confirm', actionClass]">Confirm {{ pendingAction }}</button>
+              <button type="button" @click="showConfirm = false" class="modal-btn cancel">Cancel</button>
+              <button type="button" @click="executeAction" :class="['modal-btn confirm', actionClass]">Confirm {{ pendingAction }}</button>
             </div>
           </div>
         </div>
@@ -291,7 +440,7 @@
     <!-- Global Action Loader -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="isActionLoading" class="modal-overlay" style="z-index: 9999; background: rgba(0,0,0,0.6);">
+        <div v-if="isActionLoading || bulkRunning" class="modal-overlay" role="status" aria-live="polite" style="z-index: 9999; background: rgba(0,0,0,0.6);">
           <div class="loader-content" style="display: flex; flex-direction: column; align-items: center; gap: 1rem;">
             <div class="spinner" style="width: 48px; height: 48px; border: 4px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite;"></div>
             <h3 style="color: white; margin: 0;">Processing Action...</h3>
@@ -303,9 +452,9 @@
     <!-- Dry-Run Update Confirm Modal -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="updateModal.open" class="modal-overlay" @click.self="updateModal.open = false">
-          <div class="modal-content shadow-2xl" style="max-width: 520px; text-align: left;">
-            <h3 style="margin: 0 0 0.4rem;">Confirm Image Update: {{ updateModal.container?.name }}</h3>
+        <div v-if="updateModal.open" class="modal-overlay" role="presentation" @click.self="updateModal.open = false">
+          <div class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="ctr-update-title" style="max-width: 520px; text-align: left;">
+            <h3 id="ctr-update-title" style="margin: 0 0 0.4rem;">Confirm Image Update: {{ updateModal.container?.name }}</h3>
             <p class="update-modal-sub">{{ updateModal.container?.image }}</p>
             <div v-if="updateModal.loading" class="update-modal-box">Running dry-run preflight check…</div>
             <template v-else>
@@ -346,16 +495,25 @@
 </template>
 
 <script setup>
-// Reusable sortable/searchable/filterable container list table, shared by
-// the Dashboard and Containers views. All data and actions (start/stop/
-// restart/remove/logs/shell) come from the shared useContainers() composable
-// — this component only applies its own search/state-filter narrowing on top.
-import { computed, reactive } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { useContainers } from '../composables/useContainers';
 import AppIcon from './AppIcon.vue';
 import { sharedState, showToast, userCanStart, userCanStop, userCanRestart, userCanDelete, userCanShell } from '../utils/sharedState';
 import { api } from '../features/_shared/api.js';
 import { updateBadgeMeta } from '../features/updates/updates.js';
+import { useConfirm } from './ui/useConfirm.js';
+import { t } from '../i18n/index.js';
+import {
+  containerKey,
+  extractHealthStatus,
+  extractIPAddress,
+  extractPortsSummary,
+  groupContainersByStack,
+  loadTablePrefs,
+  planBulkAction,
+  saveTablePrefs,
+  sortContainers,
+} from '../features/ux/containerTableHelpers.js';
 
 const emit = defineEmits(['updated']);
 
@@ -384,6 +542,10 @@ const props = defineProps({
     type: Object,
     default: () => ({}),
   },
+  prefsKey: {
+    type: String,
+    default: 'lh.ux.containerTable.v1',
+  },
 });
 
 const {
@@ -392,6 +554,55 @@ const {
   goToLogs, goToShell, goToDetail, triggerConfirm, executeAction, fetchContainers,
   formatBytes, formatDate,
 } = useContainers();
+
+const { confirm } = useConfirm();
+
+const storage = typeof window !== 'undefined' ? window.localStorage : null;
+const prefs = reactive(loadTablePrefs(storage, props.prefsKey));
+const columnsMenuOpen = ref(false);
+const collapsedStacks = ref(new Set());
+const selectedKeys = ref(new Set());
+const bulkRunning = ref(false);
+
+watch(
+  prefs,
+  (next) => {
+    saveTablePrefs(storage, props.prefsKey, next);
+  },
+  { deep: true },
+);
+
+const rowKey = (c) => containerKey(c, sharedState.localNodeId);
+
+const toggleSort = (key) => {
+  if (prefs.sortKey === key) {
+    prefs.sortDir = prefs.sortDir === 'asc' ? 'desc' : 'asc';
+  } else {
+    prefs.sortKey = key;
+    prefs.sortDir = 'asc';
+  }
+};
+
+const ariaSort = (key) => {
+  if (prefs.sortKey !== key) return 'none';
+  return prefs.sortDir === 'asc' ? 'ascending' : 'descending';
+};
+
+const sortIndicator = (key) => {
+  if (prefs.sortKey !== key) return '↕';
+  return prefs.sortDir === 'asc' ? '↑' : '↓';
+};
+
+const toggleGroupByStack = () => {
+  prefs.groupByStack = !prefs.groupByStack;
+};
+
+const toggleStackCollapse = (stack) => {
+  const next = new Set(collapsedStacks.value);
+  if (next.has(stack)) next.delete(stack);
+  else next.add(stack);
+  collapsedStacks.value = next;
+};
 
 const rowUpdate = (c) => {
   const shortId = c.id ? c.id.substring(0, 12) : '';
@@ -471,9 +682,6 @@ const confirmRowUpdate = async (force) => {
   }
 };
 
-// displayContainers applies this table instance's own search query and
-// running/stopped filter on top of the shared container list, with the
-// LightHouse platform container always pinned first.
 const displayContainers = computed(() => {
   let list = containers.value || [];
   if (props.nodeFilter !== 'all') {
@@ -481,9 +689,10 @@ const displayContainers = computed(() => {
   }
   if (props.searchQuery) {
     const q = props.searchQuery.toLowerCase();
-    list = list.filter(c => 
-      c.name.toLowerCase().includes(q) || 
-      c.image.toLowerCase().includes(q)
+    list = list.filter((c) =>
+      c.name.toLowerCase().includes(q) ||
+      c.image.toLowerCase().includes(q) ||
+      extractIPAddress(c).toLowerCase().includes(q),
     );
   }
   if (props.stateFilter === 'running') {
@@ -491,16 +700,135 @@ const displayContainers = computed(() => {
   } else if (props.stateFilter === 'stopped') {
     list = list.filter((c) => c.state !== 'running');
   }
-  
-  return [...list].sort((a, b) => {
-    if (a.is_platform && !b.is_platform) return -1;
-    if (!a.is_platform && b.is_platform) return 1;
-    return a.name.localeCompare(b.name);
-  });
+
+  return sortContainers(list, prefs.sortKey, prefs.sortDir);
 });
 
+const groupedRows = computed(() => {
+  if (!prefs.groupByStack) {
+    return [{ stack: '__all__', isStandalone: false, containers: displayContainers.value }];
+  }
+  return groupContainersByStack(displayContainers.value, t('containers.standaloneGroup'));
+});
+
+const allVisibleSelected = computed(() => {
+  if (!displayContainers.value.length) return false;
+  return displayContainers.value.every((c) => selectedKeys.value.has(rowKey(c)));
+});
+
+const someVisibleSelected = computed(() => {
+  if (!displayContainers.value.length) return false;
+  const count = displayContainers.value.filter((c) => selectedKeys.value.has(rowKey(c))).length;
+  return count > 0 && count < displayContainers.value.length;
+});
+
+const toggleSelectAll = () => {
+  const next = new Set(selectedKeys.value);
+  if (allVisibleSelected.value) {
+    for (const c of displayContainers.value) next.delete(rowKey(c));
+  } else {
+    for (const c of displayContainers.value) next.add(rowKey(c));
+  }
+  selectedKeys.value = next;
+};
+
+const toggleRowSelect = (c) => {
+  const k = rowKey(c);
+  const next = new Set(selectedKeys.value);
+  if (next.has(k)) next.delete(k);
+  else next.add(k);
+  selectedKeys.value = next;
+};
+
+const clearSelection = () => {
+  selectedKeys.value = new Set();
+};
+
+const runBulkOperation = async (action) => {
+  const selected = displayContainers.value.filter((c) => selectedKeys.value.has(rowKey(c)));
+  const plan = planBulkAction(selected, action, {
+    canStart: userCanStart(sharedState.currentUser),
+    canStop: userCanStop(sharedState.currentUser),
+    canRestart: userCanRestart(sharedState.currentUser),
+    canDelete: userCanDelete(sharedState.currentUser),
+  });
+
+  if (plan.eligible.length === 0) {
+    showToast('No eligible containers', `None of the selected containers can run "${action}".`, 'warning');
+    return;
+  }
+
+  bulkRunning.value = true;
+  const dryRunLines = [];
+  try {
+    for (const c of plan.eligible) {
+      const params = { container: c.name };
+      if (action === 'remove') params.force = 'true';
+      const res = await api(`/api/operations/container.${action}/run`, {
+        method: 'POST',
+        body: { params, dry_run: true },
+      });
+      const summary = res.data?.plan || res.data?.run?.message || `${action} ${c.name}`;
+      dryRunLines.push(summary);
+    }
+  } finally {
+    bulkRunning.value = false;
+  }
+
+  if (plan.skipped.length > 0) {
+    dryRunLines.push(`Skipped ${plan.skipped.length} container(s) (ineligible or protected).`);
+  }
+
+  const confirmed = await confirm({
+    title: t('containers.bulkDryRunTitle', { action: action.toUpperCase() }),
+    message: `Run "${action}" on ${plan.eligible.length} container(s) via the audited operations pipeline?`,
+    details: dryRunLines,
+    confirmText: `Confirm ${action}`,
+    variant: action === 'remove' ? 'danger' : action === 'stop' ? 'warning' : 'default',
+    requireTyped: action === 'remove' ? t('containers.bulkRemoveTyped') : '',
+  });
+
+  if (!confirmed) return;
+
+  bulkRunning.value = true;
+  let succeeded = 0;
+  let failed = 0;
+  try {
+    for (const c of plan.eligible) {
+      const params = { container: c.name };
+      if (action === 'remove') params.force = 'true';
+      const res = await api(`/api/operations/container.${action}/run`, {
+        method: 'POST',
+        body: { params, dry_run: false },
+      });
+      if (res.ok) succeeded++;
+      else failed++;
+    }
+    clearSelection();
+    await fetchContainers();
+    emit('updated');
+    if (failed === 0) {
+      showToast('Bulk operation complete', `${action}: ${succeeded} succeeded.`, 'success');
+    } else {
+      showToast('Bulk operation partial', `${succeeded} succeeded, ${failed} failed.`, 'warning');
+    }
+  } finally {
+    bulkRunning.value = false;
+  }
+};
+
 const isHubMode = computed(() => sharedState.deploymentMode === 'hub');
-const columnCount = computed(() => 5 + (isHubMode.value ? 1 : 0) + (props.embedded ? 0 : 1));
+const columnCount = computed(() => {
+  let count = 5; // select, container, image, status, state, actions -> 6 base!
+  count += 1; // actions always shown now
+  if (isHubMode.value) count += 1;
+  if (prefs.columns.created) count += 1;
+  if (prefs.columns.health) count += 1;
+  if (prefs.columns.ports) count += 1;
+  if (prefs.columns.ip) count += 1;
+  return count;
+});
+
 const emptyTitle = computed(() => props.stateFilter === 'stopped' && !props.searchQuery ? 'No anomalies' : 'No containers found');
 const emptyMessage = computed(() => props.stateFilter === 'stopped' && !props.searchQuery
   ? 'All visible workloads are currently running.'
@@ -552,6 +880,186 @@ const openContainer = (container) => {
 </style>
 
 <style scoped>
+.ux-table-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.65rem;
+}
+
+.ux-bulk-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.45rem 0.8rem;
+  border-radius: var(--radius-md);
+  background: rgba(var(--accent-rgb), 0.12);
+  border: 1px solid rgba(var(--accent-rgb), 0.35);
+}
+
+.ux-bulk-count {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--accent);
+}
+
+.ux-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.ux-bulk-btn {
+  padding: 0.3rem 0.65rem;
+  border-radius: 7px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.ux-bulk-btn.start:hover { color: var(--success); border-color: rgba(var(--success-rgb), 0.45); }
+.ux-bulk-btn.stop:hover { color: var(--warning); border-color: rgba(var(--warning-rgb), 0.45); }
+.ux-bulk-btn.restart:hover { color: var(--accent); border-color: rgba(var(--accent-rgb), 0.45); }
+.ux-bulk-btn.delete:hover { color: var(--error); border-color: rgba(var(--error-rgb), 0.45); }
+
+.ux-view-toggles {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+.ux-toggle-chip {
+  padding: 0.35rem 0.7rem;
+  border-radius: 8px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.ux-toggle-chip.active {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.45);
+  color: var(--accent);
+}
+
+.ux-col-menu-wrap {
+  position: relative;
+}
+
+.ux-col-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 160px;
+  padding: 0.45rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.25);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.ux-col-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.ux-col-option:hover {
+  background: var(--bg-subtle);
+}
+
+.ux-select-col {
+  width: 36px;
+  text-align: center;
+}
+
+.ux-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+
+.ux-sort-ind {
+  font-size: 0.7rem;
+  opacity: 0.7;
+}
+
+.ux-group-row td {
+  background: var(--bg-subtle);
+  padding: 0.45rem 0.85rem;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.ux-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: transparent;
+  border: none;
+  color: var(--text-main);
+  font-size: 0.8rem;
+  font-weight: 800;
+  cursor: pointer;
+  padding: 0.15rem 0.25rem;
+}
+
+.ux-group-count {
+  font-size: 0.68rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.ux-health-badge {
+  display: inline-flex;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+}
+.ux-health-badge.success { color: var(--success); border-color: rgba(var(--success-rgb), 0.35); background: rgba(var(--success-rgb), 0.1); }
+.ux-health-badge.error { color: var(--error); border-color: rgba(var(--error-rgb), 0.35); background: rgba(var(--error-rgb), 0.1); }
+.ux-health-badge.warning { color: var(--warning); border-color: rgba(var(--warning-rgb), 0.35); background: rgba(var(--warning-rgb), 0.1); }
+.ux-health-badge.muted { color: var(--text-mute); background: var(--bg-subtle); }
+
+.ux-mono-cell {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-dim);
+}
+
 .premium-table-container.embedded {
   background: transparent;
   border: none;
@@ -561,6 +1069,10 @@ const openContainer = (container) => {
 
 .containers-table tr.container-row {
   transition: background 0.2s ease;
+}
+
+.containers-table tr.container-row.is-selected td {
+  background: rgba(var(--accent-rgb), 0.06);
 }
 
 .containers-table tr.container-row td:first-child {

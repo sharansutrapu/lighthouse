@@ -1,0 +1,69 @@
+{
+  "common": {
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "close": "Close",
+    "save": "Save",
+    "delete": "Delete",
+    "refresh": "Refresh",
+    "search": "Search",
+    "loading": "Loading...",
+    "none": "None"
+  },
+  "confirm": {
+    "typeToConfirm": "Type \"{value}\" to confirm",
+    "mismatch": "Confirmation text does not match."
+  },
+  "palette": {
+    "placeholder": "Type a command or search pages, containers...",
+    "noResults": "No matching commands, pages, or containers.",
+    "recent": "Recent",
+    "pages": "Pages",
+    "containers": "Containers",
+    "commands": "Commands",
+    "shortcutHint": "Ctrl+K",
+    "openLabel": "Open command palette"
+  },
+  "containers": {
+    "selectedCount": "{count} selected",
+    "bulkStart": "Start",
+    "bulkStop": "Stop",
+    "bulkRestart": "Restart",
+    "bulkRemove": "Remove",
+    "clearSelection": "Clear",
+    "groupByStack": "Group by stack",
+    "columns": "Columns",
+    "health": "Health",
+    "ports": "Ports",
+    "ip": "IP Address",
+    "standaloneGroup": "Standalone",
+    "bulkDryRunTitle": "Confirm Bulk {action}",
+    "bulkRemoveTyped": "DELETE"
+  },
+  "files": {
+    "truncatedWarning": "File exceeds 2 MiB preview cap ({size}). Editing is disabled to prevent data loss.",
+    "loadFailedWarning": "File could not be loaded. Editing is disabled.",
+    "binaryWarning": "Binary file detected. Download the file instead of editing in-browser.",
+    "maxEditCap": "Browser edit cap: 2 MiB",
+    "downloading": "Downloading..."
+  },
+  "users": {
+    "searchPlaceholder": "Search users by name...",
+    "pageInfo": "Page {page} of {pages} ({total} users)",
+    "prev": "Previous",
+    "next": "Next",
+    "resetPasswordHint": "Password takes effect immediately and revokes all active sessions for this user.",
+    "createRightsNote": "Action rights are initialized from the selected Role Template. You can customize individual rights after creation."
+  },
+  "stacks": {
+    "unsavedChanges": "Unsaved changes",
+    "saveAndDeploy": "Save & Deploy",
+    "validate": "Validate",
+    "validating": "Validating...",
+    "validationPassed": "Compose file is valid.",
+    "validationFailed": "Validation failed",
+    "deleteAlsoDown": "Also take down running containers and volumes (?down=true)",
+    "servicesTitle": "Services",
+    "noServices": "No running containers for this stack."
+  }
+}
