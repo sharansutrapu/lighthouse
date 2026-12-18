@@ -58,9 +58,39 @@
             placeholder="Search..."
             class="search-input"
           />
+          <button type="button" class="search-flag-btn" :class="{ active: searchRegex }" @click="searchRegex = !searchRegex" title="Regex">.*</button>
+          <button type="button" class="search-flag-btn" :class="{ active: searchCase }" @click="searchCase = !searchCase" title="Match Case">Aa</button>
+          <button type="button" class="search-flag-btn" :class="{ active: searchWord }" @click="searchWord = !searchWord" title="Whole Word">\b</button>
+          <span v-if="logSearchQuery" class="search-count">{{ matchIndices.length ? `${activeMatchPos + 1}/${matchIndices.length}` : '0' }}</span>
+          <button v-if="matchIndices.length" type="button" class="search-flag-btn" @click="jumpMatch(-1)" title="Previous match">↑</button>
+          <button v-if="matchIndices.length" type="button" class="search-flag-btn" @click="jumpMatch(1)" title="Next match">↓</button>
         </div>
 
         <div class="action-buttons">
+          <button
+            @click="togglePause"
+            class="icon-btn"
+            :class="{ 'is-active': isPaused }"
+            :data-tooltip="isPaused ? `Resume (${pausedBuffer.length} buffered)` : 'Pause Stream'"
+          >
+            {{ isPaused ? '▶' : '⏸' }}
+          </button>
+          <button
+            @click="showTimestamps = !showTimestamps"
+            class="icon-btn"
+            :class="{ 'is-active': showTimestamps }"
+            data-tooltip="Toggle Timestamps"
+          >
+            🕒
+          </button>
+          <button
+            @click="wrapLines = !wrapLines"
+            class="icon-btn"
+            :class="{ 'is-active': wrapLines }"
+            data-tooltip="Toggle Line Wrap"
+          >
+            ↩
+          </button>
           <button
             @click="isFullScreen = !isFullScreen"
             class="icon-btn"
@@ -186,7 +216,23 @@
         </Transition>
       </Teleport>
 
-      <div ref="logContainer" class="log-content" @scroll="handleScroll">
+      <div class="log-toolbar">
+        <div class="level-chips">
+          <button
+            v-for="lvl in ['', 'error', 'warn', 'info', 'debug']"
+            :key="lvl || 'all'"
+            type="button"
+            class="level-chip"
+            :class="[lvl ? `chip-${lvl}` : 'chip-all', { active: levelFilter === lvl }]"
+            @click="levelFilter = lvl"
+          >
+            {{ lvl ? lvl.toUpperCase() : 'ALL' }}
+          </button>
+        </div>
+        <span v-if="searchCompileError" class="text-error" style="font-size: 0.72rem;">{{ searchCompileError }}</span>
+      </div>
+
+      <div ref="logContainer" :class="['log-content', { 'log-wrap': wrapLines }]" @scroll="handleScroll">
         <!-- Sentinel for IntersectionObserver -->
         <div
           ref="scrollSentinel"
@@ -222,9 +268,18 @@
           {{ container.is_remote ? "Remote stream · last 100 lines and live output" : `Beginning of history reached (${totalLogs} logs)` }}
         </div>
 
-        <div v-for="(log, i) in displayLogs" :key="logLineKey(log, i)" class="log-line">
-          <span class="line-num">{{ i + 1 }}</span>
-          <span class="line-text" v-html="formatLog(log)"></span>
+        <div
+          v-for="(log, i) in displayLogs"
+          :key="logLineKey(log, i)"
+          :id="`L${i + 1}`"
+          :class="['log-line', { 'active-match': i === currentMatchDisplayIndex }]"
+        >
+          <a :href="`#L${i + 1}`" class="line-num">{{ i + 1 }}</a>
+          <span v-if="showTimestamps && splitDockerTimestamp(log).timestamp" class="line-ts">{{ splitDockerTimestamp(log).timestamp }}</span>
+          <span class="line-text" @click="toggleJsonLine(i, log)">
+            <span v-html="formatLog(log)"></span>
+            <pre v-if="expandedJsonIndex === i && tryParseJsonLog(log)" class="json-pretty-box">{{ tryParseJsonLog(log).pretty }}</pre>
+          </span>
         </div>
         <div v-if="displayLogs.length === 0" class="log-empty">
           <p class="text-mute">{{ streamState === 'live' ? 'No log output yet.' : streamLabel }}</p>
@@ -264,6 +319,14 @@ import { showToast } from "../utils/sharedState";
 import { secureStorage } from "../utils/storage";
 import { createAuthenticatedWebSocket, splitLogChunk, reconnectDelay } from "../utils/wsAuth";
 import { apiFetch } from "../utils/apiFetch";
+import {
+  compileLogSearch,
+  detectLogLevel,
+  renderLogLineHtml,
+  splitDockerTimestamp,
+  stepMatchIndex,
+  tryParseJsonLog,
+} from "../utils/logsHelpers";
 
 const props = defineProps({
   container: Object,
@@ -275,6 +338,16 @@ const emit = defineEmits(["close", "stats"]);
 
 const logs = ref([]);
 const logSearchQuery = ref("");
+const searchRegex = ref(false);
+const searchCase = ref(false);
+const searchWord = ref(false);
+const levelFilter = ref("");
+const showTimestamps = ref(false);
+const wrapLines = ref(false);
+const isPaused = ref(false);
+const pausedBuffer = ref([]);
+const activeMatchPos = ref(-1);
+const expandedJsonIndex = ref(-1);
 const logContainer = ref(null);
 const scrollSentinel = ref(null);
 const autoScroll = ref(true);
@@ -312,52 +385,80 @@ const escapeHtml = (str) =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
+const compiledSearch = computed(() =>
+  compileLogSearch(logSearchQuery.value, {
+    regex: searchRegex.value,
+    caseSensitive: searchCase.value,
+    wholeWord: searchWord.value,
+  }),
+);
+const searchCompileError = computed(() => compiledSearch.value.error);
+
 const formatLog = (text) => {
-  // Strip Docker timestamp if present (it's always at the start)
-  let cleanText = text.replace(
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s?/,
-    "",
-  );
-
-  // SECURITY INVARIANT: escapeHtml() MUST run before any .replace() that inserts HTML tags.
-  // The $1 backreferences contain already-escaped text and are safe to wrap in <span>/<mark>.
-  let formatted = escapeHtml(cleanText.replace(/\033\[[0-9;]*m/g, ""));
-
-  if (logSearchQuery.value && logSearchQuery.value.length >= 2) {
-    const escapedQuery = escapeHtml(logSearchQuery.value);
-    const regex = new RegExp(
-      `(${escapedQuery.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&")})`,
-      "gi",
-    );
-    formatted = formatted.replace(
-      regex,
-      '<mark class="log-highlight">$1</mark>',
-    );
-  }
-
-  // Highlight status tokens after search queries so search tags cannot be split
-  formatted = formatted
-    .replace(/(ERROR|ERR|Fail|Failed)/gi, '<span class="text-error">$1</span>')
-    .replace(/(WARN|Warning)/gi, '<span class="text-warning">$1</span>')
-    .replace(/(INFO|OK|Success)/gi, '<span class="text-success">$1</span>');
-
-  return formatted;
+  const { body } = splitDockerTimestamp(text);
+  return renderLogLineHtml(body, {
+    ansi: true,
+    searchRegex: compiledSearch.value.regex,
+  });
 };
 
 const MAX_RENDERED_LOGS = 2000;
 
 const displayLogs = computed(() => {
   let source = logs.value;
-  if (logSearchQuery.value && logSearchQuery.value.length >= 2) {
-    source = logs.value.filter((l) =>
-      l.toLowerCase().includes(logSearchQuery.value.toLowerCase()),
-    );
+  if (levelFilter.value) {
+    source = source.filter((l) => detectLogLevel(l) === levelFilter.value);
+  }
+  const re = compiledSearch.value.regex;
+  if (re && logSearchQuery.value.length >= 1) {
+    source = source.filter((l) => {
+      re.lastIndex = 0;
+      return re.test(splitDockerTimestamp(l).body);
+    });
   }
   if (source.length > MAX_RENDERED_LOGS) {
     return source.slice(-MAX_RENDERED_LOGS);
   }
   return source;
 });
+
+const matchIndices = computed(() => {
+  const re = compiledSearch.value.regex;
+  if (!re || !logSearchQuery.value) return [];
+  const hits = [];
+  displayLogs.value.forEach((l, idx) => {
+    re.lastIndex = 0;
+    if (re.test(splitDockerTimestamp(l).body)) hits.push(idx);
+  });
+  return hits;
+});
+
+const currentMatchDisplayIndex = computed(() => {
+  if (activeMatchPos.value < 0 || activeMatchPos.value >= matchIndices.value.length) return -1;
+  return matchIndices.value[activeMatchPos.value];
+});
+
+const jumpMatch = (dir) => {
+  activeMatchPos.value = stepMatchIndex(activeMatchPos.value, matchIndices.value.length, dir);
+  const idx = currentMatchDisplayIndex.value;
+  if (idx >= 0 && logContainer.value) {
+    const el = logContainer.value.querySelector(`#L${idx + 1}`);
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+};
+
+const togglePause = () => {
+  isPaused.value = !isPaused.value;
+  if (!isPaused.value && pausedBuffer.value.length > 0) {
+    logs.value.push(...pausedBuffer.value);
+    pausedBuffer.value = [];
+  }
+};
+
+const toggleJsonLine = (idx, raw) => {
+  if (!tryParseJsonLog(raw)) return;
+  expandedJsonIndex.value = expandedJsonIndex.value === idx ? -1 : idx;
+};
 
 // logLineKey derives a stable v-for key for a log line without hashing the
 // full (potentially huge) string.
@@ -403,7 +504,6 @@ const fetchHistoricalLogs = async () => {
 
   const fetchId = ++historyFetchId;
   console.log("[LogViewer] Fetching history until:", until);
-  lastFetchedUntil = until;
   isLoadingHistory.value = true;
 
   try {
@@ -415,6 +515,7 @@ const fetchHistoricalLogs = async () => {
       },
     );
     if (res.ok) {
+      lastFetchedUntil = until;
       if (fetchId !== historyFetchId) return;
 
       const newLogs = await res.json();
@@ -700,6 +801,11 @@ const fetchLogCount = async () => {
 // reconnecting after 3s if the connection drops unexpectedly.
 const appendLogLines = (lines) => {
   const incoming = lines.filter((line) => line && !replayLines.has(line));
+  if (isPaused.value) {
+    pausedBuffer.value.push(...incoming.slice(-2000));
+    if (pausedBuffer.value.length > 2000) pausedBuffer.value.splice(0, pausedBuffer.value.length - 2000);
+    return;
+  }
   logs.value.push(...incoming.slice(-5000));
   if (logs.value.length > 5000) logs.value.splice(0, logs.value.length - 5000);
   if (autoScroll.value) nextTick(scrollToBottom);
@@ -1172,5 +1278,86 @@ watch(
   .log-line {
     gap: 0.5rem;
   }
+}
+
+.log-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.35);
+}
+.level-chips {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+.level-chip {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-mute);
+  cursor: pointer;
+}
+.level-chip.active {
+  border-color: var(--primary);
+  color: var(--text-main);
+  background: rgba(99, 102, 241, 0.18);
+}
+.search-flag-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-mute);
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.1rem 0.3rem;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.search-flag-btn.active {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: rgba(99, 102, 241, 0.15);
+}
+.search-count {
+  font-size: 0.68rem;
+  color: var(--text-mute);
+  padding: 0 0.25rem;
+}
+.log-content.log-wrap .line-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.line-ts {
+  color: var(--text-mute);
+  font-size: 0.72rem;
+  margin-right: 0.5rem;
+  user-select: none;
+}
+.log-line.active-match {
+  background: rgba(250, 204, 21, 0.12);
+}
+.log-highlight {
+  background: rgba(250, 204, 21, 0.35);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.text-error { color: #f87171; }
+.text-warning { color: #fbbf24; }
+.text-success { color: #34d399; }
+.json-pretty-box {
+  margin-top: 0.35rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--border);
+  font-size: 0.74rem;
+  overflow-x: auto;
 }
 </style>

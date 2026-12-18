@@ -285,30 +285,50 @@ type ImageScanResult struct {
 // repository/branch/compose-path, or inline compose YAML pasted directly,
 // optionally targeted at a remote Spoke node.
 type GitProject struct {
-	ID             int       `json:"id" gorm:"primaryKey"`
-	Name           string    `json:"name"`
-	SourceType     string    `json:"source_type"`     // "git" or "inline"
-	ComposeContent string    `json:"compose_content"` // inline YAML
-	RepoURL        string    `json:"repo_url"`
-	Branch         string    `json:"branch"`
-	ComposePath    string    `json:"compose_path"`              // Path to docker-compose.yml inside repo
-	AuthToken      string    `gorm:"serializer:vault" json:"-"` // For private repos; encrypted at rest, never serialised, see gitProjectView
-	TargetNode     string    `json:"target_node"`               // Node ID to deploy to (empty for local)
-	LastCommit     string    `json:"last_commit"`
-	Status         string    `json:"status"` // "synced", "failed", "pending"
-	CreatedAt      time.Time `gorm:"autoCreateTime" json:"created_at"`
-	UpdatedAt      time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+	ID                  int        `json:"id" gorm:"primaryKey"`
+	Name                string     `json:"name"`
+	SourceType          string     `json:"source_type"`     // "git" or "inline"
+	ComposeContent      string     `json:"compose_content"` // inline YAML
+	RepoURL             string     `json:"repo_url"`
+	Branch              string     `json:"branch"`
+	ComposePath         string     `json:"compose_path"`              // Legacy single path to docker-compose.yml inside repo
+	ComposePaths        string     `json:"compose_paths"`             // JSON array of ordered relative compose file paths
+	Profiles            string     `json:"profiles"`                  // JSON array of docker compose profiles
+	AuthType            string     `json:"auth_type"`                 // "none", "token", "ssh"
+	AuthToken           string     `gorm:"serializer:vault" json:"-"` // For private repos; encrypted at rest, never serialised, see gitProjectView
+	SSHPublicKey        string     `json:"ssh_public_key"`            // Public key for read-only deploy key (never private key)
+	PullPolicy          string     `json:"pull_policy"`               // "", "missing", "always"
+	AutoSync            bool       `json:"auto_sync"`                 // Poll/webhook auto-sync enabled
+	AutoHeal            bool       `json:"auto_heal"`                 // Auto-heal persistent drift
+	AutoHealDelayMin    int        `json:"auto_heal_delay_min"`       // Minutes drift must persist before auto-heal
+	RequireApproval     bool       `json:"require_approval"`          // Require a second user to approve new commits
+	Pinned              bool       `json:"pinned"`                    // Prevent auto-sync/webhook from advancing commit
+	PendingCommit       string     `json:"pending_commit"`            // Commit SHA awaiting approval
+	ApprovedCommit      string     `json:"approved_commit"`           // Commit SHA explicitly approved
+	OwnerID             uint       `json:"owner_id"`                  // Creator user ID
+	LastEditorID        uint       `json:"last_editor_id"`            // Last modifier user ID
+	TargetNode          string     `json:"target_node"`               // Node ID to deploy to (empty for local)
+	LastCommit          string     `json:"last_commit"`
+	Status              string     `json:"status"` // "synced", "failed", "pending", "awaiting_approval", "spoke_upgrade_required"
+	LastError           string     `gorm:"type:text" json:"last_error"`
+	LastAttemptAt       *time.Time `json:"last_attempt_at"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	NextRetryAt         *time.Time `json:"next_retry_at"`
+	AlertedFailure      bool       `json:"alerted_failure"`
+	CreatedAt           time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
 }
 
 // GitDeployment is a historical record of one GitOps sync/deploy attempt for
 // a GitProject, including the resulting docker-compose output.
 type GitDeployment struct {
-	ID        int       `json:"id" gorm:"primaryKey"`
-	ProjectID int       `json:"project_id"`
-	CommitSHA string    `json:"commit_sha"`
-	Status    string    `json:"status"` // "success", "failed"
-	Logs      string    `json:"logs"`
-	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
+	ID              int       `json:"id" gorm:"primaryKey"`
+	ProjectID       int       `json:"project_id"`
+	CommitSHA       string    `json:"commit_sha"`
+	Status          string    `json:"status"` // "success", "failed"
+	Logs            string    `json:"logs"`
+	ComposeSnapshot string    `gorm:"type:text" json:"-"` // Optional snapshot for inline rollback
+	CreatedAt       time.Time `gorm:"autoCreateTime" json:"created_at"`
 }
 
 // ApiToken is a long-lived personal access token (`lh_pat_...`). Only a

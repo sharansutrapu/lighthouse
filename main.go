@@ -9,7 +9,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -2449,260 +2448,107 @@ func handleGETImagesScans(cli *client.Client) echo.HandlerFunc {
 	}
 }
 
-// handleGETContainersIdLogsDownload streams a container's full stdout/stderr
-// history back as a downloadable `.log` attachment.
+// handleGETContainersIdLogsDownload streams a container's stdout/stderr
+// history back as a downloadable `.log` attachment (bounded by logsMaxDownloadBytes).
 func handleGETContainersIdLogsDownload(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		userClaims := claimsFromContext(c)
+		if userClaims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-
-		container, err := cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
-		if err != nil {
-			return c.NoContent(http.StatusNotFound)
-		}
-		downloadImage := ""
-		if container.Container.Config != nil {
-			downloadImage = container.Container.Config.Image
-		}
-		if inspectContainerExcluded(userClaims.IsAdmin, container.Container.Name, downloadImage) {
-			return c.NoContent(http.StatusNotFound)
-		}
-		containerName := strings.TrimPrefix(container.Container.Name, "/")
-
-		if !userClaims.IsAdmin {
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(containerName) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
+		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
+			if accessErr.Status == http.StatusForbidden {
 				return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission Denied: Download restricted for this resource."})
 			}
+			if accessErr.Status == http.StatusNotFound {
+				return c.NoContent(http.StatusNotFound)
+			}
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
 		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Timestamps: true,
-			Follow:     false,
-		}
-
-		out, err := cli.ContainerLogs(context.Background(), id, options)
-		if err != nil {
-			log.Printf("Failed to fetch container logs for %s: %v", id, err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
-		}
-		defer out.Close()
 
 		logAudit(userClaims.ID, userClaims.Username, "DOWNLOAD_LOGS", id, "Success", "Full log archive exported")
-
-		c.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename=\""+id+"_full.log\"")
-		c.Response().Header().Set(echo.HeaderContentType, "text/plain")
-		c.Response().WriteHeader(http.StatusOK)
-
-		_, err = io.Copy(c.Response().Writer, out)
-		return err
+		if err := logsHandleBoundedDownload(c, cli, id); err != nil {
+			log.Printf("Failed to fetch container logs for %s: %v", id, err)
+			if !c.Response().Committed {
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
+			}
+			return err
+		}
+		return nil
 	}
 }
 
-// handleGETContainersIdLogs returns a page of container log lines for the
-// in-app viewer: the most recent 100 lines by default, or up to 100 lines
-// before the `until` timestamp when paging further back into history.
+// handleGETContainersIdLogs returns a bounded page of container log lines for the
+// in-app viewer, supporting tail/limit and before/until/after/since cursor paging.
 func handleGETContainersIdLogs(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		userClaims := claimsFromContext(c)
+		if userClaims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		untilStr := c.QueryParam("until")
+		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		}
 
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		q, err := logsParsePageQuery(c)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 
-		container, err := cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
+		isTTY, err := logsInspectIsTTY(c.Request().Context(), cli, id)
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
 		}
-		logsImage := ""
-		if container.Container.Config != nil {
-			logsImage = container.Container.Config.Image
-		}
-		if inspectContainerExcluded(userClaims.IsAdmin, container.Container.Name, logsImage) {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
-		}
 
-		if !userClaims.IsAdmin {
-			containerName := strings.TrimPrefix(container.Container.Name, "/")
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(containerName) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-			}
-		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Timestamps: true,
-			Follow:     false,
-		}
-
-		out, err := cli.ContainerLogs(context.Background(), id, options)
+		lines, truncated, nextCursor, prevCursor, err := logsReadPage(c.Request().Context(), cli, id, isTTY, q)
 		if err != nil {
 			log.Printf("Failed to fetch container logs: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
 		}
-		defer out.Close()
 
-		var output bytes.Buffer
-		if container.Container.Config.Tty {
-			io.Copy(&output, out)
-		} else {
-			stdcopy.StdCopy(&output, &output, out)
+		if truncated {
+			c.Response().Header().Set(logsHeaderTruncated, "true")
 		}
-
-		allLines := strings.Split(output.String(), "\n")
-		var logs []string
-
-		if untilStr == "" {
-			// Initial load - just get last 100
-			for _, line := range allLines {
-				if line != "" {
-					logs = append(logs, line)
-				}
-			}
-			if len(logs) > 100 {
-				logs = logs[len(logs)-100:]
-			}
-		} else {
-			// Historical fetch - get 100 lines before 'until'
-			var untilTime time.Time
-			var parseErr error
-			// Try parsing as RFC3339Nano (Docker's default)
-			untilTime, parseErr = time.Parse(time.RFC3339Nano, untilStr)
-			if parseErr != nil {
-				// Fallback to RFC3339
-				untilTime, parseErr = time.Parse(time.RFC3339, untilStr)
-				if parseErr != nil {
-					// Fallback to Unix
-					if unix, err := strconv.ParseInt(untilStr, 10, 64); err == nil {
-						untilTime = time.Unix(unix, 0)
-						parseErr = nil
-					}
-				}
-			}
-			if parseErr != nil {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid 'until' timestamp format"})
-			}
-
-			var filtered []string
-			for _, line := range allLines {
-				if line == "" {
-					continue
-				}
-				// Extract timestamp from line
-				parts := strings.SplitN(line, " ", 2)
-				if len(parts) > 0 {
-					ts, err := time.Parse(time.RFC3339Nano, parts[0])
-					if err != nil {
-						ts, err = time.Parse(time.RFC3339, parts[0])
-					}
-
-					if err == nil {
-						// Be inclusive (!After) to ensure no logs are missed;
-						// the frontend will handle deduplication of the boundary log.
-						if !ts.After(untilTime) {
-							filtered = append(filtered, line)
-						}
-					}
-				}
-			}
-
-			if len(filtered) > 100 {
-				logs = filtered[len(filtered)-100:]
-			} else {
-				logs = filtered
-			}
+		if nextCursor != "" {
+			c.Response().Header().Set(logsHeaderNextCursor, nextCursor)
 		}
-
-		log.Printf("[API] Found %d lines for %s (until: %s)", len(logs), id, untilStr)
-		return c.JSON(http.StatusOK, logs)
+		if prevCursor != "" {
+			c.Response().Header().Set(logsHeaderPrevCursor, prevCursor)
+		}
+		return c.JSON(http.StatusOK, lines)
 	}
 }
 
 // handleGETContainersIdLogsCount returns the total number of log lines
-// currently available for a container, used by the UI to size its scrollback.
+// currently available for a container, streamed with a byte cap so huge logs
+// cannot exhaust memory.
 func handleGETContainersIdLogsCount(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
+		userClaims := claimsFromContext(c)
+		if userClaims == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
+			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		}
 
-		container, err := cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
+		isTTY, err := logsInspectIsTTY(c.Request().Context(), cli, id)
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
 		}
-		countImage := ""
-		if container.Container.Config != nil {
-			countImage = container.Container.Config.Image
-		}
-		if inspectContainerExcluded(userClaims.IsAdmin, container.Container.Name, countImage) {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
-		}
 
-		if !userClaims.IsAdmin {
-			containerName := strings.TrimPrefix(container.Container.Name, "/")
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(containerName) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-			}
-		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Follow:     false,
-		}
-
-		out, err := cli.ContainerLogs(context.Background(), id, options)
+		count, truncated, err := logsCountLines(c.Request().Context(), cli, id, isTTY)
 		if err != nil {
 			log.Printf("Failed to fetch container logs: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch logs"})
 		}
-		defer out.Close()
-
-		var output bytes.Buffer
-		if container.Container.Config.Tty {
-			io.Copy(&output, out)
-		} else {
-			stdcopy.StdCopy(&output, &output, out)
+		if truncated {
+			c.Response().Header().Set(logsHeaderTruncated, "true")
 		}
-
-		count := strings.Count(output.String(), "\n")
-		return c.JSON(http.StatusOK, map[string]int{"total": count})
+		return c.JSON(http.StatusOK, map[string]interface{}{"total": count, "truncated": truncated})
 	}
 }
 
@@ -2901,36 +2747,19 @@ func handleGETContainersIdHistory(cli *client.Client) echo.HandlerFunc {
 		from := c.QueryParam("from")
 		to := c.QueryParam("to")
 
-		var stats []db.Stat
-		query := db.GormDB.Where("container_id = ?", longID)
-
-		if LighthouseMode == "hub" {
-			query = query.Where("node_id = ? OR node_id = ''", NodeID)
-		}
-
+		var window time.Duration
 		fromTime, fromErr := time.Parse(time.RFC3339Nano, from)
 		toTime, toErr := time.Parse(time.RFC3339Nano, to)
-		if fromErr == nil && toErr == nil {
-			query = query.Where("timestamp BETWEEN ? AND ?", fromTime.UTC(), toTime.UTC())
-		} else if window, err := time.ParseDuration(duration); err == nil && window > 0 {
-			query = query.Where("timestamp >= ?", time.Now().Add(-window))
+		hasRange := fromErr == nil && toErr == nil
+		if !hasRange {
+			if w, err := time.ParseDuration(duration); err == nil && w > 0 {
+				window = w
+			}
 		}
 
-		if err := query.Order("timestamp DESC").Limit(200).Find(&stats).Error; err != nil {
+		results, err := metricsQueryContainerHistory(longID, NodeID, LighthouseMode == "hub", fromTime, toTime, hasRange, window)
+		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to query container history"})
-		}
-
-		results := make([]map[string]interface{}, 0, len(stats))
-		for _, s := range stats {
-			results = append(results, map[string]interface{}{
-				"cpu":        s.CPU,
-				"memory":     s.Memory,
-				"net_rx":     s.NetRxBytes,
-				"net_tx":     s.NetTxBytes,
-				"disk_read":  s.DiskReadBytes,
-				"disk_write": s.DiskWriteBytes,
-				"timestamp":  s.Timestamp,
-			})
 		}
 		return c.JSON(http.StatusOK, results)
 	}
@@ -2963,50 +2792,29 @@ func handleGETSystemHistory() echo.HandlerFunc {
 		daysStr := c.QueryParam("days")
 		targetNodeID := c.QueryParam("node_id")
 
-		var systemStats []db.SystemStat
-		query := db.GormDB
-
-		if LighthouseMode == "hub" {
-			if targetNodeID == "" || targetNodeID == NodeID {
-				query = query.Where("node_id = ? OR node_id = ''", NodeID)
-			} else {
-				query = query.Where("node_id = ?", targetNodeID)
-			}
-		}
-
 		fromTime, fromErr := time.Parse(time.RFC3339Nano, from)
 		toTime, toErr := time.Parse(time.RFC3339Nano, to)
-		if fromErr == nil && toErr == nil {
-			query = query.Where("timestamp BETWEEN ? AND ?", fromTime.UTC(), toTime.UTC())
-		} else {
+		hasRange := fromErr == nil && toErr == nil
+		var since time.Time
+		if !hasRange {
 			days := 30
 			if d, err := strconv.Atoi(daysStr); err == nil && d > 0 && d <= 106751 {
 				days = d
 			}
-			since := time.Now().UTC().AddDate(0, 0, -days)
+			since = time.Now().UTC().AddDate(0, 0, -days)
 			if window, err := time.ParseDuration(duration); err == nil && window > 0 {
 				since = time.Now().UTC().Add(-window)
 			}
-			query = query.Where("timestamp >= ?", since)
 		}
 
-		err := query.Order("timestamp DESC").Find(&systemStats).Error
+		isLocal := targetNodeID == "" || targetNodeID == NodeID
+		nodeFilter := NodeID
+		if !isLocal {
+			nodeFilter = targetNodeID
+		}
+		history, err := metricsQuerySystemHistory(nodeFilter, LighthouseMode == "hub", isLocal, fromTime, toTime, hasRange, since)
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to query DB"})
-		}
-
-		history := make([]map[string]interface{}, 0, len(systemStats))
-		for _, stat := range systemStats {
-			history = append(history, map[string]interface{}{
-				"node_id":    stat.NodeID,
-				"cpu":        stat.CPU,
-				"memory":     stat.Memory,
-				"net_rx":     stat.NetRxBytes,
-				"net_tx":     stat.NetTxBytes,
-				"disk_read":  stat.DiskReadBytes,
-				"disk_write": stat.DiskWriteBytes,
-				"timestamp":  stat.Timestamp,
-			})
 		}
 		return c.JSON(http.StatusOK, history)
 	}
@@ -3139,6 +2947,8 @@ func handleGETMetrics(cli *client.Client) echo.HandlerFunc {
 		b.WriteString("# HELP lighthouse_containers_running Currently running Docker containers\n")
 		b.WriteString("# TYPE lighthouse_containers_running gauge\n")
 		fmt.Fprintf(&b, "lighthouse_containers_running %d\n", running)
+
+		metricsAppendContainerPrometheus(c.Request().Context(), cli, &b)
 
 		return c.String(http.StatusOK, b.String())
 	}
@@ -4390,19 +4200,24 @@ func handlePOSTAlertsRules(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 // ones matching the caller's container-visibility patterns unless they're an admin.
 func handleGETGitopsProjects() echo.HandlerFunc {
 	return func(c echo.Context) error {
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
+
 		var projects []db.GitProject
 		if err := db.GormDB.Find(&projects).Error; err != nil {
 			log.Printf("Failed to fetch GitOps projects: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch projects"})
 		}
 
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-
 		if !userClaims.IsAdmin {
 			patterns := getAuthorizedPatterns(userClaims.ID)
 			var filtered []db.GitProject
 			for _, p := range projects {
+				if isExcludedContainer(p.Name, "") {
+					continue
+				}
 				authorized := false
 				for _, pat := range patterns {
 					if pat.MatchString(p.Name) {
@@ -4422,60 +4237,151 @@ func handleGETGitopsProjects() echo.HandlerFunc {
 }
 
 // handlePOSTGitopsProjects registers a new GitOps project (either a Git repo
-// or inline compose content), validating the repo URL/branch/compose path
+// or inline compose content), validating the repo URL/branch/compose paths
 // against injection and path-traversal before the background poller ever
 // touches them.
 func handlePOSTGitopsProjects() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
 		if !userClaims.IsAdmin && !userClaims.CanCreateDeployments {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
 		}
 
 		var req struct {
-			Name           string `json:"name"`
-			SourceType     string `json:"source_type"`
-			ComposeContent string `json:"compose_content"`
-			RepoURL        string `json:"repo_url"`
-			Branch         string `json:"branch"`
-			ComposePath    string `json:"compose_path"`
-			AuthToken      string `json:"auth_token"`
-			TargetNode     string `json:"target_node"`
+			Name             string   `json:"name"`
+			SourceType       string   `json:"source_type"`
+			ComposeContent   string   `json:"compose_content"`
+			RepoURL          string   `json:"repo_url"`
+			Branch           string   `json:"branch"`
+			ComposePath      string   `json:"compose_path"`
+			ComposePaths     []string `json:"compose_paths"`
+			Profiles         []string `json:"profiles"`
+			AuthType         string   `json:"auth_type"`
+			AuthToken        string   `json:"auth_token"`
+			PullPolicy       string   `json:"pull_policy"`
+			AutoSync         *bool    `json:"auto_sync"`
+			AutoHeal         bool     `json:"auto_heal"`
+			AutoHealDelayMin int      `json:"auto_heal_delay_min"`
+			RequireApproval  bool     `json:"require_approval"`
+			TargetNode       string   `json:"target_node"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
 		}
-		project := db.GitProject{
-			Name:           req.Name,
-			SourceType:     req.SourceType,
-			ComposeContent: req.ComposeContent,
-			RepoURL:        req.RepoURL,
-			Branch:         req.Branch,
-			ComposePath:    req.ComposePath,
-			AuthToken:      req.AuthToken,
-			TargetNode:     req.TargetNode,
+
+		authType := strings.ToLower(strings.TrimSpace(req.AuthType))
+		if authType == "" {
+			if req.AuthToken != "" {
+				authType = "token"
+			} else {
+				authType = "none"
+			}
+		}
+		if authType != "none" && authType != "token" && authType != "ssh" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid auth_type (must be none, token, or ssh)"})
 		}
 
-		if strings.HasPrefix(project.Branch, "-") || strings.ContainsAny(project.Branch, " \t\r\n") || strings.HasPrefix(project.RepoURL, "-") {
+		pullPolicy := strings.ToLower(strings.TrimSpace(req.PullPolicy))
+		if pullPolicy != "" && pullPolicy != "missing" && pullPolicy != "always" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid pull_policy (must be empty, missing, or always)"})
+		}
+
+		if strings.HasPrefix(req.Branch, "-") || strings.ContainsAny(req.Branch, " \t\r\n") || strings.HasPrefix(req.RepoURL, "-") {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid branch or repo URL"})
 		}
-		if project.SourceType != "inline" {
-			if err := gitops.ValidateRepoURL(project.RepoURL); err != nil {
+		if req.SourceType != "inline" {
+			if err := gitops.ValidateRepoURLForAuth(req.RepoURL, authType); err != nil {
 				return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 			}
 		}
-		if strings.Contains(project.ComposePath, "..") || strings.HasPrefix(project.ComposePath, "/") {
+
+		composePaths, err := gitops.ValidateComposePaths(req.ComposePaths)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		if len(composePaths) == 0 && strings.TrimSpace(req.ComposePath) != "" {
+			cleanSingle, err := gitops.ValidateComposePath(req.ComposePath)
+			if err != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			}
+			composePaths = []string{cleanSingle}
+		}
+		composePathsJSON := ""
+		primaryComposePath := req.ComposePath
+		if len(composePaths) > 0 {
+			b, _ := json.Marshal(composePaths)
+			composePathsJSON = string(b)
+			primaryComposePath = composePaths[0]
+		} else if strings.Contains(req.ComposePath, "..") || strings.HasPrefix(req.ComposePath, "/") {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid Compose path"})
 		}
 
-		project.Status = "pending"
+		profiles, err := gitops.ValidateProfiles(req.Profiles)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		profilesJSON := ""
+		if len(profiles) > 0 {
+			b, _ := json.Marshal(profiles)
+			profilesJSON = string(b)
+		}
+
+		autoSync := true
+		if req.AutoSync != nil {
+			autoSync = *req.AutoSync
+		}
+
+		project := db.GitProject{
+			Name:             req.Name,
+			SourceType:       req.SourceType,
+			ComposeContent:   req.ComposeContent,
+			RepoURL:          req.RepoURL,
+			Branch:           req.Branch,
+			ComposePath:      primaryComposePath,
+			ComposePaths:     composePathsJSON,
+			Profiles:         profilesJSON,
+			AuthType:         authType,
+			AuthToken:        req.AuthToken,
+			PullPolicy:       pullPolicy,
+			AutoSync:         autoSync,
+			AutoHeal:         req.AutoHeal,
+			AutoHealDelayMin: req.AutoHealDelayMin,
+			RequireApproval:  req.RequireApproval,
+			OwnerID:          uint(userClaims.ID),
+			LastEditorID:     uint(userClaims.ID),
+			TargetNode:       req.TargetNode,
+			Status:           "pending",
+		}
+		if authType != "token" {
+			project.AuthToken = ""
+		}
+
 		if err := db.GormDB.Create(&project).Error; err != nil {
 			log.Printf("Failed to create GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to create project"})
 		}
+
+		webhookSecret, err := generateGitOps2WebhookSecret()
+		if err == nil {
+			_ = SetFeatureSecret(fmt.Sprintf("gitops.webhook_secret.%d", project.ID), webhookSecret)
+		}
+
+		if authType == "ssh" {
+			if pub, privPEM, keyErr := gitops.GenerateDeployKeyPair(); keyErr == nil {
+				if secErr := SetFeatureSecret(fmt.Sprintf("gitops.ssh_priv.%d", project.ID), privPEM); secErr == nil {
+					project.SSHPublicKey = pub
+					db.GormDB.Model(&project).Update("ssh_public_key", pub)
+				}
+			}
+		}
+
 		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsCreate, "GitOps:"+project.Name, "Success", fmt.Sprintf("Created GitOps project %s (%s)", project.Name, project.SourceType))
-		return c.JSON(http.StatusOK, toGitProjectView(project))
+		view := toGitProjectView(project)
+		view.WebhookSecret = webhookSecret
+		return c.JSON(http.StatusOK, view)
 	}
 }
 
@@ -4483,48 +4389,29 @@ func handlePOSTGitopsProjects() echo.HandlerFunc {
 // and flips its status to "pending" so the next poller tick redeploys it.
 func handlePUTGitopsProjectsId() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanEditDeployments {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-		}
-
-		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
-		}
-		projectID, ok := parseUintParam(id)
+		userClaims, projectPtr, ok := loadAuthorizedGitOps2Project(c, true)
 		if !ok {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+			return nil
 		}
-		var project db.GitProject
-		if err := db.GormDB.First(&project, projectID).Error; err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
-		}
-
-		if !userClaims.IsAdmin {
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(project.Name) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to interact with this project resource."})
-			}
-		}
+		project := *projectPtr
 
 		var updateData struct {
-			ComposeContent string `json:"compose_content"`
-			Branch         string `json:"branch"`
-			ComposePath    string `json:"compose_path"`
-			Name           string `json:"name"`
-			RepoURL        string `json:"repo_url"`
-			AuthToken      string `json:"auth_token"`
-			ClearAuthToken bool   `json:"clear_auth_token"`
-			TargetNode     string `json:"target_node"`
+			ComposeContent   string   `json:"compose_content"`
+			Branch           string   `json:"branch"`
+			ComposePath      string   `json:"compose_path"`
+			ComposePaths     []string `json:"compose_paths"`
+			Profiles         []string `json:"profiles"`
+			Name             string   `json:"name"`
+			RepoURL          string   `json:"repo_url"`
+			AuthType         string   `json:"auth_type"`
+			AuthToken        string   `json:"auth_token"`
+			ClearAuthToken   bool     `json:"clear_auth_token"`
+			PullPolicy       *string  `json:"pull_policy"`
+			AutoSync         *bool    `json:"auto_sync"`
+			AutoHeal         *bool    `json:"auto_heal"`
+			AutoHealDelayMin *int     `json:"auto_heal_delay_min"`
+			RequireApproval  *bool    `json:"require_approval"`
+			TargetNode       string   `json:"target_node"`
 		}
 		if err := c.Bind(&updateData); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
@@ -4533,101 +4420,138 @@ func handlePUTGitopsProjectsId() echo.HandlerFunc {
 		if strings.HasPrefix(updateData.Branch, "-") || strings.ContainsAny(updateData.Branch, " \t\r\n") {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid branch"})
 		}
+
+		effectiveAuth := project.AuthType
+		if updateData.AuthType != "" {
+			effectiveAuth = strings.ToLower(strings.TrimSpace(updateData.AuthType))
+			if effectiveAuth != "none" && effectiveAuth != "token" && effectiveAuth != "ssh" {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid auth_type"})
+			}
+		}
+
 		if updateData.RepoURL != "" {
-			if err := gitops.ValidateRepoURL(updateData.RepoURL); err != nil {
+			if err := gitops.ValidateRepoURLForAuth(updateData.RepoURL, effectiveAuth); err != nil {
 				return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 			}
 		}
-		if strings.Contains(updateData.ComposePath, "..") || strings.HasPrefix(updateData.ComposePath, "/") {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid Compose path"})
+
+		composePaths, err := gitops.ValidateComposePaths(updateData.ComposePaths)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		if len(composePaths) == 0 && strings.TrimSpace(updateData.ComposePath) != "" {
+			if _, err := gitops.ValidateComposePath(updateData.ComposePath); err != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			}
+		}
+
+		profiles, err := gitops.ValidateProfiles(updateData.Profiles)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
 
 		newName := strings.TrimSpace(updateData.Name)
 		if newName == "" {
 			newName = project.Name
-		} else if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, newName) {
+		} else if !userClaims.IsAdmin && (isExcludedContainer(newName, "") || !matchesAuthorizedContainer(userClaims.ID, newName)) {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to rename this project to the target name."})
 		}
 
 		updates := map[string]interface{}{
-			"status": "pending", // Trigger a redeploy
-			"name":   newName,
+			"status":         "pending",
+			"next_retry_at":  nil,
+			"name":           newName,
+			"last_editor_id": uint(userClaims.ID),
 		}
 
 		if updateData.RepoURL != "" {
 			updates["repo_url"] = updateData.RepoURL
 		}
+		if updateData.AuthType != "" {
+			updates["auth_type"] = effectiveAuth
+			if effectiveAuth == "ssh" && project.SSHPublicKey == "" {
+				if pub, privPEM, keyErr := gitops.GenerateDeployKeyPair(); keyErr == nil {
+					if secErr := SetFeatureSecret(fmt.Sprintf("gitops.ssh_priv.%d", project.ID), privPEM); secErr == nil {
+						updates["ssh_public_key"] = pub
+					}
+				}
+			}
+		}
 		switch {
-		case project.SourceType == "inline" || updateData.ClearAuthToken:
-			// Inline projects never use a token; otherwise only an explicit
-			// request removes a stored one.
+		case project.SourceType == "inline" || updateData.ClearAuthToken || effectiveAuth == "none" || effectiveAuth == "ssh":
 			updates["auth_token"] = ""
 		case updateData.AuthToken != "":
 			updates["auth_token"] = updateData.AuthToken
 		}
+		if updateData.PullPolicy != nil {
+			pp := strings.ToLower(strings.TrimSpace(*updateData.PullPolicy))
+			if pp != "" && pp != "missing" && pp != "always" {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid pull_policy"})
+			}
+			updates["pull_policy"] = pp
+		}
+		if updateData.AutoSync != nil {
+			updates["auto_sync"] = *updateData.AutoSync
+		}
+		if updateData.AutoHeal != nil {
+			updates["auto_heal"] = *updateData.AutoHeal
+		}
+		if updateData.AutoHealDelayMin != nil {
+			updates["auto_heal_delay_min"] = *updateData.AutoHealDelayMin
+		}
+		if updateData.RequireApproval != nil {
+			updates["require_approval"] = *updateData.RequireApproval
+		}
+
 		// Always update target_node, even if empty — allows clearing it.
 		updates["target_node"] = updateData.TargetNode
 		if project.SourceType == "inline" {
 			updates["compose_content"] = updateData.ComposeContent
 		} else {
 			updates["branch"] = updateData.Branch
-			updates["compose_path"] = updateData.ComposePath
+			if len(composePaths) > 0 {
+				b, _ := json.Marshal(composePaths)
+				updates["compose_paths"] = string(b)
+				updates["compose_path"] = composePaths[0]
+			} else if updateData.ComposePath != "" {
+				updates["compose_path"] = updateData.ComposePath
+				b, _ := json.Marshal([]string{updateData.ComposePath})
+				updates["compose_paths"] = string(b)
+			}
+		}
+		if updateData.Profiles != nil {
+			b, _ := json.Marshal(profiles)
+			updates["profiles"] = string(b)
 		}
 
 		if err := db.GormDB.Model(&project).Updates(updates).Error; err != nil {
 			log.Printf("Failed to update GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to update project"})
 		}
-		projName := updateData.Name
-		if projName == "" {
-			projName = project.Name
-		}
-		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsUpdate, "GitOps:"+projName, "Success", fmt.Sprintf("Updated GitOps project %d (%s)", project.ID, projName))
+		_ = db.GormDB.First(&project, project.ID).Error
+		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsUpdate, "GitOps:"+newName, "Success", fmt.Sprintf("Updated GitOps project %d (%s)", project.ID, newName))
 		return c.JSON(http.StatusOK, toGitProjectView(project))
 	}
 }
 
 // handlePOSTGitopsProjectsIdSync manually forces an immediate redeploy by
-// marking the project "pending", without waiting for the next poll tick.
+// marking the project "pending" and triggering a coalesced sync.
 func handlePOSTGitopsProjectsIdSync() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanEditDeployments {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-		}
-
-		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
-		}
-		projectID, ok := parseUintParam(id)
+		userClaims, projectPtr, ok := loadAuthorizedGitOps2Project(c, true)
 		if !ok {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+			return nil
 		}
-		var project db.GitProject
-		if err := db.GormDB.First(&project, projectID).Error; err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
-		}
+		project := *projectPtr
 
-		if !userClaims.IsAdmin {
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(project.Name) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to interact with this project resource."})
-			}
-		}
-
-		if err := db.GormDB.Model(&project).Update("status", "pending").Error; err != nil {
+		if err := db.GormDB.Model(&project).Updates(map[string]interface{}{
+			"status":        "pending",
+			"next_retry_at": nil,
+		}).Error; err != nil {
 			log.Printf("Failed to trigger sync: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to trigger sync"})
 		}
+		gitops.TriggerProjectSync(project.ID)
 		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsSync, "GitOps:"+project.Name, "Success", fmt.Sprintf("Triggered manual sync for GitOps project %s", project.Name))
 		return c.JSON(http.StatusOK, map[string]string{"message": "Sync triggered"})
 	}
@@ -4637,17 +4561,15 @@ func handlePOSTGitopsProjectsIdSync() echo.HandlerFunc {
 // deployed containers are left running; only the sync tracking is removed).
 func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
+		userClaims, ok := liveCaller(c)
+		if !ok {
+			return nil
+		}
 		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
 		}
 
-		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
-		}
-		projectID, ok := parseUintParam(id)
+		projectID, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 		}
@@ -4657,16 +4579,8 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 		}
 
 		if !userClaims.IsAdmin {
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(project.Name) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to interact with this project resource."})
+			if isExcludedContainer(project.Name, "") || !matchesAuthorizedContainer(userClaims.ID, project.Name) {
+				return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 			}
 		}
 
@@ -4674,6 +4588,11 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 			log.Printf("Failed to delete GitOps project: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to delete project"})
 		}
+		_ = DeleteFeatureSetting(fmt.Sprintf("gitops.webhook_secret.%d", projectID))
+		_ = DeleteFeatureSetting(fmt.Sprintf("gitops.ssh_priv.%d", projectID))
+		_ = DeleteFeatureSetting(fmt.Sprintf("gitops.ssh_known_hosts.%d", projectID))
+		_ = db.GormDB.Where("project_id = ?", projectID).Delete(&GitOps2DriftReport{}).Error
+
 		logAuditCtx(c, userClaims.ID, userClaims.Username, auditActionGitOpsDelete, "GitOps:"+project.Name, "Success", fmt.Sprintf("Deleted GitOps project %d (%s)", project.ID, project.Name))
 		return c.JSON(http.StatusOK, map[string]string{"status": "deleted"})
 	}
@@ -4683,39 +4602,13 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 // (status + logs per sync attempt) for one GitOps project.
 func handleGETGitopsProjectsIdDeployments() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-
-		id := c.Param("id")
-		if !isValidContainerID(id) {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container ID format"})
-		}
-		projectID, ok := parseUintParam(id)
+		_, projectPtr, ok := loadAuthorizedGitOps2Project(c, false)
 		if !ok {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
-		}
-
-		var project db.GitProject
-		if err := db.GormDB.First(&project, projectID).Error; err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
-		}
-
-		if !userClaims.IsAdmin {
-			patterns := getAuthorizedPatterns(userClaims.ID)
-			authorized := false
-			for _, p := range patterns {
-				if p.MatchString(project.Name) {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to interact with this project resource."})
-			}
+			return nil
 		}
 
 		var deployments []db.GitDeployment
-		if err := db.GormDB.Where("project_id = ?", id).Order("created_at desc").Find(&deployments).Error; err != nil {
+		if err := db.GormDB.Where("project_id = ?", projectPtr.ID).Order("created_at desc").Find(&deployments).Error; err != nil {
 			log.Printf("Failed to fetch deployments: %v", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to fetch deployments"})
 		}

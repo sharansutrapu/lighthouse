@@ -8,15 +8,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"lighthouse/alerts"
@@ -24,11 +26,14 @@ import (
 )
 
 var (
-	execCommand  = exec.Command
-	syncInterval = 30 * time.Second
+	execCommand    = exec.Command
+	syncInterval   = 30 * time.Second
+	gitTimeout     = 5 * time.Minute
+	composeTimeout = 15 * time.Minute
 )
 
 var allowedRepoScheme = regexp.MustCompile(`^(https|http|git|ssh)://`)
+var safeCommitPattern = regexp.MustCompile(`^[a-fA-F0-9]{4,64}$`)
 
 // ValidateRepoURL rejects git "transport helper" syntax (ext::, fd::, etc.) and
 // any scheme outside an explicit allow-list. Without this, a RepoURL like
@@ -44,32 +49,98 @@ func ValidateRepoURL(raw string) error {
 	if !allowedRepoScheme.MatchString(raw) {
 		return fmt.Errorf("repo_url must use http://, https://, git://, or ssh://")
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Hostname() == "" {
-		return fmt.Errorf("invalid repo_url")
-	}
-	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
-		return fmt.Errorf("repo_url host %q is not permitted", host)
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-			return fmt.Errorf("repo_url IP %q is not permitted", host)
-		}
-	}
-	return nil
-}
-
-func sanitizeRepoURL(raw string) string {
-	u, err := url.Parse(raw)
+	parsed, err := parseRepoURL(raw)
 	if err != nil {
-		return "<invalid-url>"
+		return err
 	}
-	u.User = nil
-	return u.String()
+	return ValidateHost(parsed)
 }
 
-// StartManager starts the GitOps background worker
+func parseRepoURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid repo_url")
+	}
+	return u.Hostname(), nil
+}
+
+// per-project mutexes so concurrent poller/webhook/manual syncs never overlap.
+var (
+	projectLocksMu sync.Mutex
+	projectLocks   = map[int]*sync.Mutex{}
+)
+
+func getProjectLock(projectID int) *sync.Mutex {
+	projectLocksMu.Lock()
+	defer projectLocksMu.Unlock()
+	mu, ok := projectLocks[projectID]
+	if !ok {
+		mu = &sync.Mutex{}
+		projectLocks[projectID] = mu
+	}
+	return mu
+}
+
+// coalescing sync queue per project.
+type syncQueueEntry struct {
+	running bool
+	pending bool
+}
+
+var (
+	syncQueueMu sync.Mutex
+	syncQueue   = map[int]*syncQueueEntry{}
+)
+
+// TriggerProjectSync schedules an immediate coalesced sync for projectID.
+// Multiple rapid triggers while a sync is in flight coalesce into a single
+// follow-up run, never parallel runs.
+func TriggerProjectSync(projectID int) {
+	if projectID <= 0 {
+		return
+	}
+	syncQueueMu.Lock()
+	entry, ok := syncQueue[projectID]
+	if !ok {
+		entry = &syncQueueEntry{}
+		syncQueue[projectID] = entry
+	}
+	if entry.running {
+		entry.pending = true
+		syncQueueMu.Unlock()
+		return
+	}
+	entry.running = true
+	entry.pending = false
+	syncQueueMu.Unlock()
+
+	go func() {
+		for {
+			_ = SyncProjectByID(projectID)
+
+			syncQueueMu.Lock()
+			if entry.pending {
+				entry.pending = false
+				syncQueueMu.Unlock()
+				continue
+			}
+			entry.running = false
+			syncQueueMu.Unlock()
+			return
+		}
+	}()
+}
+
+// SyncProjectByID loads the project from DB and runs processProjectWithAlerting.
+func SyncProjectByID(projectID int) error {
+	var p db.GitProject
+	if err := db.GormDB.First(&p, projectID).Error; err != nil {
+		return err
+	}
+	return syncAndAlertProject(p)
+}
+
+// StartManager starts the GitOps background worker.
 func StartManager() {
 	go runManager(context.Background(), syncInterval)
 }
@@ -87,8 +158,24 @@ func runManager(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// processProjects loads every configured GitProject and syncs each one in
-// turn, raising a system alert (without stopping the sweep) for any that fail.
+func shouldAutoProcess(p db.GitProject, now time.Time) bool {
+	if p.Status == "pending" || p.Status == "" {
+		return true
+	}
+	if p.Pinned || !p.AutoSync {
+		return false
+	}
+	if p.Status == "awaiting_approval" || p.Status == "spoke_upgrade_required" {
+		return false
+	}
+	if p.NextRetryAt != nil && now.Before(*p.NextRetryAt) {
+		return false
+	}
+	return true
+}
+
+// processProjects loads every configured GitProject and syncs eligible ones in
+// turn, raising a system alert once on failure and on recovery.
 func processProjects() {
 	var projects []db.GitProject
 	if err := db.GormDB.Find(&projects).Error; err != nil {
@@ -96,177 +183,521 @@ func processProjects() {
 		return
 	}
 
+	now := time.Now()
 	for _, p := range projects {
-		err := processProject(p)
-		if err != nil {
-			log.Printf("[GitOps] Project %s sync failed: %v", p.Name, err)
-			alerts.Global.TriggerSystemAlert("gitops_failed", fmt.Sprintf("GitOps Project %s sync failed: %v", p.Name, err))
-			alerts.Global.TriggerContainerEvent("deployment_failed", p.Name, fmt.Sprintf("GitOps project %s failed to deploy: %v", p.Name, err))
+		if !shouldAutoProcess(p, now) {
+			continue
 		}
+		_ = syncAndAlertProject(p)
 	}
 }
 
-// processProject syncs one GitOps project: for inline projects it writes the
-// stored compose YAML to a workspace file; for Git projects it clones (first
-// run) or fetches+resets (subsequent runs) the configured repo/branch. If the
-// resulting commit differs from the last deployed one, it runs `docker
-// compose up` and records the outcome as a GitDeployment.
+func syncAndAlertProject(p db.GitProject) error {
+	err := processProject(p)
+	if err != nil {
+		scrubbed := ScrubCredentials(err.Error(), p.AuthToken)
+		log.Printf("[GitOps] Project %s sync failed: %s", p.Name, scrubbed)
+
+		// Alert once per failure streak; subsequent retries stay quiet until recovery.
+		var latest db.GitProject
+		if dbErr := db.GormDB.First(&latest, p.ID).Error; dbErr == nil {
+			if !latest.AlertedFailure {
+				alerts.Global.TriggerSystemAlert("gitops_failed", fmt.Sprintf("GitOps Project %s sync failed: %s", p.Name, scrubbed))
+				alerts.Global.TriggerContainerEvent("deployment_failed", p.Name, fmt.Sprintf("GitOps project %s failed to deploy: %s", p.Name, scrubbed))
+				db.GormDB.Model(&latest).Update("alerted_failure", true)
+			}
+		} else {
+			alerts.Global.TriggerSystemAlert("gitops_failed", fmt.Sprintf("GitOps Project %s sync failed: %s", p.Name, scrubbed))
+			alerts.Global.TriggerContainerEvent("deployment_failed", p.Name, fmt.Sprintf("GitOps project %s failed to deploy: %s", p.Name, scrubbed))
+		}
+		return err
+	}
+
+	// Reload to check if we just recovered from an alerted failure.
+	if p.ID > 0 {
+		var latest db.GitProject
+		if dbErr := db.GormDB.First(&latest, p.ID).Error; dbErr == nil && latest.AlertedFailure && latest.Status == "synced" {
+			alerts.Global.TriggerSystemAlert("gitops_recovered", fmt.Sprintf("GitOps Project %s recovered and synced commit %s", p.Name, latest.LastCommit))
+			db.GormDB.Model(&latest).Update("alerted_failure", false)
+		}
+	}
+	return nil
+}
+
+// ProcessProject is the exported entry point for syncing a single project.
+func ProcessProject(p db.GitProject) error {
+	return processProject(p)
+}
+
+func runCmdWithTimeout(timeout time.Duration, dir string, env []string, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := execCommand(name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+
+	type cmdResult struct {
+		out []byte
+		err error
+	}
+	ch := make(chan cmdResult, 1)
+	go func() {
+		out, err := cmd.CombinedOutput()
+		ch <- cmdResult{out: out, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.out, res.err
+	case <-ctx.Done():
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return nil, fmt.Errorf("%s timed out after %s", name, timeout)
+	}
+}
+
+func recordFailure(p db.GitProject, err error, commitSHA string, deployLogs string) {
+	if p.ID <= 0 || db.GormDB == nil {
+		return
+	}
+	now := time.Now()
+	failures := p.ConsecutiveFailures + 1
+	backoff := BackoffDuration(failures)
+	nextRetry := now.Add(backoff)
+	scrubbedErr := CapOutput(ScrubCredentials(err.Error(), p.AuthToken), 4096)
+
+	updates := map[string]interface{}{
+		"status":               "failed",
+		"last_error":           scrubbedErr,
+		"last_attempt_at":      &now,
+		"consecutive_failures": failures,
+		"next_retry_at":        &nextRetry,
+	}
+	if commitSHA != "" {
+		updates["last_commit"] = commitSHA
+	}
+	db.GormDB.Model(&p).Updates(updates)
+
+	if deployLogs != "" {
+		db.GormDB.Create(&db.GitDeployment{
+			ProjectID: p.ID,
+			CommitSHA: commitSHA,
+			Status:    "failed",
+			Logs:      CapOutput(ScrubCredentials(deployLogs, p.AuthToken), MaxDeploymentLogBytes),
+		})
+	}
+}
+
+// processProject syncs one GitOps project under its per-project mutex.
 func processProject(p db.GitProject) error {
-	// If it's targeted for a spoke, we shouldn't clone it locally. We should tell the spoke to sync it!
-	// But wait, the hub could clone it, build it? No, compose up needs to run on the target node.
-	// So we need to dispatch to the Spoke!
-	if p.TargetNode != "" {
-		// Just send a "gitops_sync" command to Spoke with project details
-		// For now we'll handle the local case first
-		// TODO: Add Spoke sync
+	mu := getProjectLock(p.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if p.TargetNode != "" && getComposeRunner() == nil {
 		return fmt.Errorf("spoke deployment not fully implemented for gitops yet")
 	}
 
 	workDir := filepath.Join(os.TempDir(), "lighthouse-gitops", fmt.Sprintf("proj_%d", p.ID))
-	err := os.MkdirAll(workDir, 0755)
-	if err != nil {
+	if err := os.MkdirAll(workDir, 0755); err != nil {
+		recordFailure(p, err, "", "")
 		return err
 	}
 
 	commitSHA := ""
+	authType := effectiveAuthType(p)
 
 	if p.SourceType == "inline" {
-		// Inline Compose deployment
 		composeFile := "docker-compose.yml"
 		composePath := filepath.Join(workDir, composeFile)
-
-		err := os.WriteFile(composePath, []byte(p.ComposeContent), 0644)
-		if err != nil {
-			return fmt.Errorf("failed to write inline compose file: %v", err)
-		}
-
-		// Compute hash as pseudo-commit SHA
-		hash := sha256.Sum256([]byte(p.ComposeContent))
-		commitSHA = hex.EncodeToString(hash[:])[:12]
-
-	} else {
-		// Git deployment
-		if err := ValidateRepoURL(p.RepoURL); err != nil {
+		if err := os.WriteFile(composePath, []byte(p.ComposeContent), 0644); err != nil {
+			err = fmt.Errorf("failed to write inline compose file: %v", err)
+			recordFailure(p, err, "", "")
 			return err
 		}
-		if p.Branch == "" || strings.HasPrefix(p.Branch, "-") || strings.Contains(p.Branch, "..") || strings.ContainsAny(p.Branch, " \t\r\n") {
-			return fmt.Errorf("invalid git branch %q", p.Branch)
+		hash := sha256.Sum256([]byte(p.ComposeContent))
+		commitSHA = hex.EncodeToString(hash[:])[:12]
+	} else {
+		if err := ValidateRepoURLForAuth(p.RepoURL, authType); err != nil {
+			recordFailure(p, err, "", "")
+			return err
 		}
-		// Build a sanitized URL for logging (no credentials in it).
-		sanitizedURL := sanitizeRepoURL(p.RepoURL)
+		if err := ValidateBranch(p.Branch); err != nil {
+			recordFailure(p, err, "", "")
+			return err
+		}
+		sanitizedURL := SanitizeRepoURL(p.RepoURL)
 
-		env := os.Environ()
-		if p.AuthToken != "" {
-			// Use GIT_ASKPASS to inject credentials without embedding the
-			// token in the URL, which would expose it in git output / logs.
+		env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		if p.AuthToken != "" && authType != "ssh" {
 			if askPass, cleanupAskPass, err := writeAskPassHelper(); err == nil {
 				defer cleanupAskPass()
 				env = append(env,
 					"GIT_ASKPASS="+askPass,
 					"GIT_AUTH_TOKEN="+p.AuthToken,
 					"GIT_USERNAME=oauth2",
-					"GIT_TERMINAL_PROMPT=0",
 				)
 			}
 		}
 
+		var knownHostsPath string
+		var prevKnownHosts string
+		if authType == "ssh" && sshProvider != nil {
+			privPEM := sshProvider.GetSSHPrivateKey(p.ID)
+			if privPEM == "" {
+				err := fmt.Errorf("SSH auth configured but no deploy key is stored for project %s", p.Name)
+				recordFailure(p, err, "", "")
+				return err
+			}
+			prevKnownHosts = sshProvider.GetKnownHosts(p.ID)
+			keyPath, khPath, cleanupSSH, err := WriteSSHWorkspace(privPEM, prevKnownHosts)
+			if err != nil {
+				recordFailure(p, err, "", "")
+				return err
+			}
+			defer cleanupSSH()
+			knownHostsPath = khPath
+			env = append(env, "GIT_SSH_COMMAND="+BuildSSHCommand(keyPath, knownHostsPath))
+		}
+
 		if _, err := os.Stat(filepath.Join(workDir, ".git")); os.IsNotExist(err) {
-			cmd := execCommand("git", "clone", "-b", p.Branch, "--", p.RepoURL, ".")
-			cmd.Dir = workDir
-			cmd.Env = env
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("clone failed for %s: %s", sanitizedURL, string(out))
+			out, err := runCmdWithTimeout(gitTimeout, workDir, env, "git", "clone", "-b", p.Branch, "--", p.RepoURL, ".")
+			if err != nil {
+				msg := ScrubCredentials(string(out), p.AuthToken)
+				if IsHostKeyChangedError(msg) {
+					err = fmt.Errorf("SSH host key changed for %s; verify the host fingerprint and reset known_hosts if intentional", sanitizedURL)
+				} else {
+					err = fmt.Errorf("clone failed for %s: %s", sanitizedURL, msg)
+				}
+				recordFailure(p, err, "", "")
+				return err
 			}
 		} else {
-			cmd := execCommand("git", "fetch", "origin", p.Branch)
-			cmd.Dir = workDir
-			cmd.Env = env
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("fetch failed for %s: %s", sanitizedURL, string(out))
+			out, err := runCmdWithTimeout(gitTimeout, workDir, env, "git", "fetch", "origin", p.Branch)
+			if err != nil {
+				msg := ScrubCredentials(string(out), p.AuthToken)
+				if IsHostKeyChangedError(msg) {
+					err = fmt.Errorf("SSH host key changed for %s; verify the host fingerprint and reset known_hosts if intentional", sanitizedURL)
+				} else {
+					err = fmt.Errorf("fetch failed for %s: %s", sanitizedURL, msg)
+				}
+				recordFailure(p, err, "", "")
+				return err
 			}
-			cmd = execCommand("git", "reset", "--hard", "origin/"+p.Branch)
-			cmd.Dir = workDir
-			cmd.Env = env
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("reset failed: %s", string(out))
+			if !p.Pinned {
+				out, err = runCmdWithTimeout(gitTimeout, workDir, env, "git", "reset", "--hard", "origin/"+p.Branch)
+				if err != nil {
+					err = fmt.Errorf("reset failed: %s", ScrubCredentials(string(out), p.AuthToken))
+					recordFailure(p, err, "", "")
+					return err
+				}
 			}
 		}
 
-		cmd := execCommand("git", "rev-parse", "HEAD")
-		cmd.Dir = workDir
-		out, err := cmd.Output()
+		// Pin newly accepted SSH host key after first successful contact.
+		if knownHostsPath != "" && sshProvider != nil {
+			if khBytes, readErr := os.ReadFile(knownHostsPath); readErr == nil {
+				newKH := strings.TrimSpace(string(khBytes))
+				if newKH != "" && newKH != strings.TrimSpace(prevKnownHosts) {
+					_ = sshProvider.SetKnownHosts(p.ID, newKH)
+				}
+			}
+		}
+
+		out, err := runCmdWithTimeout(gitTimeout, workDir, env, "git", "rev-parse", "HEAD")
 		if err != nil {
+			recordFailure(p, err, "", "")
 			return err
 		}
 		commitSHA = strings.TrimSpace(string(out))
 	}
 
 	if commitSHA == p.LastCommit && (p.Status == "synced" || p.Status == "failed") {
-		// No change, and we already tried deploying this commit
 		return nil
 	}
 
-	log.Printf("[GitOps] Project %s has new commit %s, deploying...", p.Name, commitSHA)
+	// Approval gate: pause before deploying if require_approval is enabled and
+	// this commit has not been approved yet.
+	if p.RequireApproval && commitSHA != p.ApprovedCommit && p.Status != "pending_approved" {
+		now := time.Now()
+		db.GormDB.Model(&p).Updates(map[string]interface{}{
+			"status":          "awaiting_approval",
+			"pending_commit":  commitSHA,
+			"last_attempt_at": &now,
+			"last_error":      "",
+		})
+		return nil
+	}
+
+	return deployWorkspace(p, workDir, commitSHA)
+}
+
+func effectiveAuthType(p db.GitProject) string {
+	if p.AuthType != "" {
+		return p.AuthType
+	}
+	if p.AuthToken != "" {
+		return "token"
+	}
+	if p.SSHPublicKey != "" {
+		return "ssh"
+	}
+	return "none"
+}
+
+func resolveComposeFiles(p db.GitProject, workDir string) ([]string, error) {
+	var paths []string
+	if p.ComposePaths != "" {
+		_ = json.Unmarshal([]byte(p.ComposePaths), &paths)
+	}
+	if len(paths) == 0 {
+		paths = []string{p.ComposePath}
+	}
+	validated, err := ValidateComposePaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	if len(validated) == 0 {
+		validated = []string{"docker-compose.yml"}
+	}
+
+	evalBase, baseErr := filepath.EvalSymlinks(workDir)
+	for _, rel := range validated {
+		full := filepath.Join(workDir, rel)
+		if baseErr == nil {
+			if evalDir, err := filepath.EvalSymlinks(filepath.Dir(full)); err != nil || (evalDir != evalBase && !strings.HasPrefix(evalDir, evalBase+string(filepath.Separator))) {
+				return nil, fmt.Errorf("compose directory escapes repository workspace")
+			}
+			if evalFile, err := filepath.EvalSymlinks(full); err == nil {
+				if evalFile != evalBase && !strings.HasPrefix(evalFile, evalBase+string(filepath.Separator)) {
+					return nil, fmt.Errorf("compose file escapes repository workspace")
+				}
+			}
+		}
+	}
+	return validated, nil
+}
+
+func deployWorkspace(p db.GitProject, workDir, commitSHA string) error {
+	log.Printf("[GitOps] Project %s deploying commit %s...", p.Name, commitSHA)
 	db.GormDB.Model(&p).Updates(map[string]interface{}{
 		"status": "pending",
 	})
 
-	// Run docker-compose up
-	rawPath := strings.TrimSpace(p.ComposePath)
-	if filepath.IsAbs(rawPath) {
-		return fmt.Errorf("invalid compose path %q", p.ComposePath)
+	composeFiles, err := resolveComposeFiles(p, workDir)
+	if err != nil {
+		recordFailure(p, err, commitSHA, "")
+		return err
 	}
-	cleanPath := filepath.Clean(rawPath)
-	if cleanPath == ".." || strings.HasPrefix(cleanPath, ".."+string(filepath.Separator)) || strings.Contains(cleanPath, "..") {
-		return fmt.Errorf("invalid compose path %q", p.ComposePath)
+
+	var profiles []string
+	if p.Profiles != "" {
+		_ = json.Unmarshal([]byte(p.Profiles), &profiles)
 	}
-	composeDir := filepath.Join(workDir, filepath.Dir(cleanPath))
-	composeFile := filepath.Base(cleanPath)
-	if composeFile == "" || composeFile == "." {
-		composeFile = "docker-compose.yml"
+	profiles, err = ValidateProfiles(profiles)
+	if err != nil {
+		recordFailure(p, err, commitSHA, "")
+		return err
 	}
-	if evalBase, err := filepath.EvalSymlinks(workDir); err == nil {
-		if evalDir, err := filepath.EvalSymlinks(composeDir); err != nil || (evalDir != evalBase && !strings.HasPrefix(evalDir, evalBase+string(filepath.Separator))) {
-			return fmt.Errorf("compose directory escapes repository workspace")
+
+	// Read primary compose content for PreApply hooks and spoke deploys.
+	var primaryCompose string
+	if p.SourceType == "inline" {
+		primaryCompose = p.ComposeContent
+	} else {
+		if b, readErr := os.ReadFile(filepath.Join(workDir, composeFiles[0])); readErr == nil {
+			primaryCompose = string(b)
 		}
-		if evalFile, err := filepath.EvalSymlinks(filepath.Join(composeDir, composeFile)); err == nil {
-			if evalFile != evalBase && !strings.HasPrefix(evalFile, evalBase+string(filepath.Separator)) {
-				return fmt.Errorf("compose file escapes repository workspace")
+	}
+
+	if findings := EvaluatePreApplyHooks(p, primaryCompose); len(findings) > 0 {
+		var blockers []string
+		for _, f := range findings {
+			if f.Blocking {
+				blockers = append(blockers, fmt.Sprintf("[%s] %s", f.Rule, f.Message))
 			}
 		}
+		if len(blockers) > 0 {
+			err := fmt.Errorf("blocked by pre-apply gate: %s", strings.Join(blockers, "; "))
+			recordFailure(p, err, commitSHA, err.Error())
+			return err
+		}
 	}
 
-	deployCmd := execCommand("docker", "compose", "-f", composeFile, "up", "-d")
-	deployCmd.Dir = composeDir
-	deployOut, deployErr := deployCmd.CombinedOutput()
+	var deployOut string
+	var deployErr error
+	projName := ComposeProjectName(p.ID)
 
-	// Record deployment
-	status := "success"
+	if p.TargetNode != "" {
+		runner := getComposeRunner()
+		if runner == nil {
+			deployErr = fmt.Errorf("spoke deployment not fully implemented for gitops yet")
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), composeTimeout)
+			deployOut, deployErr = runner.ComposeUp(ctx, p.TargetNode, projName, primaryCompose, "")
+			cancel()
+			if errors.Is(deployErr, ErrSpokeUpgradeRequired) {
+				now := time.Now()
+				scrubbedOut := CapOutput(ScrubCredentials(deployErr.Error(), p.AuthToken), MaxDeploymentLogBytes)
+				db.GormDB.Create(&db.GitDeployment{
+					ProjectID:       p.ID,
+					CommitSHA:       commitSHA,
+					Status:          "failed",
+					Logs:            scrubbedOut,
+					ComposeSnapshot: primaryCompose,
+				})
+				db.GormDB.Model(&p).Updates(map[string]interface{}{
+					"status":          "spoke_upgrade_required",
+					"last_error":      scrubbedOut,
+					"last_attempt_at": &now,
+				})
+				return deployErr
+			}
+		}
+	} else {
+		args := []string{"compose", "-p", projName}
+		for _, f := range composeFiles {
+			args = append(args, "-f", f)
+		}
+		for _, prof := range profiles {
+			args = append(args, "--profile", prof)
+		}
+		args = append(args, "up", "-d", "--remove-orphans")
+		if p.PullPolicy == "missing" || p.PullPolicy == "always" {
+			args = append(args, "--pull", p.PullPolicy)
+		}
+		outBytes, err := runCmdWithTimeout(composeTimeout, workDir, nil, "docker", args...)
+		deployOut = string(outBytes)
+		deployErr = err
+	}
+
+	scrubbedLogs := CapOutput(ScrubCredentials(deployOut, p.AuthToken), MaxDeploymentLogBytes)
+	now := time.Now()
+
 	if deployErr != nil {
-		status = "failed"
+		scrubbedErr := ScrubCredentials(deployErr.Error(), p.AuthToken)
+		failures := p.ConsecutiveFailures + 1
+		nextRetry := now.Add(BackoffDuration(failures))
+		db.GormDB.Create(&db.GitDeployment{
+			ProjectID:       p.ID,
+			CommitSHA:       commitSHA,
+			Status:          "failed",
+			Logs:            scrubbedLogs,
+			ComposeSnapshot: primaryCompose,
+		})
+		db.GormDB.Model(&p).Updates(map[string]interface{}{
+			"status":               "failed",
+			"last_commit":          commitSHA,
+			"last_error":           CapOutput(fmt.Sprintf("docker compose up failed: %s (%s)", scrubbedErr, scrubbedLogs), 4096),
+			"last_attempt_at":      &now,
+			"consecutive_failures": failures,
+			"next_retry_at":        &nextRetry,
+		})
+		return fmt.Errorf("docker compose up failed: %s", scrubbedLogs)
 	}
 
 	db.GormDB.Create(&db.GitDeployment{
-		ProjectID: p.ID,
-		CommitSHA: commitSHA,
-		Status:    status,
-		Logs:      string(deployOut),
+		ProjectID:       p.ID,
+		CommitSHA:       commitSHA,
+		Status:          "success",
+		Logs:            scrubbedLogs,
+		ComposeSnapshot: primaryCompose,
 	})
-
-	if deployErr != nil {
-		db.GormDB.Model(&p).Updates(map[string]interface{}{
-			"status":      "failed",
-			"last_commit": commitSHA,
-		})
-		return fmt.Errorf("docker compose up failed: %s", string(deployOut))
-	}
-
-	// Update project
 	db.GormDB.Model(&p).Updates(map[string]interface{}{
-		"status":      "synced",
-		"last_commit": commitSHA,
+		"status":               "synced",
+		"last_commit":          commitSHA,
+		"pending_commit":       "",
+		"last_error":           "",
+		"last_attempt_at":      &now,
+		"consecutive_failures": 0,
+		"next_retry_at":        nil,
 	})
 	log.Printf("[GitOps] Project %s deployed successfully", p.Name)
 	alerts.Global.TriggerSystemAlert("gitops_success", fmt.Sprintf("GitOps Project %s successfully deployed commit %s", p.Name, commitSHA))
 	return nil
+}
+
+// RollbackProject redeploys a previous commit (or the latest successful
+// deployment if targetCommit is empty) and pins the project so auto-sync does
+// not immediately advance back to HEAD.
+func RollbackProject(p db.GitProject, targetCommit string) error {
+	mu := getProjectLock(p.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	var dep db.GitDeployment
+	q := db.GormDB.Where("project_id = ? AND status = ?", p.ID, "success")
+	if targetCommit != "" {
+		if !safeCommitPattern.MatchString(targetCommit) {
+			return fmt.Errorf("invalid commit SHA %q", targetCommit)
+		}
+		q = q.Where("commit_sha = ?", targetCommit)
+	} else if p.LastCommit != "" {
+		q = q.Where("commit_sha <> ?", p.LastCommit)
+	}
+	if err := q.Order("created_at desc, id desc").First(&dep).Error; err != nil {
+		// Fallback: allow rolling back to any successful deployment if no other commit exists.
+		if targetCommit == "" {
+			if err2 := db.GormDB.Where("project_id = ? AND status = ?", p.ID, "success").Order("created_at desc, id desc").First(&dep).Error; err2 != nil {
+				return fmt.Errorf("no successful deployment found to roll back to")
+			}
+		} else {
+			return fmt.Errorf("commit %s not found in successful deployment history", targetCommit)
+		}
+	}
+
+	workDir := filepath.Join(os.TempDir(), "lighthouse-gitops", fmt.Sprintf("proj_%d", p.ID))
+	if err := os.MkdirAll(workDir, 0755); err != nil {
+		return err
+	}
+
+	if p.SourceType == "inline" {
+		if dep.ComposeSnapshot == "" {
+			return fmt.Errorf("no compose snapshot stored for inline deployment %s", dep.CommitSHA)
+		}
+		p.ComposeContent = dep.ComposeSnapshot
+		if err := os.WriteFile(filepath.Join(workDir, "docker-compose.yml"), []byte(dep.ComposeSnapshot), 0644); err != nil {
+			return err
+		}
+		db.GormDB.Model(&p).Updates(map[string]interface{}{
+			"compose_content": dep.ComposeSnapshot,
+			"pinned":          true,
+		})
+	} else {
+		if !safeCommitPattern.MatchString(dep.CommitSHA) {
+			return fmt.Errorf("invalid stored commit SHA %q", dep.CommitSHA)
+		}
+		out, err := runCmdWithTimeout(gitTimeout, workDir, append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), "git", "checkout", "--force", dep.CommitSHA)
+		if err != nil {
+			return fmt.Errorf("git checkout %s failed: %s", dep.CommitSHA, ScrubCredentials(string(out), p.AuthToken))
+		}
+		db.GormDB.Model(&p).Update("pinned", true)
+	}
+
+	p.Pinned = true
+	return deployWorkspace(p, workDir, dep.CommitSHA)
+}
+
+// ReadPrimaryComposeContent reads the primary compose file from the project's
+// local workspace (or returns ComposeContent for inline projects).
+func ReadPrimaryComposeContent(p db.GitProject) (string, error) {
+	if p.SourceType == "inline" {
+		return p.ComposeContent, nil
+	}
+	workDir := filepath.Join(os.TempDir(), "lighthouse-gitops", fmt.Sprintf("proj_%d", p.ID))
+	files, err := resolveComposeFiles(p, workDir)
+	if err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(filepath.Join(workDir, files[0]))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
