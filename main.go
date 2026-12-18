@@ -2901,36 +2901,19 @@ func handleGETContainersIdHistory(cli *client.Client) echo.HandlerFunc {
 		from := c.QueryParam("from")
 		to := c.QueryParam("to")
 
-		var stats []db.Stat
-		query := db.GormDB.Where("container_id = ?", longID)
-
-		if LighthouseMode == "hub" {
-			query = query.Where("node_id = ? OR node_id = ''", NodeID)
-		}
-
+		var window time.Duration
 		fromTime, fromErr := time.Parse(time.RFC3339Nano, from)
 		toTime, toErr := time.Parse(time.RFC3339Nano, to)
-		if fromErr == nil && toErr == nil {
-			query = query.Where("timestamp BETWEEN ? AND ?", fromTime.UTC(), toTime.UTC())
-		} else if window, err := time.ParseDuration(duration); err == nil && window > 0 {
-			query = query.Where("timestamp >= ?", time.Now().Add(-window))
+		hasRange := fromErr == nil && toErr == nil
+		if !hasRange {
+			if w, err := time.ParseDuration(duration); err == nil && w > 0 {
+				window = w
+			}
 		}
 
-		if err := query.Order("timestamp DESC").Limit(200).Find(&stats).Error; err != nil {
+		results, err := metricsQueryContainerHistory(longID, NodeID, LighthouseMode == "hub", fromTime, toTime, hasRange, window)
+		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to query container history"})
-		}
-
-		results := make([]map[string]interface{}, 0, len(stats))
-		for _, s := range stats {
-			results = append(results, map[string]interface{}{
-				"cpu":        s.CPU,
-				"memory":     s.Memory,
-				"net_rx":     s.NetRxBytes,
-				"net_tx":     s.NetTxBytes,
-				"disk_read":  s.DiskReadBytes,
-				"disk_write": s.DiskWriteBytes,
-				"timestamp":  s.Timestamp,
-			})
 		}
 		return c.JSON(http.StatusOK, results)
 	}
@@ -2963,50 +2946,29 @@ func handleGETSystemHistory() echo.HandlerFunc {
 		daysStr := c.QueryParam("days")
 		targetNodeID := c.QueryParam("node_id")
 
-		var systemStats []db.SystemStat
-		query := db.GormDB
-
-		if LighthouseMode == "hub" {
-			if targetNodeID == "" || targetNodeID == NodeID {
-				query = query.Where("node_id = ? OR node_id = ''", NodeID)
-			} else {
-				query = query.Where("node_id = ?", targetNodeID)
-			}
-		}
-
 		fromTime, fromErr := time.Parse(time.RFC3339Nano, from)
 		toTime, toErr := time.Parse(time.RFC3339Nano, to)
-		if fromErr == nil && toErr == nil {
-			query = query.Where("timestamp BETWEEN ? AND ?", fromTime.UTC(), toTime.UTC())
-		} else {
+		hasRange := fromErr == nil && toErr == nil
+		var since time.Time
+		if !hasRange {
 			days := 30
 			if d, err := strconv.Atoi(daysStr); err == nil && d > 0 && d <= 106751 {
 				days = d
 			}
-			since := time.Now().UTC().AddDate(0, 0, -days)
+			since = time.Now().UTC().AddDate(0, 0, -days)
 			if window, err := time.ParseDuration(duration); err == nil && window > 0 {
 				since = time.Now().UTC().Add(-window)
 			}
-			query = query.Where("timestamp >= ?", since)
 		}
 
-		err := query.Order("timestamp DESC").Find(&systemStats).Error
+		isLocal := targetNodeID == "" || targetNodeID == NodeID
+		nodeFilter := NodeID
+		if !isLocal {
+			nodeFilter = targetNodeID
+		}
+		history, err := metricsQuerySystemHistory(nodeFilter, LighthouseMode == "hub", isLocal, fromTime, toTime, hasRange, since)
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to query DB"})
-		}
-
-		history := make([]map[string]interface{}, 0, len(systemStats))
-		for _, stat := range systemStats {
-			history = append(history, map[string]interface{}{
-				"node_id":    stat.NodeID,
-				"cpu":        stat.CPU,
-				"memory":     stat.Memory,
-				"net_rx":     stat.NetRxBytes,
-				"net_tx":     stat.NetTxBytes,
-				"disk_read":  stat.DiskReadBytes,
-				"disk_write": stat.DiskWriteBytes,
-				"timestamp":  stat.Timestamp,
-			})
 		}
 		return c.JSON(http.StatusOK, history)
 	}
@@ -3139,6 +3101,8 @@ func handleGETMetrics(cli *client.Client) echo.HandlerFunc {
 		b.WriteString("# HELP lighthouse_containers_running Currently running Docker containers\n")
 		b.WriteString("# TYPE lighthouse_containers_running gauge\n")
 		fmt.Fprintf(&b, "lighthouse_containers_running %d\n", running)
+
+		metricsAppendContainerPrometheus(c.Request().Context(), cli, &b)
 
 		return c.String(http.StatusOK, b.String())
 	}
