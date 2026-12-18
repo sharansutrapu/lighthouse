@@ -83,6 +83,16 @@
 
 
       <nav class="menu-groups">
+        <button
+          v-if="!isSidebarCollapsed"
+          type="button"
+          class="nav-section-toggle"
+          @click="toggleSection('core')"
+        >
+          <span>Core</span>
+          <span class="nav-section-arrow">{{ openSections.core ? '▾' : '▸' }}</span>
+        </button>
+        <template v-if="isSidebarCollapsed || openSections.core">
         <router-link
           to="/dashboard"
           class="nav-link"
@@ -154,7 +164,18 @@
           </svg>
           Logs
         </router-link>
+        </template>
 
+        <button
+          v-if="!isSidebarCollapsed"
+          type="button"
+          class="nav-section-toggle"
+          @click="toggleSection('infra')"
+        >
+          <span>Infrastructure</span>
+          <span class="nav-section-arrow">{{ openSections.infra ? '▾' : '▸' }}</span>
+        </button>
+        <template v-if="isSidebarCollapsed || openSections.infra">
         <router-link
           to="/networks"
           class="nav-link"
@@ -210,7 +231,18 @@
           </svg>
           Volumes
         </router-link>
+        </template>
 
+        <button
+          v-if="!isSidebarCollapsed"
+          type="button"
+          class="nav-section-toggle"
+          @click="toggleSection('observability')"
+        >
+          <span>Security &amp; Tools</span>
+          <span class="nav-section-arrow">{{ openSections.observability ? '▾' : '▸' }}</span>
+        </button>
+        <template v-if="isSidebarCollapsed || openSections.observability">
         <router-link
           to="/scans"
           class="nav-link"
@@ -248,7 +280,20 @@
           {{ item.label }}
           <span v-if="featureBadge(item)" class="nav-badge">{{ featureBadge(item) }}</span>
         </router-link>
+        </template>
 
+        <div class="menu-divider" v-if="sharedState.currentUser?.is_admin"></div>
+
+        <button
+          v-if="!isSidebarCollapsed && sharedState.currentUser?.is_admin"
+          type="button"
+          class="nav-section-toggle"
+          @click="toggleSection('admin')"
+        >
+          <span>Administration</span>
+          <span class="nav-section-arrow">{{ openSections.admin ? '▾' : '▸' }}</span>
+        </button>
+        <template v-if="sharedState.currentUser?.is_admin && (isSidebarCollapsed || openSections.admin)">
         <router-link
           v-if="sharedState.currentUser?.is_admin"
           to="/health"
@@ -292,6 +337,7 @@
           {{ item.label }}
           <span v-if="featureBadge(item)" class="nav-badge">{{ featureBadge(item) }}</span>
         </router-link>
+        </template>
         <div
           class="menu-divider"
           v-if="sharedState.currentUser?.is_admin"
@@ -642,6 +688,22 @@ const showUserMenu = ref(false);
 const isMobileMenuOpen = ref(false);
 const isMobileSearchOpen = ref(false);
 const isSidebarCollapsed = ref(false);
+const defaultSections = { core: true, infra: true, observability: true, admin: false };
+const loadSavedSections = () => {
+  try {
+    const raw = localStorage.getItem("lh_sidebar_sections");
+    return raw ? { ...defaultSections, ...JSON.parse(raw) } : { ...defaultSections };
+  } catch {
+    return { ...defaultSections };
+  }
+};
+const openSections = ref(loadSavedSections());
+const toggleSection = (key) => {
+  openSections.value = { ...openSections.value, [key]: !openSections.value[key] };
+  try {
+    localStorage.setItem("lh_sidebar_sections", JSON.stringify(openSections.value));
+  } catch {}
+};
 const isFullBleedPage = computed(() => route.name === "Logs" || route.name === "Shell");
 const inventoryNotice = computed(() => {
   const paths = {

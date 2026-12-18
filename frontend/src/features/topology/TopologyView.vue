@@ -1,33 +1,33 @@
 <template>
-  <div class="p-6 max-w-6xl mx-auto space-y-6">
-    <div class="flex items-center justify-between">
+  <div class="lh-page">
+    <div class="lh-header">
       <div>
-        <h1 class="text-2xl font-bold text-white">Topology & Blast-Radius Map</h1>
-        <p class="text-sm text-slate-400">Visible containers, shared networks, volumes, and dependencies.</p>
+        <h1 class="lh-title">Topology &amp; Blast-Radius Map</h1>
+        <p class="lh-subtitle">Visible containers, shared networks, volumes, and dependencies.</p>
       </div>
-      <div class="flex gap-2">
-        <router-link to="/diagnostics" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm">Network & Volume Doctor</router-link>
-        <button @click="load" class="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-sm">Refresh</button>
+      <div class="lh-actions">
+        <router-link to="/diagnostics" class="lh-btn">Network &amp; Volume Doctor</router-link>
+        <button @click="load" class="lh-btn lh-btn-primary">Refresh</button>
       </div>
     </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-      <div v-for="(list, kind) in grouped" :key="kind" class="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
-        <div class="text-xs font-semibold uppercase text-slate-400">{{ kind }}s ({{ list.length }})</div>
-        <div v-for="n in list" :key="n.id" class="p-2 rounded bg-slate-950 border border-slate-800 text-xs flex items-center justify-between">
-          <span class="text-white truncate">{{ n.label }}</span>
-          <span v-if="n.hidden_peers" class="text-[10px] text-amber-300">+{{ n.hidden_peers }} hidden</span>
-          <span v-else-if="n.status" class="text-[10px] text-slate-400">{{ n.status }}</span>
+    <div class="lh-grid-4">
+      <div v-for="(list, kind) in grouped" :key="kind" class="lh-card">
+        <div class="lh-subtitle" style="text-transform: uppercase; font-weight: 700;">{{ kind }}s ({{ list.length }})</div>
+        <div v-for="n in list" :key="n.id" class="lh-row">
+          <span style="color: var(--text-main); font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ n.label }}</span>
+          <span v-if="n.hidden_peers" class="lh-badge lh-badge-warn">+{{ n.hidden_peers }} hidden</span>
+          <span v-else-if="n.status" class="lh-badge">{{ n.status }}</span>
         </div>
       </div>
     </div>
 
-    <div class="p-4 rounded-xl bg-slate-900 border border-slate-800">
-      <div class="text-sm font-semibold text-white mb-2">Connections ({{ graph.edges.length }})</div>
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-80 overflow-y-auto">
-        <div v-for="(e, idx) in graph.edges" :key="idx" class="px-3 py-1.5 rounded bg-slate-950 border border-slate-800 text-xs text-slate-300 flex items-center justify-between">
-          <span>{{ e.source }} → {{ e.target }}</span>
-          <span class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">{{ e.kind }}</span>
+    <div class="lh-card">
+      <strong style="color: var(--text-main); font-size: 0.92rem;">Connections ({{ graph.edges.length }})</strong>
+      <div class="lh-grid-2" style="max-height: 320px; overflow-y: auto;">
+        <div v-for="(e, idx) in graph.edges" :key="idx" class="lh-row">
+          <span style="color: var(--text-dim); font-size: 0.8rem;">{{ e.source }} → {{ e.target }}</span>
+          <span class="lh-badge lh-badge-info">{{ e.kind }}</span>
         </div>
       </div>
     </div>

@@ -1,12 +1,12 @@
 <template>
-  <div v-if="visible" class="mb-4 p-4 rounded-lg bg-slate-900/90 border border-indigo-500/30 flex flex-wrap items-center justify-between gap-3">
+  <div v-if="visible" class="lh-card" style="margin-bottom: 1rem; border-color: var(--border-active); flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between;">
     <div>
-      <div class="text-sm font-semibold text-white">Setup Progress: {{ completed }} / {{ total }} steps complete</div>
-      <div class="text-xs text-slate-400">Finish initial hardening, backup, and alert configuration.</div>
+      <strong style="color: var(--text-main); font-size: 0.92rem;">Setup Progress: {{ completed }} / {{ total }} steps complete</strong>
+      <div class="lh-subtitle">Finish initial hardening, backup, and alert configuration.</div>
     </div>
-    <div class="flex items-center gap-2">
-      <router-link to="/setup" class="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs">Open Setup Wizard</router-link>
-      <router-link to="/doctor" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs">Run Doctor</router-link>
+    <div class="lh-actions">
+      <router-link to="/setup" class="lh-btn lh-btn-primary">Open Setup Wizard</router-link>
+      <router-link to="/doctor" class="lh-btn">Run Doctor</router-link>
     </div>
   </div>
 </template>

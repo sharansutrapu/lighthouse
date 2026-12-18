@@ -1,23 +1,23 @@
 <template>
-  <div class="p-6 max-w-4xl mx-auto space-y-6">
+  <div class="lh-page">
     <div>
-      <h1 class="text-2xl font-bold text-white">AI Assists & History</h1>
-      <p class="text-sm text-slate-400">Rule-first diagnostics with optional OpenAI-compatible enrichment (30-day retention).</p>
+      <h1 class="lh-title">AI Assists &amp; History</h1>
+      <p class="lh-subtitle">Rule-first diagnostics with optional OpenAI-compatible enrichment (30-day retention).</p>
     </div>
 
-    <div v-if="cfg" class="p-4 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 flex flex-wrap gap-4">
-      <span>LLM Enabled: <strong class="text-white">{{ cfg.enabled ? 'Yes' : 'Rule-First Only' }}</strong></span>
-      <span>Model: <strong class="text-white">{{ cfg.model || 'default' }}</strong></span>
-      <span>Retention: <strong class="text-white">{{ cfg.retention_days }} days</strong></span>
+    <div v-if="cfg" class="lh-card" style="flex-direction: row; flex-wrap: wrap; gap: 1.5rem;">
+      <span class="lh-subtitle">LLM Enabled: <strong style="color: var(--text-main);">{{ cfg.enabled ? 'Yes' : 'Rule-First Only' }}</strong></span>
+      <span class="lh-subtitle">Model: <strong style="color: var(--text-main);">{{ cfg.model || 'default' }}</strong></span>
+      <span class="lh-subtitle">Retention: <strong style="color: var(--text-main);">{{ cfg.retention_days }} days</strong></span>
     </div>
 
-    <div class="space-y-2">
-      <div v-for="h in history" :key="h.id" class="p-3 rounded-lg bg-slate-900 border border-slate-800 text-xs space-y-1">
-        <div class="flex items-center justify-between">
-          <span class="font-semibold text-white">{{ h.assist }}</span>
-          <span class="text-slate-400">{{ h.username }} · {{ h.used_llm ? 'LLM' : 'Rule' }}</span>
+    <div class="lh-card">
+      <div v-for="h in history" :key="h.id" class="lh-row" style="flex-direction: column; align-items: stretch;">
+        <div class="lh-header">
+          <strong style="color: var(--text-main); font-size: 0.85rem;">{{ h.assist }}</strong>
+          <span class="lh-subtitle">{{ h.username }} · {{ h.used_llm ? 'LLM' : 'Rule' }}</span>
         </div>
-        <div class="text-slate-300">{{ h.summary }}</div>
+        <div style="font-size: 0.82rem; color: var(--text-dim);">{{ h.summary }}</div>
       </div>
     </div>
   </div>

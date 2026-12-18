@@ -1,6 +1,6 @@
 <template>
-  <div v-if="demoMode" class="mb-3 px-4 py-2 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between">
-    <span><strong>Demo Mode:</strong> Read-only sandbox environment. Mutating actions are disabled.</span>
+  <div v-if="demoMode" class="lh-alert lh-alert-warn" style="margin-bottom: 0.75rem;">
+    <strong>Demo Mode:</strong> Read-only sandbox environment. Mutating actions are disabled.
   </div>
 </template>
 

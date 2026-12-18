@@ -1,35 +1,33 @@
 <template>
-  <div class="p-6 max-w-4xl mx-auto space-y-6">
-    <div class="flex items-center justify-between">
+  <div class="lh-page">
+    <div class="lh-header">
       <div>
-        <h1 class="text-2xl font-bold text-white">Setup Checklist</h1>
-        <p class="text-sm text-slate-400">Complete these steps to harden and configure LightHouse.</p>
+        <h1 class="lh-title">Setup Checklist</h1>
+        <p class="lh-subtitle">Complete these steps to harden and configure LightHouse.</p>
       </div>
-      <button v-if="!dismissed" @click="toggleDismiss(true)" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm">
-        Dismiss Wizard
-      </button>
-      <button v-else @click="toggleDismiss(false)" class="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-sm">
-        Re-open Wizard
-      </button>
+      <button v-if="!dismissed" @click="toggleDismiss(true)" class="lh-btn">Dismiss Wizard</button>
+      <button v-else @click="toggleDismiss(false)" class="lh-btn lh-btn-primary">Re-open Wizard</button>
     </div>
 
-    <div class="w-full bg-slate-800 rounded-full h-2.5">
-      <div class="bg-indigo-500 h-2.5 rounded-full transition-all" :style="{ width: progress.percent + '%' }"></div>
+    <div class="lh-card">
+      <div class="lh-progress">
+        <div class="lh-progress-bar" :style="{ width: progress.percent + '%' }"></div>
+      </div>
+      <div class="lh-subtitle">{{ progress.completed }} of {{ progress.total }} completed ({{ progress.percent }}%)</div>
     </div>
-    <div class="text-xs text-slate-400">{{ progress.completed }} of {{ progress.total }} completed ({{ progress.percent }}%)</div>
 
-    <div class="space-y-2">
-      <div v-for="s in steps" :key="s.id" class="p-4 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between">
+    <div class="lh-card">
+      <div v-for="s in steps" :key="s.id" class="lh-row">
         <div>
-          <div class="flex items-center gap-2">
-            <span class="text-sm font-semibold" :class="s.done ? 'text-emerald-400' : 'text-slate-200'">
+          <div class="lh-actions">
+            <strong :style="{ color: s.done ? 'var(--success)' : 'var(--text-main)', fontSize: '0.9rem' }">
               {{ s.done ? '✓' : '○' }} {{ s.title }}
-            </span>
-            <span v-if="s.required" class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">Required</span>
+            </strong>
+            <span v-if="s.required" class="lh-badge lh-badge-warn">Required</span>
           </div>
-          <div class="text-xs text-slate-400 mt-0.5">{{ s.detail }}</div>
+          <div class="lh-subtitle">{{ s.detail }}</div>
         </div>
-        <router-link v-if="s.route && !s.done" :to="s.route" class="px-3 py-1 rounded bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/30 text-xs">
+        <router-link v-if="s.route && !s.done" :to="s.route" class="lh-btn lh-btn-primary">
           Configure →
         </router-link>
       </div>

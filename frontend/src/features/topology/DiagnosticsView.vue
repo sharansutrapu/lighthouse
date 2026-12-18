@@ -1,29 +1,31 @@
 <template>
-  <div class="p-6 max-w-4xl mx-auto space-y-6">
-    <h1 class="text-2xl font-bold text-white">Network & Volume Diagnostics</h1>
+  <div class="lh-page">
+    <h1 class="lh-title">Network &amp; Volume Diagnostics</h1>
 
-    <div class="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
-      <div class="text-sm font-semibold text-white">Network Probe (DNS / TCP)</div>
-      <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
-        <input v-model="host" placeholder="target host (e.g. google.com)" class="sm:col-span-2 px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-sm text-white" />
-        <select v-model="mode" class="px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-sm text-white">
+    <div class="lh-card">
+      <strong style="color: var(--text-main);">Network Probe (DNS / TCP)</strong>
+      <div class="lh-grid-3">
+        <input v-model="host" placeholder="target host (e.g. 1.1.1.1)" class="lh-input" />
+        <select v-model="mode" class="lh-input">
           <option value="dns">DNS Lookup</option>
           <option value="tcp">TCP Connect</option>
         </select>
-        <input v-if="mode === 'tcp'" v-model.number="port" type="number" placeholder="Port" class="px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-sm text-white" />
+        <input v-if="mode === 'tcp'" v-model.number="port" type="number" placeholder="Port" class="lh-input" />
       </div>
-      <button @click="runProbe" class="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs">Run Probe</button>
-      <pre v-if="probeResult" class="p-3 rounded bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{{ JSON.stringify(probeResult, null, 2) }}</pre>
+      <div class="lh-actions">
+        <button @click="runProbe" class="lh-btn lh-btn-primary">Run Probe</button>
+      </div>
+      <pre v-if="probeResult" class="lh-code">{{ JSON.stringify(probeResult, null, 2) }}</pre>
     </div>
 
-    <div class="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
-      <div class="text-sm font-semibold text-white">Read-Only Volume Explorer (Admin)</div>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-        <input v-model="volume" placeholder="Volume name" class="px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-sm text-white" />
-        <input v-model="volPath" placeholder="/" class="px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-sm text-white" />
-        <button @click="browseVol" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs">List Directory</button>
+    <div class="lh-card">
+      <strong style="color: var(--text-main);">Read-Only Volume Explorer (Admin)</strong>
+      <div class="lh-grid-3">
+        <input v-model="volume" placeholder="Volume name" class="lh-input" />
+        <input v-model="volPath" placeholder="/" class="lh-input" />
+        <button @click="browseVol" class="lh-btn">List Directory</button>
       </div>
-      <pre v-if="volOut" class="p-3 rounded bg-slate-950 border border-slate-800 text-xs text-emerald-300 overflow-x-auto">{{ volOut }}</pre>
+      <pre v-if="volOut" class="lh-code">{{ volOut }}</pre>
     </div>
   </div>
 </template>

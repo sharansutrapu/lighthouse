@@ -1,61 +1,55 @@
 <template>
-  <div class="p-6 max-w-5xl mx-auto space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <div class="lh-page">
+    <div class="lh-header">
       <div>
-        <h1 class="text-2xl font-bold text-white">System Doctor & Diagnostics</h1>
-        <p class="text-sm text-slate-400">Runtime, security, storage, backup, and proxy self-checks.</p>
+        <h1 class="lh-title">System Doctor &amp; Diagnostics</h1>
+        <p class="lh-subtitle">Runtime, security, storage, backup, and proxy self-checks.</p>
       </div>
-      <div class="flex items-center gap-2">
-        <button @click="loadDoctor" :disabled="loading" class="px-3 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm">
+      <div class="lh-actions">
+        <button @click="loadDoctor" :disabled="loading" class="lh-btn">
           {{ loading ? 'Running...' : 'Re-run Checks' }}
         </button>
-        <button @click="createSnapshot" :disabled="snapLoading" class="px-3 py-2 rounded bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 text-sm">
+        <button @click="createSnapshot" :disabled="snapLoading" class="lh-btn lh-btn-warn">
           {{ snapLoading ? 'Snapshotting...' : 'Pre-Upgrade Snapshot' }}
         </button>
-        <a href="/api/admin/support-bundle" class="px-3 py-2 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-sm">
+        <a href="/api/admin/support-bundle" class="lh-btn lh-btn-primary">
           Download Support Bundle
         </a>
       </div>
     </div>
 
-    <div v-if="error" class="p-3 rounded bg-red-950/60 border border-red-500/40 text-red-200 text-sm">{{ error }}</div>
-    <div v-if="snapMsg" class="p-3 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-sm">{{ snapMsg }}</div>
+    <div v-if="error" class="lh-alert lh-alert-err">{{ error }}</div>
+    <div v-if="snapMsg" class="lh-alert lh-alert-ok">{{ snapMsg }}</div>
 
-    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-      <div class="p-3 rounded-lg bg-slate-900 border border-slate-800">
-        <div class="text-xs text-slate-400">Passing</div>
-        <div class="text-xl font-semibold text-emerald-400">{{ summary.pass }}</div>
+    <div class="lh-grid-4">
+      <div class="lh-card">
+        <div class="lh-subtitle">Passing</div>
+        <div style="font-size: 1.35rem; font-weight: 700; color: var(--success);">{{ summary.pass }}</div>
       </div>
-      <div class="p-3 rounded-lg bg-slate-900 border border-slate-800">
-        <div class="text-xs text-slate-400">Warnings</div>
-        <div class="text-xl font-semibold text-amber-400">{{ summary.warn }}</div>
+      <div class="lh-card">
+        <div class="lh-subtitle">Warnings</div>
+        <div style="font-size: 1.35rem; font-weight: 700; color: var(--warning);">{{ summary.warn }}</div>
       </div>
-      <div class="p-3 rounded-lg bg-slate-900 border border-slate-800">
-        <div class="text-xs text-slate-400">Failures</div>
-        <div class="text-xl font-semibold text-red-400">{{ summary.fail }}</div>
+      <div class="lh-card">
+        <div class="lh-subtitle">Failures</div>
+        <div style="font-size: 1.35rem; font-weight: 700; color: var(--error);">{{ summary.fail }}</div>
       </div>
-      <div class="p-3 rounded-lg bg-slate-900 border border-slate-800">
-        <div class="text-xs text-slate-400">Total Checks</div>
-        <div class="text-xl font-semibold text-white">{{ summary.total }}</div>
+      <div class="lh-card">
+        <div class="lh-subtitle">Total Checks</div>
+        <div style="font-size: 1.35rem; font-weight: 700; color: var(--text-main);">{{ summary.total }}</div>
       </div>
     </div>
 
-    <div class="space-y-2">
-      <div v-for="c in checks" :key="c.id" class="p-4 rounded-lg bg-slate-900 border border-slate-800 flex items-start justify-between gap-4">
-        <div class="space-y-1">
-          <div class="flex items-center gap-2">
-            <span class="text-xs uppercase px-2 py-0.5 rounded font-semibold"
-              :class="{
-                'bg-emerald-500/20 text-emerald-300': c.status === 'pass',
-                'bg-amber-500/20 text-amber-300': c.status === 'warn',
-                'bg-red-500/20 text-red-300': c.status === 'fail',
-                'bg-sky-500/20 text-sky-300': c.status === 'info',
-              }">{{ c.status }}</span>
-            <span class="text-xs text-slate-500 uppercase">{{ c.category }}</span>
-            <span class="font-medium text-white">{{ c.title }}</span>
+    <div class="lh-card">
+      <div v-for="c in checks" :key="c.id" class="lh-row" style="align-items: flex-start;">
+        <div style="display: flex; flex-direction: column; gap: 0.25rem;">
+          <div class="lh-actions">
+            <span class="lh-badge" :class="badgeClass(c.status)">{{ c.status }}</span>
+            <span class="lh-badge">{{ c.category }}</span>
+            <strong style="color: var(--text-main); font-size: 0.9rem;">{{ c.title }}</strong>
           </div>
-          <div class="text-sm text-slate-300">{{ c.detail }}</div>
-          <div v-if="c.fix_hint" class="text-xs text-amber-300/90">Fix: {{ c.fix_hint }}</div>
+          <div style="font-size: 0.85rem; color: var(--text-dim);">{{ c.detail }}</div>
+          <div v-if="c.fix_hint" style="font-size: 0.78rem; color: var(--warning);">Fix: {{ c.fix_hint }}</div>
         </div>
       </div>
     </div>
@@ -72,6 +66,13 @@ const loading = ref(false)
 const snapLoading = ref(false)
 const error = ref('')
 const snapMsg = ref('')
+
+function badgeClass(status) {
+  if (status === 'pass') return 'lh-badge-ok'
+  if (status === 'warn') return 'lh-badge-warn'
+  if (status === 'fail') return 'lh-badge-danger'
+  return 'lh-badge-info'
+}
 
 async function loadDoctor() {
   loading.value = true
