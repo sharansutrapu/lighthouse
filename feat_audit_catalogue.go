@@ -396,6 +396,21 @@ var auditEventCatalogue = map[string]string{
 	"UPDATE_APPROVAL_REQUEST": auditCatContainer,
 	"UPDATE_APPROVE":          auditCatContainer,
 	"UPDATE_DENY":             auditCatContainer,
+
+	// Wave 2 (GitOps2, Metrics, Logs)
+	"GITOPS_AUTO_HEAL":         auditCatGitOps,
+	"GITOPS_DEPLOY_KEY_ROTATE": auditCatGitOps,
+	"GITOPS_APPROVE":           auditCatGitOps,
+	"GITOPS_ROLLBACK":          auditCatGitOps,
+	"GITOPS_PIN":               auditCatGitOps,
+	"GITOPS_UNPIN":             auditCatGitOps,
+	"GITOPS_WEBHOOK_ROTATE":    auditCatGitOps,
+	"METRICS_CHECK_CREATE":     auditCatSettings,
+	"METRICS_CHECK_UPDATE":     auditCatSettings,
+	"METRICS_CHECK_DELETE":     auditCatSettings,
+	"LOG_VIEW_CREATE":          auditCatSettings,
+	"LOG_VIEW_UPDATE":          auditCatSettings,
+	"LOG_VIEW_DELETE":          auditCatSettings,
 }
 
 // auditAllCategories lists the supported filter categories in display order.

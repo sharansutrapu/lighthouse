@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/client"
+	"gorm.io/gorm"
 )
 
 func registerGitOps2Routes(r *echo.Group, _ *client.Client) {
@@ -34,18 +36,48 @@ func generateGitOps2WebhookSecret() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+func gitopsCaller(c echo.Context) (*UserClaims, bool) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		_ = jsonError(c, http.StatusUnauthorized, "Authentication required")
+		return nil, false
+	}
+	if db.GormDB != nil && claims.ID > 0 {
+		var u db.User
+		if err := db.GormDB.First(&u, claims.ID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return claims, true
+			}
+			_ = jsonError(c, http.StatusUnauthorized, "Authentication required")
+			return nil, false
+		}
+		fresh := *claims
+		if err := refreshClaimsFromDBOpts(&fresh, false); err != nil {
+			_ = jsonError(c, http.StatusUnauthorized, "Authentication required")
+			return nil, false
+		}
+		return &fresh, true
+	}
+	return claims, true
+}
+
 func loadAuthorizedGitOps2Project(c echo.Context, requireEdit bool) (*UserClaims, *db.GitProject, bool) {
-	caller, ok := liveCaller(c)
+	rawID := c.Param("id")
+	if strings.Contains(rawID, "/") || strings.Contains(rawID, "..") {
+		_ = jsonError(c, http.StatusBadRequest, "Invalid project ID")
+		return nil, nil, false
+	}
+	projectID, ok := parseUintParam(rawID)
+	if !ok {
+		_ = jsonError(c, http.StatusNotFound, "Project not found")
+		return nil, nil, false
+	}
+	caller, ok := gitopsCaller(c)
 	if !ok {
 		return nil, nil, false
 	}
 	if requireEdit && !caller.IsAdmin && !caller.CanEditDeployments {
 		_ = jsonError(c, http.StatusForbidden, "Access Denied")
-		return nil, nil, false
-	}
-	projectID, ok := parseUintParam(c.Param("id"))
-	if !ok {
-		_ = jsonError(c, http.StatusNotFound, "Project not found")
 		return nil, nil, false
 	}
 	var project db.GitProject
@@ -54,8 +86,12 @@ func loadAuthorizedGitOps2Project(c echo.Context, requireEdit bool) (*UserClaims
 		return nil, nil, false
 	}
 	if !caller.IsAdmin {
-		if isExcludedContainer(project.Name, "") || !matchesAuthorizedContainer(caller.ID, project.Name) {
+		if isExcludedContainer(project.Name, "") {
 			_ = jsonError(c, http.StatusNotFound, "Project not found")
+			return nil, nil, false
+		}
+		if !matchesAuthorizedContainer(caller.ID, project.Name) {
+			_ = jsonError(c, http.StatusForbidden, "Security Restriction: You are not authorized to interact with this project resource.")
 			return nil, nil, false
 		}
 	}

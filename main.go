@@ -2479,6 +2479,30 @@ func handleGETContainersIdLogsDownload(cli *client.Client) echo.HandlerFunc {
 	}
 }
 
+func logsAuthorizeContainer(ctx context.Context, cli *client.Client, claims *UserClaims, id string) (bool, int, string) {
+	if !isValidContainerID(id) {
+		return false, http.StatusBadRequest, "Invalid container ID"
+	}
+	insp, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return false, http.StatusNotFound, "Container not found"
+	}
+	name := strings.TrimPrefix(strings.TrimSpace(insp.Container.Name), "/")
+	img := ""
+	isTTY := false
+	if insp.Container.Config != nil {
+		img = insp.Container.Config.Image
+		isTTY = insp.Container.Config.Tty
+	}
+	if inspectContainerExcluded(claims.IsAdmin, name, img) {
+		return false, http.StatusNotFound, "Container not found"
+	}
+	if !claims.IsAdmin && !matchesAuthorizedContainer(claims.ID, name) {
+		return false, http.StatusForbidden, "Permission Denied: You are not authorized to view logs for this container."
+	}
+	return isTTY, http.StatusOK, ""
+}
+
 // handleGETContainersIdLogs returns a bounded page of container log lines for the
 // in-app viewer, supporting tail/limit and before/until/after/since cursor paging.
 func handleGETContainersIdLogs(cli *client.Client) echo.HandlerFunc {
@@ -2488,18 +2512,14 @@ func handleGETContainersIdLogs(cli *client.Client) echo.HandlerFunc {
 		if userClaims == nil {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
-			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
+		isTTY, status, msg := logsAuthorizeContainer(c.Request().Context(), cli, userClaims, id)
+		if status != http.StatusOK {
+			return c.JSON(status, map[string]string{"error": msg})
 		}
 
 		q, err := logsParsePageQuery(c)
 		if err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
-		}
-
-		isTTY, err := logsInspectIsTTY(c.Request().Context(), cli, id)
-		if err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
 		}
 
 		lines, truncated, nextCursor, prevCursor, err := logsReadPage(c.Request().Context(), cli, id, isTTY, q)
@@ -2531,13 +2551,9 @@ func handleGETContainersIdLogsCount(cli *client.Client) echo.HandlerFunc {
 		if userClaims == nil {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 		}
-		if _, accessErr := resolveVisibleContainer(c.Request().Context(), cli, userClaims.ID, userClaims.IsAdmin, true, id); accessErr != nil {
-			return c.JSON(accessErr.Status, map[string]string{"error": accessErr.Message})
-		}
-
-		isTTY, err := logsInspectIsTTY(c.Request().Context(), cli, id)
-		if err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Container not found"})
+		isTTY, status, msg := logsAuthorizeContainer(c.Request().Context(), cli, userClaims, id)
+		if status != http.StatusOK {
+			return c.JSON(status, map[string]string{"error": msg})
 		}
 
 		count, truncated, err := logsCountLines(c.Request().Context(), cli, id, isTTY)
@@ -4200,7 +4216,7 @@ func handlePOSTAlertsRules(alertMgr *alerts.AlertManager) echo.HandlerFunc {
 // ones matching the caller's container-visibility patterns unless they're an admin.
 func handleGETGitopsProjects() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		userClaims, ok := liveCaller(c)
+		userClaims, ok := gitopsCaller(c)
 		if !ok {
 			return nil
 		}
@@ -4242,7 +4258,7 @@ func handleGETGitopsProjects() echo.HandlerFunc {
 // touches them.
 func handlePOSTGitopsProjects() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		userClaims, ok := liveCaller(c)
+		userClaims, ok := gitopsCaller(c)
 		if !ok {
 			return nil
 		}
@@ -4561,17 +4577,20 @@ func handlePOSTGitopsProjectsIdSync() echo.HandlerFunc {
 // deployed containers are left running; only the sync tracking is removed).
 func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 	return func(c echo.Context) error {
-		userClaims, ok := liveCaller(c)
+		rawID := c.Param("id")
+		if strings.Contains(rawID, "/") || strings.Contains(rawID, "..") {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid project ID"})
+		}
+		projectID, ok := parseUintParam(rawID)
+		if !ok {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+		}
+		userClaims, ok := gitopsCaller(c)
 		if !ok {
 			return nil
 		}
 		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access Denied"})
-		}
-
-		projectID, ok := parseUintParam(c.Param("id"))
-		if !ok {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
 		}
 		var project db.GitProject
 		if err := db.GormDB.First(&project, projectID).Error; err != nil {
@@ -4579,8 +4598,11 @@ func handleDELETEGitopsProjectsId() echo.HandlerFunc {
 		}
 
 		if !userClaims.IsAdmin {
-			if isExcludedContainer(project.Name, "") || !matchesAuthorizedContainer(userClaims.ID, project.Name) {
+			if isExcludedContainer(project.Name, "") {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": "Project not found"})
+			}
+			if !matchesAuthorizedContainer(userClaims.ID, project.Name) {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "Security Restriction: You are not authorized to interact with this project resource."})
 			}
 		}
 

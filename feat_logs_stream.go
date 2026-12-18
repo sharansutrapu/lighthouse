@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -208,14 +209,25 @@ func (w *logsLineWriter) Flush() {
 	}
 }
 
+func logsCopyDockerStream(dst io.Writer, src io.Reader, isTTY bool) error {
+	if isTTY {
+		_, err := io.Copy(dst, src)
+		return err
+	}
+	br := bufio.NewReader(src)
+	hdr, peekErr := br.Peek(8)
+	if peekErr == nil && len(hdr) == 8 && hdr[0] <= 2 && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0 {
+		_, err := stdcopy.StdCopy(dst, dst, br)
+		return err
+	}
+	_, err := io.Copy(dst, br)
+	return err
+}
+
 func logsStreamReader(out io.Reader, isTTY bool, maxBytes int64, onLine func(string) bool) (bytesRead int64, err error) {
 	lw := &logsLineWriter{onLine: onLine}
 	cr := &logsCountingReader{r: io.LimitReader(out, maxBytes)}
-	if isTTY {
-		_, err = io.Copy(lw, cr)
-	} else {
-		_, err = stdcopy.StdCopy(lw, lw, cr)
-	}
+	err = logsCopyDockerStream(lw, cr, isTTY)
 	if errors.Is(err, errLogsStop) {
 		err = nil
 	} else {
@@ -397,11 +409,7 @@ func logsCountLines(ctx context.Context, cli *client.Client, containerID string,
 	defer out.Close()
 
 	counter := &logsByteLineCounter{limit: logsMaxCountBytes}
-	if isTTY {
-		_, err = io.Copy(counter, out)
-	} else {
-		_, err = stdcopy.StdCopy(counter, counter, out)
-	}
+	err = logsCopyDockerStream(counter, out, isTTY)
 	if errors.Is(err, errLogsStop) {
 		err = nil
 	}
