@@ -5,13 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"lighthouse/db"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestApicli_RouteAnnotationsAndMCPCoverage(t *testing.T) {
@@ -29,28 +33,72 @@ func TestApicli_RouteAnnotationsAndMCPCoverage(t *testing.T) {
 		}
 	}
 
-	// Verify unauthenticated request to /api/openapi.json is rejected by router JWT middleware.
 	e := buildRouter(nil, nil, false)
-	req := httptest.NewRequest(http.MethodGet, "/api/openapi.json", nil)
-	req.Header.Set(headerLightHouseClient, "web")
-	rec := httptest.NewRecorder()
-	e.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 401/403 on anonymous /api/openapi.json, got %d", rec.Code)
+	var missing []string
+	for _, rt := range e.Routes() {
+		if rt.Method == "echo_route_not_found" || strings.HasPrefix(rt.Path, "/assets") || rt.Path == "/*" {
+			continue
+		}
+		if _, ok := LookupRouteAnnotation(rt.Method, rt.Path); !ok {
+			missing = append(missing, rt.Method+" "+rt.Path)
+		}
+	}
+	if len(missing) > 0 {
+		t.Fatalf("unannotated routes (%d):\n%s", len(missing), strings.Join(missing, "\n"))
 	}
 
-	// Verify non-admin viewer gets 403 on admin-annotated Wave 3 route.
-	viewer := db.User{Username: "apiviewer", IsAdmin: false, IsActive: true}
-	_ = db.GormDB.Create(&viewer).Error
-	req2 := httptest.NewRequest(http.MethodGet, "/api/admin/doctor", nil)
-	rec2 := httptest.NewRecorder()
-	c2 := e.NewContext(req2, rec2)
-	mockUserContext(c2, viewer.ID, false)
-	if err := handleGETAdminDoctor(nil)(c2); err != nil {
-		t.Fatalf("doctor handler err: %v", err)
+	// Verify EVERY non-public/non-health/non-metrics route denies anonymous callers (401/403).
+	for i, rt := range e.Routes() {
+		if rt.Method == "echo_route_not_found" || strings.HasPrefix(rt.Path, "/assets") || rt.Path == "/*" {
+			continue
+		}
+		ann, _ := LookupRouteAnnotation(rt.Method, rt.Path)
+		if ann.Class == RoutePublic || ann.Class == RouteHealth || ann.Class == RouteMetrics {
+			continue
+		}
+		p := strings.NewReplacer(":id", "1", ":name", "test", ":slug", "nginx", ":token", "tok", ":teamId", "1", ":channel", "slack").Replace(rt.Path)
+		req := httptest.NewRequest(rt.Method, p, nil)
+		req.RemoteAddr = fmt.Sprintf("10.1.%d.%d:1234", i/250, (i%250)+1)
+		req.Header.Set(headerLightHouseClient, "web")
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+			t.Fatalf("anonymous %s %s expected 401/403, got %d", rt.Method, rt.Path, rec.Code)
+		}
 	}
-	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-admin on /api/admin/doctor, got %d", rec2.Code)
+
+	// Issue a real signed JWT for a non-admin viewer and verify admin-only middleware routes return 403.
+	viewer := db.User{Username: "apiviewer", IsAdmin: false, IsActive: true, PasswordChanged: true, PasswordVersion: 1}
+	_ = db.GormDB.Create(&viewer).Error
+	claims := &UserClaims{
+		ID:              int(viewer.ID),
+		Username:        viewer.Username,
+		IsAdmin:         false,
+		IsActive:        true,
+		PasswordChanged: true,
+		PasswordVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(1 * time.Hour)),
+		},
+	}
+	tokStr, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(SECRET_KEY)
+	if err != nil {
+		t.Fatalf("sign viewer jwt: %v", err)
+	}
+	for i, rt := range e.Routes() {
+		if rt.Method == "echo_route_not_found" || !strings.HasPrefix(rt.Path, "/api/admin/") {
+			continue
+		}
+		p := strings.NewReplacer(":id", "1", ":name", "test", ":slug", "nginx", ":token", "tok", ":teamId", "1", ":channel", "slack").Replace(rt.Path)
+		req := httptest.NewRequest(rt.Method, p, nil)
+		req.RemoteAddr = fmt.Sprintf("10.2.%d.%d:1234", i/250, (i%250)+1)
+		req.Header.Set(headerLightHouseClient, "web")
+		req.Header.Set("Authorization", "Bearer "+tokStr)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
+			t.Fatalf("non-admin %s %s expected 403, got %d", rt.Method, rt.Path, rec.Code)
+		}
 	}
 }
 

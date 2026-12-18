@@ -184,6 +184,7 @@ LightHouse reads several environment variables to configure its runtime behavior
 | **`ALLOW_DELETE`** | `false` | `true`, `false` | Global setting to allow removing containers. |
 | **`ALLOW_SHELL`** / **`ALLOW_BASH`**| `false` | `true`, `false` | Global setting to allow terminal shell access. |
 | **`EXCLUDE_CONTAINERS`** | *None* | Comma-separated list | List of container names to hide from the dashboard. |
+| **`INBOX_UPDATE_CHECK_HOURS`** | `6` | Integer hours (`0` disables) | Interval for Attention Inbox image update checks. |
 | **`HUB_URL`** | *None* | `https://`, `http://`, `wss://`, or `ws://` endpoint | Hub address, required for spokes. HTTPS is converted to WSS; reverse-proxy path prefixes are preserved. |
 | **`HUB_TOKEN`** | *None* | Secure token string | Shared authorization token (required for Spokes and Hub). |
 

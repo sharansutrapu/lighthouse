@@ -43,6 +43,9 @@ func registerMCPRoutes(r *echo.Group, cli *client.Client) {
 		"Lighthouse",
 		"1.0.0",
 		server.WithToolCapabilities(true),
+		server.WithResourceCapabilities(true, false),
+		server.WithPromptCapabilities(false),
+		server.WithToolHandlerMiddleware(agentopsToolMiddleware()),
 	)
 
 	// ─── Container Inspection & Diagnostics ─────────────────────────────
@@ -321,9 +324,13 @@ func registerMCPRoutes(r *echo.Group, cli *client.Client) {
 		}
 	}
 
-	// Register MCP SSE endpoints
+	// Register MCP SSE & Streamable HTTP endpoints
 	r.GET("/mcp/sse", injectClaims(sseServer.SSEHandler()))
 	r.POST("/mcp/message", injectClaims(sseServer.MessageHandler()))
+	streamHTTP := server.NewStreamableHTTPServer(mcpServer)
+	r.GET("/mcp/stream", injectClaims(streamHTTP))
+	r.POST("/mcp/stream", injectClaims(streamHTTP))
+	r.DELETE("/mcp/stream", injectClaims(streamHTTP))
 }
 
 // Helper to check if a user is authorized for a specific container name

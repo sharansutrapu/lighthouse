@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,8 @@ import (
 	"lighthouse/db"
 
 	"github.com/labstack/echo/v4"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/moby/moby/client"
 )
 
@@ -157,6 +160,44 @@ func agentopsSanitizeOutput(text string) string {
 func agentopsWrapUntrusted(source, text string) string {
 	clean := agentopsSanitizeOutput(text)
 	return "<<<UNTRUSTED_DATA source=\"" + strings.ReplaceAll(source, `"`, "") + "\">>>\n" + clean + "\n<<<END_UNTRUSTED_DATA>>>"
+}
+
+// agentopsToolMiddleware enforces per-actor rate/destructive budgets, records
+// argument-hashed invocation logs, and sanitizes text responses for secrets.
+func agentopsToolMiddleware() server.ToolHandlerMiddleware {
+	return func(next server.ToolHandlerFunc) server.ToolHandlerFunc {
+		return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			toolName := req.Params.Name
+			cls := agentopsClassifyTool(toolName)
+			actor := "anonymous"
+			if claims, ok := ctx.Value("userClaims").(*UserClaims); ok && claims != nil {
+				actor = claims.Username
+				if claims.PAT != nil && !claims.PAT.allows(cls.Scope) {
+					agentopsRecordInvocation(actor, toolName, "denied", "PAT missing scope "+cls.Scope, req.Params.Arguments)
+					return mcp.NewToolResultError("PAT lacks required scope: " + cls.Scope), nil
+				}
+			}
+			if !agentopsCheckBudget(actor, cls.Destructive, time.Now().UTC()) {
+				agentopsRecordInvocation(actor, toolName, "rate_limited", "budget exceeded", req.Params.Arguments)
+				return mcp.NewToolResultError("Agent rate/destructive budget exceeded"), nil
+			}
+			res, err := next(ctx, req)
+			if err != nil {
+				agentopsRecordInvocation(actor, toolName, "error", err.Error(), req.Params.Arguments)
+				return res, err
+			}
+			agentopsRecordInvocation(actor, toolName, "allowed", "ok", req.Params.Arguments)
+			if res != nil {
+				for i := range res.Content {
+					if tc, ok := res.Content[i].(mcp.TextContent); ok {
+						tc.Text = agentopsSanitizeOutput(tc.Text)
+						res.Content[i] = tc
+					}
+				}
+			}
+			return res, nil
+		}
+	}
 }
 
 func handleGETAdminAgentActivity() echo.HandlerFunc {
