@@ -48,7 +48,7 @@ LightHouse is built to scale with your infrastructure, offering two distinct dep
 Manage your Docker infrastructure using modern GitOps practices:
 - **Continuous Sync:** Connect GitHub, GitLab, or Bitbucket repositories directly to LightHouse.
 - **Automated Deployments:** LightHouse automatically polls for changes and executes `docker compose up -d` whenever your `docker-compose.yml` updates.
-- **Private Repositories:** Full support for authentication tokens to securely pull private stacks.
+- **Private Repositories:** Supports access tokens and per-project SSH deploy keys (with pinned host keys) to securely pull private stacks.
 - **Deployment History:** Maintains a complete, easily accessible history of all deployment attempts, sync statuses, and execution logs.
 
 ### 🛡️ Vulnerability Scanning (Trivy)
@@ -59,7 +59,7 @@ Keep your infrastructure secure with native image scanning:
 
 ### 🧭 Security Posture & Runtime Detections
 Know what is risky on your Docker host before and while it is exploited:
-- **Posture score:** About 28 benchmark-style checks of every container (privileged mode, mounted Docker socket, root user, missing limits, floating tags, secret-looking environment variables, ports on `0.0.0.0` ...), every image in use (critical/high CVEs from your Trivy scans, age) and the Docker host (end-of-life engine, log rotation, live-restore, insecure registries, API exposed without TLS). Re-evaluated every 15 minutes and whenever a container is created, started or updated; each finding explains how to fix it, and memory/CPU/PIDs limits and restart policy are one-click fixes with a dry run. Accept a risk (admins, up to 90 days) or watch the score trend.
+- **Posture score:** 28 benchmark-style checks of every container (privileged mode, mounted Docker socket, root user, missing limits, floating tags, secret-looking environment variables, ports on `0.0.0.0` ...), every image in use (critical/high CVEs from your Trivy scans, age) and the Docker host (end-of-life engine, log rotation, live-restore, insecure registries, API exposed without TLS). Re-evaluated every 15 minutes and whenever a container is created, started or updated; each finding explains how to fix it, and memory/CPU/PIDs limits and restart policy are one-click fixes with a dry run. Accept a risk (admins, up to 90 days) or watch the score trend.
 - **Runtime detections:** Rules over the live Docker event stream, tagged with MITRE ATT&CK for Containers: `docker exec` and containers created **outside LightHouse**, privileged or socket-mounting containers, images from registries outside your allow-list, new public ports, changes to LightHouse's own container, restart storms. New detections reach the audit log, alerts and the Attention Inbox.
 - **Respects RBAC:** Restricted users only see findings and detections about containers they may see; the host score is for admins and system-health users. Environment values are never stored or shown.
 
@@ -75,7 +75,7 @@ Supercharge your AI agents with direct access to your Docker infrastructure:
 
 ### 🚨 Alerting & Webhooks
 Never miss a critical event with the highly customizable Alerting Engine:
-- **Extensive Rules:** Comes with 17 default alert rules covering CPU/Memory spikes, container crashes, OOM kills, and more.
+- **Comes with default alert rules** covering CPU/Memory spikes, container crashes, OOM kills, low storage, failed health checks, failed GitOps syncs and backups, new vulnerabilities, and more. Most are disabled until you enable them.
 - **Resource Thresholds:** Set specific CPU and Memory limits (e.g., alert if CPU > 80% for 5 minutes).
 - **Log Pattern Matching:** Trigger alerts when specific Regex patterns or error strings appear in a container's log stream.
 - **System & Feature Events:** Trigger notifications on critical platform events like container crashes, OOM kills, Vulnerability Scan results, GitOps deployment status, and database Backup results.
@@ -127,8 +127,8 @@ Enterprise-grade security controls to keep your team and infrastructure safe:
 - **Projects, Environments & Owners:** Services are grouped automatically from Compose labels (or `lighthouse.project`), with an environment (`lighthouse.env`: `prod`, `staging`, `dev`, …), an owner team (`lighthouse.owner`) and a runbook, shown on the Projects page and on every container's page. Administrators can edit all of it and override individual containers.
 - **BOLA Protection:** Robust Broken Object Level Authorization (BOLA) defenses ensure that users can only access endpoints and actions authorized for their assigned containers and GitOps projects.
 - **Complete Audit Trails:** Every administrative action, shell session, and container operation is permanently recorded in the Audit Logs, tracking exactly *who* did *what* and *when*.
-- **Single Sign-On (SSO):** Authenticate using Google OAuth securely.
-- **Automated Validation:** The platform is rigorously tested with an automated End-to-End validation suite (`e2e_validator.py`) to prevent regressions in security policies and critical path APIs.
+- **Single Sign-On (SSO):** Authenticate with Google OAuth or any OpenID Connect provider, with optional TOTP multi-factor authentication for local accounts.
+- **Automated Validation:** The Go test suites and an isolated Docker-in-Docker integration fleet (`tests/integration`) guard security policies and critical-path APIs against regressions. See [docs/VERIFICATION_MATRIX.md](docs/VERIFICATION_MATRIX.md).
 
 ---
 
@@ -169,10 +169,10 @@ LightHouse reads several environment variables to configure its runtime behavior
 | **`LIGHTHOUSE_MODE`** | `standalone` | `standalone`, `hub`, `spoke` | The node operational mode. |
 | **`NODE_NAME`** | *Hostname* | Any unique string | Unique identifier for the node (used in metrics partitioning). |
 | **`DB_TYPE`** | `sqlite` | `sqlite`, `postgres` | The database engine type. |
-| **`DB_DSN`** | *None* | Connection URL string | The database connection string (DSN) for PostgreSQL or SQLite. |
-| **`DB_PATH`** | `/app/data/lighthouse.db` | Directory path or `:memory:` | The path to the SQLite file. Falls back to `:memory:` if auth is disabled. |
-| **`PORT`** | `8000` | Any port number | The network serving port. |
-| **`SECRET_KEY`** | *Generated on first boot* | Any secure string (16+ characters) | The signing key for JWT tokens. If unset (or set to a well-known placeholder), LightHouse generates a random key and persists it next to the database (`SECRET_KEY_FILE` overrides the location) so sessions survive restarts. Set it explicitly when running several replicas. |
+| **`DB_DSN`** | *None* | Connection string | The PostgreSQL DSN (required when `DB_TYPE=postgres`). For SQLite it overrides `DB_PATH`. |
+| **`DB_PATH`** | `/app/data/lighthouse.db` | File path or `:memory:` | The path to the SQLite file (`:memory:` keeps nothing on disk). |
+| **`PORT`** | `8000` | Any port number | The network serving port. Spokes open no listener. |
+| **`SECRET_KEY`** | *Generated on first boot* | Any secure string (32+ characters) | The signing key for JWT tokens. If unset (or set to a well-known placeholder), LightHouse generates a random key and persists it next to the database (`SECRET_KEY_FILE` overrides the location) so sessions survive restarts. Set it explicitly when running several replicas. |
 | **`ADMIN_PASSWORD`** | *Random, printed once* | 8+ characters | Initial password for the seeded `admin` account. Leave it unset to get a random one-time password in the startup log. It must be changed at first login either way. |
 | **`LIGHTHOUSE_FORCE_LOCAL_LOGIN`** | *Unset* | `true` | Recovery switch: re-enables password sign-in even when it was turned off in *Admin → Identity* (for example after a single sign-on provider broke). |
 | **`CLIENT_ACCESS`** | `strict` | `strict`, `off` | Enforces CORS Origin header validation for clients. |
@@ -185,10 +185,21 @@ LightHouse reads several environment variables to configure its runtime behavior
 | **`ALLOW_SHELL`** / **`ALLOW_BASH`**| `false` | `true`, `false` | Global setting to allow terminal shell access. |
 | **`EXCLUDE_CONTAINERS`** | *None* | Comma-separated list | List of container names to hide from the dashboard. |
 | **`INBOX_UPDATE_CHECK_HOURS`** | `6` | Integer hours (`0` disables) | Interval for Attention Inbox image update checks. |
-| **`HUB_URL`** | *None* | `https://`, `http://`, `wss://`, or `ws://` endpoint | Hub address, required for spokes. HTTPS is converted to WSS; reverse-proxy path prefixes are preserved. |
-| **`HUB_TOKEN`** | *None* | Secure token string | Shared authorization token (required for Spokes and Hub). |
+| **`HUB_URL`** | *None* | `https://`, `http://`, `wss://`, or `ws://` endpoint | Hub address, required for spokes. HTTPS is converted to WSS; reverse-proxy path prefixes are preserved. A spoke refuses plain `http://`/`ws://` to a non-loopback host unless `HUB_ALLOW_INSECURE_WS=true`. |
+| **`HUB_TOKEN`** | *None* | Secure token string | Shared authorization token, required by spokes and by the hub (unless the hub sets `HUB_REQUIRE_NODE_TOKENS=true`). |
+| **`HUB_REQUIRE_NODE_TOKENS`** | `false` | `true`, `false` | Hub only: refuse the shared `HUB_TOKEN` and accept only per-node tokens enrolled by an administrator. |
+| **`HUB_ALLOW_INSECURE_WS`** | `false` | `true`, `false` | Spoke only: allow an unencrypted connection to a non-loopback hub on a network you trust. |
+| **`METRICS_TOKEN`** | *None* | Secure token string | When set, `/metrics` requires `Authorization: Bearer <token>`. Without it the endpoint is open. |
+| **`UPDATES_CHECK_HOURS`** | `6` | Integer hours (`0` disables) | Interval of the image update checker. |
+| **`ENV`** | *None* | `production` | Disables the localhost origin bypass. |
+| **`TRIVY_SCAN_DIR`** | *System temp dir* | Absolute path | Where exported images are staged for scanning. In a container, bind-mount a directory at the same path inside the container and on the Docker host and set this to it (see [Vulnerability scanning in containers](#vulnerability-scanning-in-containers)). |
+| **`TRIVY_SCAN_DIR_HOST`** | *None* | Absolute path | Host-side path of `TRIVY_SCAN_DIR` when the two differ. |
+| **`TRIVY_IMAGE`** | *Pinned `aquasec/trivy` digest* | Image reference | Scanner image. |
+| **`TRIVY_MEMORY_LIMIT`** / **`TRIVY_CPU_LIMIT`** | `2g` / `2` | e.g. `4g` / `1.5` | Resource limits of the scanner container. |
+| **`TRIVY_MAX_IMAGE_BYTES`** | `4294967296` (4 GiB) | Bytes, up to 64 GiB | Largest image that will be exported for scanning. |
+| **`SUPPLY_EPSS_URL`** / **`SUPPLY_KEV_URL`** | FIRST EPSS / CISA KEV feeds | `https://` URL | Mirrors for the exploit-likelihood feeds. |
 
-*(Note: The LightHouse container itself is always hidden from the dashboard)*
+*(Note: The LightHouse container itself is hidden from non-administrators.)*
 
 ---
 
@@ -198,7 +209,6 @@ LightHouse reads several environment variables to configure its runtime behavior
 The quickest way to get started on a single node:
 
 ```yaml
-version: '3.8'
 services:
   lighthouse:
     image: sharankumar619/lighthouse:latest
@@ -208,26 +218,41 @@ services:
       - "8000:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/lighthouse/scan:/var/lib/lighthouse/scan
       - lighthouse-data:/app/data
     environment:
       # SECRET_KEY is generated and persisted in the data volume automatically.
       - DB_TYPE=sqlite
       - DB_PATH=/app/data/lighthouse.db
+      - TRIVY_SCAN_DIR=/var/lib/lighthouse/scan
 
 volumes:
   lighthouse-data:
 ```
+
+> **Security:** mounting the Docker socket gives LightHouse root-equivalent
+> control of the host. Put it behind TLS (a reverse proxy) and only expose it to
+> people you would trust with that access.
+
+### Vulnerability scanning in containers
+Scans export the image to a directory and mount it into a short-lived Trivy
+container **through the Docker daemon**, so the daemon must see that directory
+at the same path as LightHouse does. That is what the
+`/var/lib/lighthouse/scan` bind mount and `TRIVY_SCAN_DIR` above provide; if the
+host path differs, also set `TRIVY_SCAN_DIR_HOST`. Without them scans fail with
+"bind source path does not exist". Spokes and hubs that scan their own images
+need the same mount.
 
 ## Hub & Spoke (PostgreSQL)
 
 Use one strong `HUB_TOKEN` shared by the hub and its spokes, and a stable,
 unique `NODE_NAME` for every node. A reachable PostgreSQL server and a TLS
 reverse proxy are prerequisites for the examples below. Keep database TLS
-enabled for production connections outside a trusted local network.
+enabled (`sslmode=require` or stricter) for production connections outside a
+trusted local network.
 
 **1. Deploy the Hub**
 ```yaml
-version: '3.8'
 services:
   lighthouse-hub:
     image: sharankumar619/lighthouse:latest
@@ -239,15 +264,16 @@ services:
       - NODE_NAME=hub-primary
       - HUB_TOKEN=${HUB_TOKEN:?Set the shared hub token}
       - DB_TYPE=postgres
-      - DB_DSN=host=db user=lighthouse password=secure dbname=lighthouse port=5432 sslmode=disable
+      - DB_DSN=host=db user=lighthouse password=${DB_PASSWORD:?Set the database password} dbname=lighthouse port=5432 sslmode=require
       - SECRET_KEY=${SECRET_KEY:?Set a random signing secret, e.g. openssl rand -base64 32}
+      - TRIVY_SCAN_DIR=/var/lib/lighthouse/scan
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/lighthouse/scan:/var/lib/lighthouse/scan
 ```
 
 **2. Deploy a Spoke on a target node**
 ```yaml
-version: '3.8'
 services:
   lighthouse-spoke:
     image: sharankumar619/lighthouse:latest
@@ -257,14 +283,22 @@ services:
       - NODE_NAME=edge-east-01
       - HUB_URL=https://hub.example.com
       - HUB_TOKEN=${HUB_TOKEN:?Set the same token as the hub}
+      - TRIVY_SCAN_DIR=/var/lib/lighthouse/scan
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/lighthouse/scan:/var/lib/lighthouse/scan
 ```
 
 Upgrade the hub first, then each spoke. Nodes sharing a `NODE_NAME` replace
 each other's connections and cause repeated disconnects. See
-[architecture and protocol details](docs/ARCHITECTURE.md) and the
-[upgrade review](docs/UPGRADE_REVIEW.md) for compatibility notes and checks.
+[architecture and protocol details](docs/ARCHITECTURE.md) for compatibility
+notes.
+
+## Command line
+The same binary offers administration commands, for example
+`docker exec lighthouse lighthouse reset-password admin '<new password>'`.
+Run `lighthouse help` for the full list (`config`, `doctor`, `reset-mfa`,
+`secrets`, `snapshot`, `restore`, `rollback-db`, `version`).
 
 ---
 
@@ -331,7 +365,7 @@ sequenceDiagram
 
     Note over Spoke, Hub: Spoke starts connection loop
     Spoke->>Hub: GET /api/spoke/connect?node_id=NODE_ID with Bearer authorization
-    Note over Hub: Hub validates token matching HUB_TOKEN
+    Note over Hub: Hub validates the bearer token (HUB_TOKEN or an enrolled per-node token)
     alt Invalid Token
         Hub-->>Spoke: HTTP 401 Unauthorized
     else Valid Token
@@ -342,7 +376,7 @@ sequenceDiagram
             Spoke->>Spoke: Poll Docker daemon ContainerList()
             Spoke->>Hub: Push WS Text Frame: {type: "containers", data: [...] }
             Hub->>Hub: Update GlobalHub.SpokeContainers[NODE_ID]
-        and Stats Push (Every 30s)
+        and Stats Push (periodic)
             Spoke->>Spoke: Collect stats CPU / Mem / Network / IO
             Spoke->>Hub: Push WS Text Frame: {type: "stat" / "system_stat", data: [...] }
             Hub->>DB: Save stat row to Central DB
@@ -381,13 +415,13 @@ sequenceDiagram
         Mgr->>DB: Read last_commit and status
         alt Commit SHA is different OR Status != "synced"
             Mgr->>DB: Update project status to "pending"
-            Mgr->>Docker: Execute "docker compose -f docker-compose.yml up -d"
+            Mgr->>Docker: Execute "docker compose -p proj_ID -f docker-compose.yml up -d --remove-orphans"
             alt Success
                 Mgr->>DB: Insert GitDeployment (status: "success", logs: stdout)
                 Mgr->>DB: Update GitProject (status: "synced", last_commit: SHA)
             else Failure
                 Mgr->>DB: Insert GitDeployment (status: "failed", logs: stderr)
-                Mgr->>DB: Update GitProject (status: "failed")
+                Mgr->>DB: Update GitProject (status: "failed", retry after exponential back-off)
             end
         else No Changes
             Note over Mgr: Skip deployment

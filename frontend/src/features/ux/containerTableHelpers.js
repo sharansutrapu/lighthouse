@@ -87,6 +87,12 @@ export function extractStackName(c) {
   ).trim();
 }
 
+// compareText orders strings case-insensitively with embedded numbers compared
+// by value, so "web-2" sorts before "web-10" and "10.0.0.2" before "10.0.0.10".
+function compareText(a, b) {
+  return String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+}
+
 export function sortContainers(list, sortKey = 'name', sortDir = 'asc') {
   const dir = sortDir === 'desc' ? -1 : 1;
   return [...(list || [])].sort((a, b) => {
@@ -96,34 +102,34 @@ export function sortContainers(list, sortKey = 'name', sortDir = 'asc') {
     let cmp = 0;
     switch (sortKey) {
       case 'node':
-        cmp = String(a.node_id || '').localeCompare(String(b.node_id || ''));
+        cmp = compareText(a.node_id, b.node_id);
         break;
       case 'image':
-        cmp = String(a.image || '').localeCompare(String(b.image || ''));
+        cmp = compareText(a.image, b.image);
         break;
       case 'created':
         cmp = (Number(a.created) || 0) - (Number(b.created) || 0);
         break;
       case 'status':
-        cmp = String(a.status || '').localeCompare(String(b.status || ''));
+        cmp = compareText(a.status, b.status);
         break;
       case 'state':
-        cmp = String(a.state || '').localeCompare(String(b.state || ''));
+        cmp = compareText(a.state, b.state);
         break;
       case 'health':
-        cmp = extractHealthStatus(a).label.localeCompare(extractHealthStatus(b).label);
+        cmp = compareText(extractHealthStatus(a).label, extractHealthStatus(b).label);
         break;
       case 'ip':
-        cmp = extractIPAddress(a).localeCompare(extractIPAddress(b));
+        cmp = compareText(extractIPAddress(a), extractIPAddress(b));
         break;
       case 'name':
       default:
-        cmp = String(a.name || '').localeCompare(String(b.name || ''));
+        cmp = compareText(a.name, b.name);
         break;
     }
 
     if (cmp !== 0) return cmp * dir;
-    return String(a.name || '').localeCompare(String(b.name || ''));
+    return compareText(a.name, b.name);
   });
 }
 

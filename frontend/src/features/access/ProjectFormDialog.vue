@@ -1,8 +1,15 @@
 <template>
-  <AccessModal :title="project ? `Edit ${project.name}` : 'New project'" @close="emit('close')">
+  <AccessModal :title="project ? `Edit ${project.name}` : 'New project'" :busy="busy" @close="emit('close')">
     <div v-if="loading" class="acc-state" role="status">
       <div class="acc-spinner"></div>
       Loading the project…
+    </div>
+
+    <div v-else-if="loadFailed">
+      <div class="acc-banner acc-error" role="alert">{{ error }}</div>
+      <div class="acc-modal-actions">
+        <button type="button" class="acc-btn" @click="emit('close')">Close</button>
+      </div>
     </div>
 
     <form v-else novalidate @submit.prevent="save">
@@ -118,23 +125,29 @@ const error = ref('');
 const teams = ref([]);
 const teamsError = ref('');
 const loading = ref(!!props.project);
+const loadFailed = ref(false);
 const busy = ref(false);
 
 onMounted(async () => {
   const [teamList, detail] = await Promise.all([
     api('/api/admin/teams'),
-    props.project ? api(`/api/projects/${props.project.id}`) : Promise.resolve(null),
+    props.project ? api(`/api/projects/${encodeURIComponent(props.project.id)}`) : Promise.resolve(null),
   ]);
   if (teamList.ok) teams.value = teamList.data || [];
   else teamsError.value = 'The team list could not be loaded, so the owner cannot be changed now.';
   if (detail) {
+    // Saving a form that failed to load would overwrite the project with blanks.
     if (detail.ok && detail.data?.project) Object.assign(form, projectToForm(detail.data.project));
-    else error.value = detail.error || 'The project could not be loaded.';
+    else {
+      loadFailed.value = true;
+      error.value = detail.error || 'The project could not be loaded.';
+    }
     loading.value = false;
   }
 });
 
 const save = async () => {
+  if (busy.value) return;
   errors.value = validateProjectForm(form);
   if (Object.keys(errors.value).length) {
     error.value = 'Fix the highlighted fields and try again.';
@@ -144,7 +157,7 @@ const save = async () => {
   error.value = '';
   const body = projectFormToBody(form);
   const res = props.project
-    ? await api(`/api/projects/${props.project.id}`, { method: 'PUT', body })
+    ? await api(`/api/projects/${encodeURIComponent(props.project.id)}`, { method: 'PUT', body })
     : await api('/api/projects', { method: 'POST', body });
   busy.value = false;
   if (!res.ok) {

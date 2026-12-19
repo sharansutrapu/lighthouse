@@ -3,16 +3,112 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
 	"lighthouse/cluster"
 )
 
 const unavailableNodesHeader = "X-LightHouse-Unavailable-Nodes"
+
+const (
+	resourceOpTimeout     = 90 * time.Second
+	resourceDeniedMessage = "You do not have permission to delete or prune resources."
+)
+
+// resourceDeleteCaller authorizes a destructive image, volume or network
+// request: administrators always, everyone else needs can_delete and the
+// server's ALLOW_DELETE switch. When it returns false the response is written.
+func resourceDeleteCaller(c echo.Context) (*UserClaims, bool) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		_ = c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		return nil, false
+	}
+	if !claims.IsAdmin && !claims.CanDelete {
+		_ = c.JSON(http.StatusForbidden, map[string]string{"error": resourceDeniedMessage})
+		return nil, false
+	}
+	if !claims.IsAdmin && !CanDelete {
+		_ = c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_DELETE flag"})
+		return nil, false
+	}
+	return claims, true
+}
+
+// resourceTargetNode reports which node a resource request addresses and
+// whether that is a connected spoke rather than this host.
+func resourceTargetNode(c echo.Context) (nodeID string, remote bool) {
+	id := c.QueryParam("node_id")
+	if LighthouseMode == "hub" && id != "" && id != NodeID {
+		return id, true
+	}
+	return NodeID, false
+}
+
+// requireVisibleResource limits a restricted caller to resources a container
+// they may see uses, the same rule that filters the resource lists. A resource
+// outside that scope is reported as not found.
+func requireVisibleResource(ctx context.Context, cli *client.Client, claims *UserClaims, nodeID string, visible func(scope *resourceScope, nodeID string) bool) *accessError {
+	if claims.IsAdmin {
+		return nil
+	}
+	scope, aerr := newResourceScope(ctx, cli, claims)
+	if aerr != nil {
+		return aerr
+	}
+	if !visible(scope, nodeID) {
+		return &accessError{Status: http.StatusNotFound, Message: "Resource not found"}
+	}
+	return nil
+}
+
+// resourcePruneCaller authorizes a prune request. Pruning acts on the whole
+// Docker host (unused resources belong to no container a restricted account
+// can see), so it is administrator-only; restricted accounts use the scoped,
+// previewed clean-up (GET /api/system/prune/preview and the system.prune
+// operation). When it returns false the response is written.
+func resourcePruneCaller(c echo.Context) (*UserClaims, bool) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		_ = c.JSON(http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+		return nil, false
+	}
+	if !claims.IsAdmin {
+		_ = c.JSON(http.StatusForbidden, map[string]string{"error": "Only administrators can prune the Docker host; use the disk clean-up preview"})
+		return nil, false
+	}
+	return claims, true
+}
+
+// releaseStoppedContainers deals with the stopped containers that keep
+// resources in use before a prune: they are removed when remove is set,
+// otherwise the returned warning says some resources may be kept. A failure to
+// remove them is a warning too, the prune itself still runs.
+func releaseStoppedContainers(ctx context.Context, cli *client.Client, claims *UserClaims, remove bool) string {
+	if remove {
+		report, err := cli.ContainerPrune(ctx, client.ContainerPruneOptions{})
+		if err != nil {
+			log.Printf("ERROR: Docker ContainerPrune failed: %v", err)
+			return "Stopped containers could not be removed. Some resources may not have been pruned."
+		}
+		logAudit(claims.ID, claims.Username, "PRUNE", "Containers", "Success", fmt.Sprintf("Removed %d stopped containers before pruning", len(report.Report.ContainersDeleted)))
+		return ""
+	}
+	stoppedFilters := make(client.Filters)
+	stoppedFilters.Add("status", "exited", "created")
+	stopped, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: stoppedFilters})
+	if err == nil && len(stopped.Items) > 0 {
+		return "Stopped containers detected. Some resources may not have been pruned."
+	}
+	return ""
+}
 
 func setUnavailableNodes(c echo.Context, nodes []string) {
 	if len(nodes) == 0 {
@@ -119,13 +215,13 @@ func resourceItemsFromDecoded(value interface{}) []map[string]interface{} {
 func tagResourceItems(items []map[string]interface{}, nodeID string, remote bool) []map[string]interface{} {
 	tagged := make([]map[string]interface{}, 0, len(items))
 	for _, item := range items {
-		copy := make(map[string]interface{}, len(item)+2)
+		out := make(map[string]interface{}, len(item)+2)
 		for key, value := range item {
-			copy[key] = value
+			out[key] = value
 		}
-		copy["node_id"] = nodeID
-		copy["is_remote"] = remote
-		tagged = append(tagged, copy)
+		out["node_id"] = nodeID
+		out["is_remote"] = remote
+		tagged = append(tagged, out)
 	}
 	return tagged
 }

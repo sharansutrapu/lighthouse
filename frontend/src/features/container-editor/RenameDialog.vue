@@ -1,5 +1,5 @@
 <template>
-  <EditorModal :title="step === 'result' ? 'Rename container' : `Rename ${container.name}`" :busy="step === 'running'" @close="$emit('close')">
+  <EditorModal :title="step === 'result' ? 'Rename container' : `Rename ${container.name}`" :busy="step === 'running'" @close="dismiss">
     <form v-if="step === 'form'" id="ce-rename-form" class="ce-result" @submit.prevent="submit">
       <p class="ce-muted">The container keeps running: it is renamed in place, not restarted or recreated.</p>
       <Field label="New name" required :error="nameError" hint="Letters, digits, underscores, dots and dashes." v-slot="{ id, describedby, invalid }">
@@ -28,11 +28,11 @@
 
     <template #footer>
       <template v-if="step === 'form'">
-        <button type="button" class="ce-btn ce-btn-secondary" @click="$emit('close')">Cancel</button>
+        <button type="button" class="ce-btn ce-btn-secondary" @click="dismiss">Cancel</button>
         <button type="submit" form="ce-rename-form" class="ce-btn ce-btn-primary" :disabled="!!nameError || unchanged">Rename</button>
       </template>
       <template v-else-if="step === 'result'">
-        <button type="button" class="ce-btn ce-btn-secondary" data-autofocus @click="result && result.ok ? $emit('renamed', name.trim()) : $emit('close')">
+        <button type="button" class="ce-btn ce-btn-secondary" data-autofocus @click="dismiss">
           {{ result && result.ok ? 'Done' : 'Back' }}
         </button>
       </template>
@@ -55,17 +55,24 @@ const props = defineProps({
   container: { type: Object, required: true },
   api: { type: Object, default: () => editorApi },
 });
-defineEmits(['close', 'renamed']);
+const emit = defineEmits(['close', 'renamed']);
 
 const step = ref('form');
 const result = ref(null);
 const name = ref(props.container.name);
 
+// However the dialog is dismissed after a rename that went through (Escape, the
+// close button), the page has to learn about the new name.
+function dismiss() {
+  if (step.value === 'result' && result.value?.ok) emit('renamed', name.value.trim());
+  else emit('close');
+}
+
 const unchanged = computed(() => name.value.trim() === props.container.name);
 const nameError = computed(() => (unchanged.value ? '' : validateContainerName(name.value)));
 
 async function submit() {
-  if (nameError.value || unchanged.value) return;
+  if (step.value !== 'form' || nameError.value || unchanged.value) return;
   step.value = 'running';
   result.value = interpretRun(await props.api.rename(props.container.id, name.value.trim()));
   step.value = 'result';

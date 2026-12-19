@@ -138,7 +138,7 @@ func metricsIsDisallowedIP(ip net.IP) bool {
 	}
 	// Cloud metadata IPv4 169.254.169.254 is covered by IsLinkLocalUnicast,
 	// also block CGNAT 100.64.0.0/10 to be conservative.
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+	if ip4 := ip.To4(); ip4 != nil && (ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127)) {
 		return true
 	}
 	return false
@@ -247,6 +247,44 @@ func metricsContainerNetworkHosts(ctx context.Context, cli *client.Client) map[s
 	return hosts
 }
 
+// metricsGuardedDial resolves the host once, rejects blocked addresses, and
+// dials the validated IP directly so DNS rebinding cannot swap in a different
+// address between the policy check and the connection.
+func metricsGuardedDial(ctx context.Context, dialer *net.Dialer, network, addr string, containerHosts map[string]bool) (net.Conn, error) {
+	h, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	lh := strings.ToLower(h)
+	if metricsAllowedCheckHosts()[lh] || containerHosts[lh] {
+		return dialer.DialContext(ctx, network, addr)
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(h); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		var lerr error
+		ips, lerr = metricsLookupIP(ctx, h)
+		if lerr != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("dns lookup failed for %s", h)
+		}
+	}
+	for _, ip := range ips {
+		if metricsIsDisallowedIP(ip) {
+			return nil, fmt.Errorf("blocked IP %s", ip.String())
+		}
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	return nil, lastErr
+}
+
 // metricsExecuteCheck runs one HTTP/HTTPS or TCP check with SSRF-guarded dialing,
 // redirect/body caps, and TLS certificate expiry inspection.
 func metricsExecuteCheck(ctx context.Context, chk MetricsCheck, containerHosts map[string]bool) MetricsCheckResult {
@@ -272,7 +310,7 @@ func metricsExecuteCheck(ctx context.Context, chk MetricsCheck, containerHosts m
 	switch chk.Kind {
 	case "tcp":
 		dialer := &net.Dialer{Timeout: timeout}
-		conn, err := dialer.DialContext(runCtx, "tcp", chk.Target)
+		conn, err := metricsGuardedDial(runCtx, dialer, "tcp", chk.Target, containerHosts)
 		res.LatencyMs = time.Since(start).Milliseconds()
 		if err != nil {
 			res.Error = err.Error()
@@ -283,35 +321,13 @@ func metricsExecuteCheck(ctx context.Context, chk MetricsCheck, containerHosts m
 		return res
 
 	case "http":
-		allowed := metricsAllowedCheckHosts()
 		dialer := &net.Dialer{Timeout: timeout}
 		tr := &http.Transport{
 			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-				h, _, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				lh := strings.ToLower(h)
-				if !allowed[lh] && (containerHosts == nil || !containerHosts[lh]) {
-					if ip := net.ParseIP(h); ip != nil {
-						if metricsIsDisallowedIP(ip) {
-							return nil, fmt.Errorf("blocked IP %s", ip.String())
-						}
-					} else {
-						ips, lerr := metricsLookupIP(dctx, h)
-						if lerr != nil || len(ips) == 0 {
-							return nil, fmt.Errorf("dns lookup failed for %s", h)
-						}
-						for _, ip := range ips {
-							if metricsIsDisallowedIP(ip) {
-								return nil, fmt.Errorf("blocked IP %s", ip.String())
-							}
-						}
-					}
-				}
-				return dialer.DialContext(dctx, network, addr)
+				return metricsGuardedDial(dctx, dialer, network, addr, containerHosts)
 			},
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 		}
 		hc := &http.Client{
 			Timeout:   timeout,
@@ -590,26 +606,32 @@ func metricsChecksWorkerMain(ctx context.Context, cli *client.Client) {
 	}
 }
 
-// metricsComputeUptimePct calculates uptime percentages over 24h, 7d, and 30d
-// from check results. Returns -1 when there are no samples in a window.
-func metricsComputeUptimePct(results []MetricsCheckResult, now time.Time) (u24h, u7d, u30d float64) {
-	calc := func(since time.Time) float64 {
-		total, ok := 0, 0
-		for _, r := range results {
-			if r.CheckedAt.Before(since) {
-				continue
-			}
-			total++
-			if r.Success {
-				ok++
-			}
-		}
-		if total == 0 {
-			return -1
-		}
-		return float64(ok) * 100.0 / float64(total)
+// metricsUptimePct returns the success percentage, or -1 when there are no samples.
+func metricsUptimePct(ok, total int64) float64 {
+	if total <= 0 {
+		return -1
 	}
-	return calc(now.Add(-24 * time.Hour)), calc(now.Add(-7 * 24 * time.Hour)), calc(now.Add(-30 * 24 * time.Hour))
+	return float64(ok) * 100.0 / float64(total)
+}
+
+// metricsCheckUptime computes 24h/7d/30d uptime for one check with SQL
+// aggregates so high-frequency checks are not truncated by a row cap.
+func metricsCheckUptime(checkID uint, now time.Time) (u24h, u7d, u30d float64) {
+	since24h, since7d, since30d := now.Add(-24*time.Hour), now.Add(-7*24*time.Hour), now.Add(-30*24*time.Hour)
+	var agg struct {
+		T24, S24, T7, S7, T30, S30 int64
+	}
+	db.GormDB.Model(&MetricsCheckResult{}).
+		Select("COALESCE(SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END),0) AS t24, "+
+			"COALESCE(SUM(CASE WHEN checked_at >= ? AND success THEN 1 ELSE 0 END),0) AS s24, "+
+			"COALESCE(SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END),0) AS t7, "+
+			"COALESCE(SUM(CASE WHEN checked_at >= ? AND success THEN 1 ELSE 0 END),0) AS s7, "+
+			"COUNT(*) AS t30, "+
+			"COALESCE(SUM(CASE WHEN success THEN 1 ELSE 0 END),0) AS s30",
+			since24h, since24h, since7d, since7d).
+		Where("check_id = ? AND checked_at >= ?", checkID, since30d).
+		Scan(&agg)
+	return metricsUptimePct(agg.S24, agg.T24), metricsUptimePct(agg.S7, agg.T7), metricsUptimePct(agg.S30, agg.T30)
 }
 
 func metricsCheckVisible(claims *UserClaims, chk MetricsCheck) bool {
@@ -638,15 +660,12 @@ func metricsBuildCheckViews(claims *UserClaims) ([]metricsCheckView, error) {
 		return nil, err
 	}
 	now := metricsCheckNow()
-	since30d := now.Add(-30 * 24 * time.Hour)
 	out := make([]metricsCheckView, 0, len(checks))
 	for _, chk := range checks {
 		if !metricsCheckVisible(claims, chk) {
 			continue
 		}
-		var results []MetricsCheckResult
-		db.GormDB.Where("check_id = ? AND checked_at >= ?", chk.ID, since30d).Order("checked_at DESC").Limit(5000).Find(&results)
-		u24, u7, u30 := metricsComputeUptimePct(results, now)
+		u24, u7, u30 := metricsCheckUptime(chk.ID, now)
 		out = append(out, metricsCheckView{
 			MetricsCheck: chk,
 			Uptime24h:    u24,
@@ -682,6 +701,16 @@ type metricsCheckInput struct {
 	Enabled         *bool  `json:"enabled"`
 }
 
+func metricsValidateCheckText(name, target string) error {
+	if len(name) > 200 {
+		return errors.New("name must be at most 200 characters")
+	}
+	if len(target) > 2048 {
+		return errors.New("target must be at most 2048 characters")
+	}
+	return nil
+}
+
 func handlePOSTMetricsChecks(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		claims, ok := liveAdmin(c)
@@ -698,6 +727,9 @@ func handlePOSTMetricsChecks(cli *client.Client) echo.HandlerFunc {
 		in.ContainerName = strings.TrimPrefix(strings.TrimSpace(in.ContainerName), "/")
 		if in.Name == "" {
 			return jsonError(c, http.StatusBadRequest, "name is required")
+		}
+		if err := metricsValidateCheckText(in.Name, in.Target); err != nil {
+			return jsonError(c, http.StatusBadRequest, err.Error())
 		}
 		if in.IntervalSeconds < metricsCheckMinIntervalSec || in.IntervalSeconds > metricsCheckMaxIntervalSec {
 			in.IntervalSeconds = metricsCheckDefaultIntervalSec
@@ -776,7 +808,12 @@ func handlePUTMetricsCheck(cli *client.Client) echo.HandlerFunc {
 		if in.Enabled != nil {
 			chk.Enabled = *in.Enabled
 		}
-		chk.ContainerName = strings.TrimPrefix(strings.TrimSpace(in.ContainerName), "/")
+		if in.ContainerName != "" {
+			chk.ContainerName = strings.TrimPrefix(strings.TrimSpace(in.ContainerName), "/")
+		}
+		if err := metricsValidateCheckText(chk.Name, chk.Target); err != nil {
+			return jsonError(c, http.StatusBadRequest, err.Error())
+		}
 		containerHosts := metricsContainerNetworkHosts(c.Request().Context(), cli)
 		if err := metricsValidateCheckTarget(c.Request().Context(), chk.Kind, chk.Target, containerHosts); err != nil {
 			return jsonError(c, http.StatusBadRequest, err.Error())

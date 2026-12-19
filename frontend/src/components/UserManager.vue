@@ -1,6 +1,10 @@
 <template>
   <div class="user-manager">
-    <div class="premium-table-container" :class="{ embedded }">
+    <div v-if="staffError" class="user-error" role="alert">
+      <span>{{ staffError }}</span>
+      <button type="button" class="btn-secondary" @click="fetchStaff">Retry</button>
+    </div>
+    <div class="premium-table-container" :class="{ embedded }" :aria-busy="staffLoading ? 'true' : 'false'">
       <table class="premium-table admin-table">
         <thead>
           <tr>
@@ -68,9 +72,17 @@
               <div
                 :class="[
                   'premium-toggle',
-                  { active: u.is_active, disabled: u.id === 1 },
+                  { active: u.is_active, disabled: u.id === 1 || u.id === sharedState.currentUser?.id || togglingUserId === u.id },
                 ]"
-                @click="u.id !== 1 && toggleUserStatus(u)"
+                role="switch"
+                :aria-checked="u.is_active ? 'true' : 'false'"
+                :aria-label="`${u.username} account is ${u.is_active ? 'active' : 'disabled'}`"
+                :aria-disabled="u.id === 1 || u.id === sharedState.currentUser?.id ? 'true' : 'false'"
+                :tabindex="u.id === 1 || u.id === sharedState.currentUser?.id ? -1 : 0"
+                :title="u.id === sharedState.currentUser?.id ? 'You cannot disable your own account' : null"
+                @click="u.id !== 1 && u.id !== sharedState.currentUser?.id && toggleUserStatus(u)"
+                @keydown.enter.prevent="u.id !== 1 && u.id !== sharedState.currentUser?.id && toggleUserStatus(u)"
+                @keydown.space.prevent="u.id !== 1 && u.id !== sharedState.currentUser?.id && toggleUserStatus(u)"
               >
                 <div class="toggle-rail">
                   <div class="toggle-handle"></div>
@@ -83,10 +95,12 @@
             <td class="text-right" data-label="Actions">
               <div class="action-group justify-end" v-if="u.id !== sharedState.currentUser?.id">
                 <button
+                  type="button"
                   @click="openResetMfa(u)"
                   class="icon-btn"
                   :disabled="!u.identity?.mfa_enabled"
                   data-tooltip="Reset 2FA"
+                  :aria-label="`Reset 2FA for ${u.username}`"
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
@@ -94,10 +108,12 @@
                   </svg>
                 </button>
                 <button
+                  type="button"
                   @click="openRevokeSessions(u)"
                   class="icon-btn"
                   :disabled="!u.identity?.active_sessions"
                   data-tooltip="Revoke Sessions"
+                  :aria-label="`Revoke sessions of ${u.username}`"
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
@@ -106,9 +122,11 @@
                   </svg>
                 </button>
                 <button
+                  type="button"
                   @click="openResetPassword(u)"
                   class="icon-btn"
                   data-tooltip="Reset Password"
+                  :aria-label="`Reset password of ${u.username}`"
                 >
                   <svg
                     viewBox="0 0 24 24"
@@ -131,9 +149,11 @@
                 </button>
                 <button
                   v-if="u.id !== 1"
+                  type="button"
                   @click="openPermissions(u)"
                   class="icon-btn"
                   data-tooltip="Manage Permissions"
+                  :aria-label="`Manage permissions of ${u.username}`"
                 >
                   <svg
                     viewBox="0 0 24 24"
@@ -150,9 +170,11 @@
                 </button>
                 <button
                   v-if="u.id !== 1"
+                  type="button"
                   @click="openDeleteConfirm(u)"
                   class="icon-btn stop"
                   data-tooltip="Delete User"
+                  :aria-label="`Delete ${u.username}`"
                 >
                   <svg
                     viewBox="0 0 24 24"
@@ -191,11 +213,16 @@
                       <line x1="23" y1="11" x2="17" y2="11"></line>
                     </svg>
                   </div>
-                  <h4 class="empty-title">No Staff Members</h4>
-                  <p class="empty-text">
-                    Click the 'Add User' button to create your first staff
-                    account.
-                  </p>
+                  <template v-if="staffLoading">
+                    <p class="empty-text" role="status">Loading users...</p>
+                  </template>
+                  <template v-else>
+                    <h4 class="empty-title">No Staff Members</h4>
+                    <p class="empty-text">
+                      Click the 'Add User' button to create your first staff
+                      account.
+                    </p>
+                  </template>
                 </div>
               </div>
             </td>
@@ -204,14 +231,35 @@
       </table>
     </div>
 
+    <nav v-if="totalPages > 1" class="user-pagination" aria-label="User pages">
+      <button type="button" class="btn-secondary" :disabled="page <= 1 || staffLoading" @click="goToPage(page - 1)">
+        {{ t("users.prev") }}
+      </button>
+      <span class="user-page-info" aria-live="polite">{{ t("users.pageInfo", { page, pages: totalPages, total: totalUsers }) }}</span>
+      <button type="button" class="btn-secondary" :disabled="page >= totalPages || staffLoading" @click="goToPage(page + 1)">
+        {{ t("users.next") }}
+      </button>
+    </nav>
+
     <!-- IMPROVED CREATE/EDIT MODAL -->
     <Teleport to="body">
       <Transition name="modal-bounce">
         <div
           v-if="showCreateModal || showPermissionsModal"
           class="modal-overlay"
+          role="presentation"
+          @keydown="editModalA11y.onKeydown"
         >
-          <div class="modal-card wide-modal glass shadow-2xl">
+          <form
+            ref="editDialogRef"
+            class="modal-card wide-modal glass shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="user-modal-title"
+            tabindex="-1"
+            novalidate
+            @submit.prevent="showCreateModal ? createUser() : updatePermissions()"
+          >
             <div class="modal-card-header">
               <div class="header-content">
                 <div class="header-icon">
@@ -240,7 +288,7 @@
                   </svg>
                 </div>
                 <div>
-                  <h3 class="modal-title">
+                  <h3 id="user-modal-title" class="modal-title">
                     {{
                       showCreateModal ? "New Staff Member" : "Edit Permissions"
                     }}
@@ -254,8 +302,8 @@
                   </p>
                 </div>
               </div>
-              <button class="close-btn" @click="closeAllModals" aria-label="Close">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <button type="button" class="close-btn" @click="closeAllModals" aria-label="Close">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
                   <line x1="18" y1="6" x2="6" y2="18"></line>
                   <line x1="6" y1="6" x2="18" y2="18"></line>
                 </svg>
@@ -263,7 +311,7 @@
             </div>
             <div class="modal-card-body">
                 <div v-if="showCreateModal" class="form-grid">
-                  <div class="input-group" style="grid-column: span 2; display: flex; gap: 1rem; margin-bottom: 0.5rem; justify-content: center;">
+                  <div class="input-group" role="radiogroup" aria-label="Sign-in method" style="grid-column: span 2; display: flex; gap: 1rem; margin-bottom: 0.5rem; justify-content: center;">
                     <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
                       <input type="radio" v-model="newUser.authMethod" value="local" /> Local Credentials
                     </label>
@@ -274,20 +322,23 @@
 
                   <template v-if="newUser.authMethod === 'local'">
                     <div class="input-group">
-                      <label class="label-caps">Username</label>
-                      <input type="text" v-model="newUser.username" class="premium-input" placeholder="e.g. admin" />
+                      <label class="label-caps" for="new-user-name">Username</label>
+                      <input id="new-user-name" type="text" v-model="newUser.username" class="premium-input" placeholder="e.g. admin" maxlength="100" autocomplete="off" required />
                     </div>
                     <div class="input-group">
-                      <label class="label-caps">Initial Password</label>
-                      <input type="password" v-model="newUser.password" class="premium-input" placeholder="••••••••" />
+                      <label class="label-caps" for="new-user-password">Initial Password</label>
+                      <input id="new-user-password" type="password" v-model="newUser.password" class="premium-input" placeholder="At least 8 characters" autocomplete="new-password" required />
                     </div>
                   </template>
 
                   <template v-else>
                     <div class="input-group">
-                      <label class="label-caps">Email Address</label>
+                      <label class="label-caps" for="new-user-email">Email Address</label>
                       <input
+                        id="new-user-email"
                         type="email"
+                        autocomplete="off"
+                        required
                         v-model="newUser.email"
                         class="premium-input"
                         placeholder="e.g. staff@company.com"
@@ -296,13 +347,19 @@
                   </template>
 
                   <div v-if="sharedState.currentUser?.is_admin" class="input-group" style="grid-column: span 2;">
-                    <label class="label-caps" style="margin-bottom: 0.5rem; display: block;">Administrative Rights</label>
+                    <span class="label-caps" style="margin-bottom: 0.5rem; display: block;">Administrative Rights</span>
                     <div
                       :class="[
                         'premium-toggle',
                         { active: newUser.is_admin }
                       ]"
+                      role="switch"
+                      tabindex="0"
+                      :aria-checked="newUser.is_admin ? 'true' : 'false'"
+                      aria-label="Grant full admin access"
                       @click="newUser.is_admin = !newUser.is_admin"
+                      @keydown.enter.prevent="newUser.is_admin = !newUser.is_admin"
+                      @keydown.space.prevent="newUser.is_admin = !newUser.is_admin"
                       style="width: fit-content; display: inline-flex;"
                     >
                       <div class="toggle-rail">
@@ -315,8 +372,8 @@
                   </div>
 
                   <div v-if="!activeUser.team_id && !newUser.is_admin" class="input-group" :style="{ gridColumn: newUser.authMethod === 'invite' ? 'auto' : 'span 2' }">
-                    <label class="label-caps">Assign Role Template</label>
-                    <select v-model="newUser.role_template_id" class="premium-input">
+                    <label class="label-caps" for="new-user-role">Assign Role Template</label>
+                    <select id="new-user-role" v-model="newUser.role_template_id" class="premium-input">
                       <option v-for="role in roleTemplates" :key="role.id" :value="role.id">
                         {{ role.name }}
                       </option>
@@ -330,8 +387,8 @@
 
                 <template v-if="!newUser.is_admin">
                   <div class="input-group mb-4" style="padding: 0 1.5rem;">
-                  <label class="label-caps">Assign Team (Optional)</label>
-                  <select v-model="activeUser.team_id" class="premium-input">
+                  <label class="label-caps" for="user-team">Assign Team (Optional)</label>
+                  <select id="user-team" v-model="activeUser.team_id" class="premium-input">
                     <option value="">No Team</option>
                     <option v-for="team in teamsList" :key="team.id" :value="team.id">
                       {{ team.name }}
@@ -351,16 +408,20 @@
 
                 <div v-if="!activeUser.team_id">
                   <div class="perm-section">
-                    <label class="label-caps">Container Visibility</label>
+                    <span class="label-caps">Container Visibility</span>
                     <div class="access-toggle-container">
                   <button
+                    type="button"
                     :class="['access-choice', { active: isRestricted }]"
+                    :aria-pressed="isRestricted ? 'true' : 'false'"
                     @click="setRestricted(true)"
                   >
                     <span class="dot"></span> Restricted Access
                   </button>
                   <button
+                    type="button"
                     :class="['access-choice', { active: !isRestricted }]"
+                    :aria-pressed="!isRestricted ? 'true' : 'false'"
                     @click="setRestricted(false)"
                   >
                     <span class="dot"></span> Full Visibility
@@ -369,9 +430,10 @@
 
                 <Transition name="slide-down">
                   <div v-if="isRestricted" class="pattern-box">
-                    <label class="label-caps">Allowed Patterns</label>
+                    <label class="label-caps" for="user-patterns">Allowed Patterns</label>
                     <div class="pattern-input-wrap">
                       <input
+                        id="user-patterns"
                         type="text"
                         v-model="activeUser.allowed_containers"
                         class="premium-input"
@@ -434,7 +496,7 @@
                           :key="name"
                           type="button"
                           class="pattern-fleet-chip"
-                          @click="applyPatternSuggestion(name)"
+                          @click="applyPatternSuggestion(name, false)"
                         >
                           {{ name }}
                         </button>
@@ -470,7 +532,7 @@
                   </div>
 
                 <div class="perm-section perm-section-compact mt-4">
-                  <label class="label-caps">Action Rights</label>
+                  <span class="label-caps">Action Rights</span>
                   
                   <div v-for="mod in permissionModules" :key="mod.name" class="perm-module">
                     <h4 class="module-title">{{ mod.name }}</h4>
@@ -500,18 +562,19 @@
             </div>
 
             <div class="modal-card-footer">
-              <button @click="closeAllModals" class="btn-secondary" :disabled="isProcessing">
+              <p v-if="createError" class="form-error" role="alert">{{ createError }}</p>
+              <button type="button" @click="closeAllModals" class="btn-secondary" :disabled="isProcessing">
                 Cancel
               </button>
               <button
-                @click="showCreateModal ? createUser() : updatePermissions()"
+                type="submit"
                 class="btn-primary"
                 :disabled="isProcessing"
               >
                 {{ isProcessing ? "Processing..." : (showCreateModal ? "Create Account" : "Save Changes") }}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       </Transition>
     </Teleport>
@@ -519,18 +582,20 @@
     <!-- DELETE CONFIRMATION MODAL -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showDeleteModal" class="modal-overlay" @click.self="closeAllModals">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showDeleteModal" class="modal-overlay" role="presentation" @click.self="closeAllModals" @keydown="deleteModalA11y.onKeydown">
+          <div ref="deleteDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="user-delete-title" aria-describedby="user-delete-desc" tabindex="-1">
             <div class="modal-icon error">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>
             </div>
-            <h3>Delete Account?</h3>
-            <p>Permanently remove <strong>{{ userToDelete?.username }}</strong>?</p>
+            <h3 id="user-delete-title">Delete Account?</h3>
+            <p id="user-delete-desc">Permanently remove <strong>{{ userToDelete?.username }}</strong>?</p>
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button @click="closeAllModals" class="modal-btn cancel">Keep User</button>
-              <button @click="confirmDelete" class="modal-btn confirm error">Yes, Delete</button>
+              <button type="button" @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Keep User</button>
+              <button type="button" @click="confirmDelete" class="modal-btn confirm error" :disabled="isProcessing">
+                {{ isProcessing ? "Deleting..." : "Yes, Delete" }}
+              </button>
             </div>
           </div>
         </div>
@@ -540,15 +605,15 @@
     <!-- RESET PASSWORD MODAL -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showResetModal" class="modal-overlay" @click.self="closeAllModals">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showResetModal" class="modal-overlay" role="presentation" @click.self="closeAllModals" @keydown="resetModalA11y.onKeydown">
+          <form ref="resetDialogRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="user-reset-title" tabindex="-1" novalidate @submit.prevent="confirmResetPassword">
             <div class="modal-icon warning">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24" aria-hidden="true">
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
                 <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
               </svg>
             </div>
-            <h3>Reset Password</h3>
+            <h3 id="user-reset-title">Reset Password</h3>
             <p>Update credentials for <strong>{{ resetTargetUser?.username }}</strong></p>
             
             <div style="margin: 1.5rem 0;">
@@ -557,19 +622,26 @@
                 v-model="resetPassword"
                 class="premium-input"
                 placeholder="New Secure Password"
-                @keyup.enter="confirmResetPassword"
+                aria-label="New password"
+                autocomplete="new-password"
+                :disabled="isProcessing"
+                :aria-invalid="resetError ? 'true' : 'false'"
+                @input="resetError = ''"
                 style="width: 100%;"
               />
+              <p v-if="resetError" class="form-error mt-2" role="alert">{{ resetError }}</p>
               <p class="hint-text mt-2 text-center" style="font-size: 0.85rem;">
-                User will be forced to change this upon login.
+                {{ t("users.resetPasswordHint") }}
               </p>
             </div>
 
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button @click="closeAllModals" class="modal-btn cancel">Cancel</button>
-              <button @click="confirmResetPassword" class="modal-btn confirm warning">Update Password</button>
+              <button type="button" @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
+              <button type="submit" class="modal-btn confirm warning" :disabled="isProcessing">
+                {{ isProcessing ? "Updating..." : "Update Password" }}
+              </button>
             </div>
-          </div>
+          </form>
         </div>
       </Transition>
     </Teleport>
@@ -577,20 +649,20 @@
     <!-- RESET MFA MODAL -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showResetMfaModal" class="modal-overlay" @click.self="closeAllModals">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showResetMfaModal" class="modal-overlay" role="presentation" @click.self="closeAllModals" @keydown="mfaModalA11y.onKeydown">
+          <div ref="mfaDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="user-mfa-title" aria-describedby="user-mfa-desc" tabindex="-1">
             <div class="modal-icon warning">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
               </svg>
             </div>
-            <h3>Reset Two-Factor Authentication?</h3>
-            <p>
+            <h3 id="user-mfa-title">Reset Two-Factor Authentication?</h3>
+            <p id="user-mfa-desc">
               Remove 2FA and recovery codes for <strong>{{ identityActionUser?.username }}</strong>? They will be able to sign in with their password alone (or enrol again if required).
             </p>
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
-              <button @click="confirmResetMfa" class="modal-btn confirm warning" :disabled="isProcessing">
+              <button type="button" @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
+              <button type="button" @click="confirmResetMfa" class="modal-btn confirm warning" :disabled="isProcessing">
                 {{ isProcessing ? "Resetting..." : "Reset 2FA" }}
               </button>
             </div>
@@ -602,17 +674,17 @@
     <!-- REVOKE SESSIONS MODAL -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showRevokeSessionsModal" class="modal-overlay" @click.self="closeAllModals">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showRevokeSessionsModal" class="modal-overlay" role="presentation" @click.self="closeAllModals" @keydown="revokeModalA11y.onKeydown">
+          <div ref="revokeDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="user-revoke-title" aria-describedby="user-revoke-desc" tabindex="-1">
             <div class="modal-icon error">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24" aria-hidden="true">
                 <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
                 <polyline points="16 17 21 12 16 7"></polyline>
                 <line x1="21" y1="12" x2="9" y2="12"></line>
               </svg>
             </div>
-            <h3>Revoke Active Sessions?</h3>
-            <p>
+            <h3 id="user-revoke-title">Revoke Active Sessions?</h3>
+            <p id="user-revoke-desc">
               Sign <strong>{{ identityActionUser?.username }}</strong> out of all {{ identityActionUser?.identity?.active_sessions || 0 }} active session(s)?
             </p>
             <label style="display: flex; align-items: center; justify-content: center; gap: 0.5rem; margin-top: 1rem; font-size: 0.85rem; color: var(--text-dim); cursor: pointer;">
@@ -620,8 +692,8 @@
               Also revoke personal access tokens
             </label>
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
-              <button @click="confirmRevokeSessions" class="modal-btn confirm error" :disabled="isProcessing">
+              <button type="button" @click="closeAllModals" class="modal-btn cancel" :disabled="isProcessing">Cancel</button>
+              <button type="button" @click="confirmRevokeSessions" class="modal-btn confirm error" :disabled="isProcessing">
                 {{ isProcessing ? "Revoking..." : "Revoke Sessions" }}
               </button>
             </div>
@@ -629,24 +701,57 @@
         </div>
       </Transition>
     </Teleport>
-  </div>
-</template>
+
+    <!-- INVITE LINK MODAL (shown when no SMTP server is configured) -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="showInviteModal" class="modal-overlay" role="presentation" @click.self="closeAllModals" @keydown="inviteModalA11y.onKeydown">
+          <div ref="inviteDialogRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="user-invite-title" aria-describedby="user-invite-desc" tabindex="-1">
+            <h3 id="user-invite-title">Invitation created</h3>
+            <p id="user-invite-desc">
+              No email server is configured, so the invitation was not emailed. Send this link to the user yourself. It expires in 24 hours.
+            </p>
+            <input
+              type="text"
+              class="premium-input invite-link"
+              :value="inviteLink"
+              readonly
+              aria-label="Invitation link"
+              @focus="$event.target.select()"
+            />
+            <div class="modal-actions" style="margin-top: 1.5rem">
+              <button type="button" @click="closeAllModals" class="modal-btn cancel">Close</button>
+              <button type="button" @click="copyInviteLink" class="modal-btn confirm">Copy link</button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+  </div></template>
 
 <script setup>
 // Admin panel for managing local/OAuth staff accounts: create, enable/disable,
 // reset password, edit per-user permissions and container-visibility
 // restrictions (with a live-fleet autocomplete for the allowed_containers
 // pattern), and delete.
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 import { showToast, sharedState } from "../utils/sharedState";
 import { apiFetch, getAPIError } from "../utils/apiFetch";
 import { mergeUserStatus } from "../features/identity/helpers";
+import { confirmDialog } from "./ui/useConfirm.js";
+import { useModalA11y } from "./ui/useModalA11y.js";
+import { t } from "../i18n/index.js";
 
-const props = defineProps({
+// The parent still passes the session token; requests authenticate through
+// apiFetch, which always uses the freshest one.
+defineProps({
   token: String,
   embedded: { type: Boolean, default: false },
 });
 const emit = defineEmits(["update-count"]);
+
+let unmounted = false;
+let staffSequence = 0;
 
 const envShellPermission = computed(() => sharedState.envShellPermission === true);
 
@@ -692,6 +797,15 @@ const permissionModules = computed(() => {
 });
 
 const staffUsers = ref([]);
+const staffLoading = ref(false);
+const staffError = ref("");
+const page = ref(1);
+const totalPages = ref(1);
+const totalUsers = ref(0);
+const togglingUserId = ref(null);
+const createError = ref("");
+const inviteLink = ref("");
+const showInviteModal = ref(false);
 const roleTemplates = ref([]);
 const teamsList = ref([]);
 const showCreateModal = ref(false);
@@ -703,6 +817,7 @@ const showResetMfaModal = ref(false);
 const showRevokeSessionsModal = ref(false);
 const revokeIncludeTokens = ref(false);
 const resetPassword = ref("");
+const resetError = ref("");
 
 const newUser = ref({
   authMethod: "local",
@@ -797,17 +912,20 @@ const filteredPatternSuggestions = computed(() => {
 
 // fetchRunningContainers loads the currently-running fleet, used to build
 // the allowed_containers autocomplete suggestions.
+let fleetLoading = false;
 const fetchRunningContainers = async () => {
+  if (fleetLoading) return;
+  fleetLoading = true;
   try {
-    const res = await apiFetch("/api/containers", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
-    if (res.ok) {
-      fleetContainers.value = await res.json();
+    const res = await apiFetch("/api/containers");
+    if (res.ok && !unmounted) {
+      const data = await res.json();
+      fleetContainers.value = Array.isArray(data) ? data : [];
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    // Suggestions are optional; the pattern can still be typed by hand.
   } finally {
+    fleetLoading = false;
     containersLoaded.value = true;
   }
 };
@@ -816,7 +934,7 @@ const fetchRunningContainers = async () => {
 const onPatternFocus = () => {
   clearTimeout(patternBlurTimer);
   patternSuggestionsOpen.value = true;
-  fetchRunningContainers();
+  if (!containersLoaded.value) fetchRunningContainers();
 };
 
 // hidePatternSuggestions closes the dropdown after a short delay so a click
@@ -827,9 +945,11 @@ const hidePatternSuggestions = () => {
   }, 150);
 };
 
-// applyPatternSuggestion appends (or replaces the in-progress last segment
-// of) the allowed_containers comma list with the chosen container name.
-const applyPatternSuggestion = (name) => {
+// applyPatternSuggestion appends (or, for the typed-in autocomplete only, replaces
+// the in-progress last segment of) the allowed_containers comma list with the
+// chosen container name. The fleet chips always append, so clicking one never
+// overwrites a pattern that is already complete (e.g. "api-*").
+const applyPatternSuggestion = (name, replaceInProgress = true) => {
   const target = activeUser.value;
   const val = (target.allowed_containers || "").trim();
   const existing = val && val !== ".*"
@@ -846,6 +966,7 @@ const applyPatternSuggestion = (name) => {
 
   const lastIdx = existing.length - 1;
   if (
+    replaceInProgress &&
     query &&
     existing[lastIdx].toLowerCase().includes(query.toLowerCase()) &&
     existing[lastIdx] !== name
@@ -859,8 +980,13 @@ const applyPatternSuggestion = (name) => {
 };
 
 // closeAllModals hides every modal owned by this component and clears their staged state.
+// It is ignored while a request is running so its outcome cannot be lost.
 const closeAllModals = () => {
+  if (isProcessing.value) return;
   showCreateModal.value = false;
+  showInviteModal.value = false;
+  inviteLink.value = "";
+  createError.value = "";
   showPermissionsModal.value = false;
   showDeleteModal.value = false;
   showResetModal.value = false;
@@ -868,6 +994,7 @@ const closeAllModals = () => {
   showRevokeSessionsModal.value = false;
   revokeIncludeTokens.value = false;
   resetPassword.value = "";
+  resetError.value = "";
   resetTargetUser.value = null;
   identityActionUser.value = null;
   patternSuggestionsOpen.value = false;
@@ -876,80 +1003,133 @@ const closeAllModals = () => {
   fleetContainers.value = [];
 };
 
-// fetchStaff loads the user list for the admin table along with MFA/session status.
+// fetchStaff loads one page of users for the admin table along with MFA/session
+// status. A newer call supersedes an older one still in flight.
 const fetchStaff = async () => {
+  const seq = ++staffSequence;
+  staffLoading.value = true;
+  staffError.value = "";
   try {
-    const res = await apiFetch("/api/admin/users", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const rawUsers = data.users || [];
-      let statusRows = [];
-      if (rawUsers.length > 0) {
-        const ids = rawUsers.map((u) => u.id).join(",");
-        const statusRes = await apiFetch(`/api/admin/identity/users?ids=${ids}`, {
-          headers: { Authorization: `Bearer ${props.token}` },
-        }).catch(() => null);
-        if (statusRes?.ok) {
-          statusRows = await statusRes.json().catch(() => []);
-        }
-      }
-      staffUsers.value = mergeUserStatus(rawUsers, statusRows);
-      emit("update-count", staffUsers.value.length);
+    const res = await apiFetch(`/api/admin/users?page=${page.value}`);
+    if (seq !== staffSequence || unmounted) return;
+    if (!res.ok) {
+      staffError.value = await getAPIError(res, `Could not load users (HTTP ${res.status}).`);
+      return;
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    const data = await res.json();
+    const pages = Math.max(1, Number(data.pages) || 1);
+    if (page.value > pages) {
+      page.value = pages;
+      fetchStaff();
+      return;
+    }
+    const rawUsers = Array.isArray(data.users) ? data.users : [];
+    let statusRows = [];
+    if (rawUsers.length > 0) {
+      const ids = rawUsers.map((u) => u.id).join(",");
+      const statusRes = await apiFetch(`/api/admin/identity/users?ids=${encodeURIComponent(ids)}`).catch(() => null);
+      if (statusRes?.ok) {
+        statusRows = await statusRes.json().catch(() => []);
+      }
+    }
+    if (seq !== staffSequence || unmounted) return;
+    staffUsers.value = mergeUserStatus(rawUsers, statusRows);
+    totalPages.value = pages;
+    totalUsers.value = Number(data.total) || rawUsers.length;
+    emit("update-count", totalUsers.value);
+  } catch {
+    if (seq === staffSequence && !unmounted) staffError.value = "Could not reach the server to load users.";
+  } finally {
+    if (seq === staffSequence) staffLoading.value = false;
   }
 };
 
+const goToPage = (next) => {
+  if (next < 1 || next > totalPages.value || next === page.value) return;
+  page.value = next;
+  fetchStaff();
+};
 // fetchRoleTemplates loads permission presets and defaults the create-user
 // form to the first available template.
 const fetchRoleTemplates = async () => {
   try {
-    const res = await apiFetch("/api/admin/role_templates", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
-    if (res.ok) {
-      roleTemplates.value = await res.json();
-      if (roleTemplates.value.length > 0) {
+    const res = await apiFetch("/api/admin/role_templates");
+    if (res.ok && !unmounted) {
+      const data = await res.json();
+      roleTemplates.value = Array.isArray(data) ? data : [];
+      if (roleTemplates.value.length > 0 && !newUser.value.role_template_id) {
         newUser.value.role_template_id = roleTemplates.value[0].id;
       }
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    // The template dropdown stays empty; the user can still pick a team or admin.
   }
 };
 
 // fetchTeams loads teams for the create/edit user team-assignment dropdown.
 const fetchTeams = async () => {
   try {
-    const res = await apiFetch("/api/admin/teams", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
-    if (res.ok) {
-      teamsList.value = await res.json() || [];
+    const res = await apiFetch("/api/admin/teams");
+    if (res.ok && !unmounted) {
+      const data = await res.json();
+      teamsList.value = Array.isArray(data) ? data : [];
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    // The team dropdown stays empty.
   }
+};
+
+const emptyNewUser = () => ({
+  authMethod: "local",
+  username: "",
+  password: "",
+  email: "",
+  role_template_id: roleTemplates.value.length > 0 ? roleTemplates.value[0].id : "",
+  is_restricted: true,
+  allowed_containers: ".*",
+  team_id: "",
+  is_admin: false,
+});
+
+// validateNewUser returns a message describing the first problem with the
+// create form, or "" when it can be submitted.
+const validateNewUser = () => {
+  const u = newUser.value;
+  if (u.authMethod === "invite") {
+    if (!u.email.trim()) return "Enter the email address to invite.";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u.email.trim())) return "Enter a valid email address.";
+  } else {
+    if (!u.username.trim()) return "Username is required.";
+    if (u.username.trim().length > 100) return "Username must not exceed 100 characters.";
+    if (!u.password) return "An initial password is required.";
+    if (u.password.length < 8) return "Password must be at least 8 characters.";
+    if (u.password.length > 128) return "Password must not exceed 128 characters.";
+  }
+  if (!u.is_admin && !u.role_template_id && !u.team_id) {
+    return "Choose a role template or assign a team.";
+  }
+  return "";
 };
 
 // createUser submits the new-user form; supports both local
 // (username/password) and invite (email-only, OAuth-linked-later) auth methods.
 const createUser = async () => {
-  if (!newUser.value.is_admin && !newUser.value.role_template_id && !newUser.value.team_id) return;
-  if (newUser.value.authMethod === 'invite' && !newUser.value.email) return;
-  if (newUser.value.authMethod === 'local' && (!newUser.value.username || !newUser.value.password)) return;
+  if (isProcessing.value) return;
+  const problem = validateNewUser();
+  if (problem) {
+    createError.value = problem;
+    return;
+  }
+  createError.value = "";
 
   isProcessing.value = true;
   try {
     const formData = new FormData();
     formData.append("authMethod", newUser.value.authMethod);
     if (newUser.value.authMethod === 'invite') {
-      formData.append("email", newUser.value.email);
+      formData.append("email", newUser.value.email.trim());
     } else {
-      formData.append("username", newUser.value.username);
+      formData.append("username", newUser.value.username.trim());
       formData.append("password", newUser.value.password);
     }
     formData.append("role_template_id", newUser.value.role_template_id);
@@ -962,53 +1142,63 @@ const createUser = async () => {
 
     const res = await apiFetch("/api/admin/users", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${props.token}`,
-      },
       body: formData,
     });
 
     if (res.ok) {
-      showToast("Success", "User created successfully", "success");
+      const data = await res.json().catch(() => null);
+      const wasInvite = newUser.value.authMethod === "invite";
+      isProcessing.value = false;
       closeAllModals();
-      newUser.value = {
-        authMethod: "local",
-        username: "",
-        password: "",
-        email: "",
-        role_template_id: roleTemplates.value.length > 0 ? roleTemplates.value[0].id : "",
-        is_restricted: true,
-        allowed_containers: ".*",
-        team_id: "",
-        is_admin: false,
-      };
+      newUser.value = emptyNewUser();
+      page.value = 1;
       fetchStaff();
+      if (wasInvite && data?.invite_url) {
+        // No SMTP server is configured, so the administrator has to pass the link on.
+        inviteLink.value = data.invite_url;
+        showInviteModal.value = true;
+      } else {
+        showToast("Success", wasInvite ? "Invitation sent" : "User created successfully", "success");
+      }
     } else {
-      const errorData = await res.json().catch(() => ({}));
-      showToast(
-        "Creation Failed",
-        errorData.error || "Could not create user",
-        "error",
-      );
+      createError.value = await getAPIError(res, "Could not create user");
     }
-  } catch (err) {
-    console.error(err);
-    showToast("Error", "A network error occurred", "error");
+  } catch {
+    createError.value = "A network error occurred. Please try again.";
   } finally {
     isProcessing.value = false;
   }
 };
 
+const copyInviteLink = async () => {
+  try {
+    await navigator.clipboard.writeText(inviteLink.value);
+    showToast("Copied", "Invite link copied to the clipboard", "success");
+  } catch {
+    showToast("Error", "Could not copy. Select the link and copy it manually.", "error");
+  }
+};
+
 // toggleUserStatus flips a user's is_active flag (enable/disable account
-// without deleting it).
+// without deleting it). Disabling signs the user out everywhere, so it is confirmed first.
 const toggleUserStatus = async (user) => {
+  if (togglingUserId.value !== null) return;
+  if (user.is_active) {
+    const confirmed = await confirmDialog({
+      title: `Disable ${user.username}?`,
+      message: "They will be signed out of every session and will not be able to sign in until the account is enabled again.",
+      confirmText: "Disable account",
+      variant: "warning",
+    });
+    if (!confirmed) return;
+  }
+  togglingUserId.value = user.id;
   try {
     const formData = new FormData();
     formData.append("is_active", !user.is_active ? "true" : "false");
 
-    const res = await apiFetch(`/api/admin/users/${user.id}/active`, {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(user.id)}/active`, {
       method: "PUT",
-      headers: { Authorization: `Bearer ${props.token}` },
       body: formData,
     });
     if (res.ok) {
@@ -1018,9 +1208,13 @@ const toggleUserStatus = async (user) => {
         `User ${user.is_active ? "enabled" : "disabled"}`,
         "success",
       );
+    } else {
+      showToast("Error", await getAPIError(res, "Failed to change the account status"), "error");
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    showToast("Error", "Network error while changing the account status", "error");
+  } finally {
+    togglingUserId.value = null;
   }
 };
 
@@ -1028,6 +1222,7 @@ const toggleUserStatus = async (user) => {
 // target user so edits don't mutate the table until saved.
 const openPermissions = (user) => {
   editingUser.value = JSON.parse(JSON.stringify(user));
+  createError.value = "";
   showPermissionsModal.value = true;
   containersLoaded.value = false;
   if (editingUser.value.is_restricted_access) fetchRunningContainers();
@@ -1037,45 +1232,49 @@ const openPermissions = (user) => {
 const openResetPassword = (user) => {
   resetTargetUser.value = user;
   resetPassword.value = "";
+  resetError.value = "";
   showResetModal.value = true;
 };
 
 // confirmResetPassword submits the admin-initiated password reset for the
 // staged user.
 const confirmResetPassword = async () => {
-  if (!resetPassword.value) {
-    showToast("Warning", "Please enter a password", "warning");
+  if (isProcessing.value || !resetTargetUser.value) return;
+  if (resetPassword.value.length < 8) {
+    resetError.value = "Password must be at least 8 characters.";
     return;
   }
-  if (!resetTargetUser.value) return;
+  if (resetPassword.value.length > 128) {
+    resetError.value = "Password must not exceed 128 characters.";
+    return;
+  }
+  resetError.value = "";
 
+  isProcessing.value = true;
   try {
     const formData = new FormData();
     formData.append("password", resetPassword.value);
 
     const res = await apiFetch(
-      `/api/admin/users/${resetTargetUser.value.id}/password`,
+      `/api/admin/users/${encodeURIComponent(resetTargetUser.value.id)}/password`,
       {
         method: "PUT",
-        headers: { Authorization: `Bearer ${props.token}` },
         body: formData,
       },
     );
 
     if (res.ok) {
       showToast("Success", "Password reset successfully", "success");
+      isProcessing.value = false;
       closeAllModals();
+      fetchStaff();
     } else {
-      const errorData = await res.json().catch(() => ({}));
-      showToast(
-        "Error",
-        errorData.error || "Failed to reset password",
-        "error",
-      );
+      resetError.value = await getAPIError(res, "Failed to reset password");
     }
-  } catch (err) {
-    console.error(err);
-    showToast("Error", "Network error", "error");
+  } catch {
+    resetError.value = "Network error. Please try again.";
+  } finally {
+    isProcessing.value = false;
   }
 };
 
@@ -1087,22 +1286,21 @@ const openResetMfa = (user) => {
 
 // confirmResetMfa removes the staged user's 2FA enrolment and recovery codes.
 const confirmResetMfa = async () => {
-  if (!identityActionUser.value) return;
+  if (!identityActionUser.value || isProcessing.value) return;
   isProcessing.value = true;
   try {
-    const res = await apiFetch(`/api/admin/users/${identityActionUser.value.id}/mfa/reset`, {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(identityActionUser.value.id)}/mfa/reset`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${props.token}` },
     });
     if (res.ok) {
       showToast("2FA Reset", `Two-factor authentication reset for ${identityActionUser.value.username}`, "success");
+      isProcessing.value = false;
       closeAllModals();
       fetchStaff();
     } else {
       showToast("Error", await getAPIError(res, "Failed to reset 2FA"), "error");
     }
-  } catch (err) {
-    console.error(err);
+  } catch {
     showToast("Error", "Network error", "error");
   } finally {
     isProcessing.value = false;
@@ -1118,23 +1316,22 @@ const openRevokeSessions = (user) => {
 
 // confirmRevokeSessions revokes all active sessions (and optionally PATs) for the staged user.
 const confirmRevokeSessions = async () => {
-  if (!identityActionUser.value) return;
+  if (!identityActionUser.value || isProcessing.value) return;
   isProcessing.value = true;
   try {
     const suffix = revokeIncludeTokens.value ? "?include_tokens=true" : "";
-    const res = await apiFetch(`/api/admin/users/${identityActionUser.value.id}/sessions${suffix}`, {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(identityActionUser.value.id)}/sessions${suffix}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${props.token}` },
     });
     if (res.ok) {
       showToast("Sessions Revoked", `${identityActionUser.value.username} was signed out everywhere`, "success");
+      isProcessing.value = false;
       closeAllModals();
       fetchStaff();
     } else {
       showToast("Error", await getAPIError(res, "Failed to revoke sessions"), "error");
     }
-  } catch (err) {
-    console.error(err);
+  } catch {
     showToast("Error", "Network error", "error");
   } finally {
     isProcessing.value = false;
@@ -1145,6 +1342,8 @@ const confirmRevokeSessions = async () => {
 // access setting, and team assignment (team membership overrides individual
 // permission flags server-side, so they're force-set to false when a team is chosen).
 const updatePermissions = async () => {
+  if (isProcessing.value) return;
+  createError.value = "";
   isProcessing.value = true;
   try {
     const formData = new FormData();
@@ -1157,25 +1356,26 @@ const updatePermissions = async () => {
     });
 
     formData.append("is_restricted_access", editingUser.value.is_restricted_access ? "true" : "false");
-    formData.append("allowed_containers", editingUser.value.allowed_containers);
+    formData.append("allowed_containers", (editingUser.value.allowed_containers || "").trim() || ".*");
     formData.append("team_id", editingUser.value.team_id || "null");
 
     const res = await apiFetch(
-      `/api/admin/users/${editingUser.value.id}/permissions`,
+      `/api/admin/users/${encodeURIComponent(editingUser.value.id)}/permissions`,
       {
         method: "PUT",
-        headers: { Authorization: `Bearer ${props.token}` },
         body: formData,
       },
     );
     if (res.ok) {
       showToast("Success", "Permissions updated", "success");
+      isProcessing.value = false;
       closeAllModals();
       fetchStaff();
+    } else {
+      createError.value = await getAPIError(res, "Failed to update permissions");
     }
-  } catch (err) {
-    console.error(err);
-    showToast("Error", "Failed to update permissions", "error");
+  } catch {
+    createError.value = "Network error. Please try again.";
   } finally {
     isProcessing.value = false;
   }
@@ -1189,33 +1389,58 @@ const openDeleteConfirm = (user) => {
 
 // confirmDelete permanently removes the staged user's account.
 const confirmDelete = async () => {
-  if (!userToDelete.value) return;
+  if (!userToDelete.value || isProcessing.value) return;
+  isProcessing.value = true;
   try {
-    const res = await apiFetch(`/api/admin/users/${userToDelete.value.id}`, {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(userToDelete.value.id)}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${props.token}` },
     });
     if (res.ok) {
       showToast("Deleted", "User account removed", "success");
-      fetchStaff();
+      isProcessing.value = false;
       closeAllModals();
+      fetchStaff();
+    } else {
+      showToast("Error", await getAPIError(res, "Failed to delete the user"), "error");
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    showToast("Error", "Network error while deleting the user", "error");
+  } finally {
+    isProcessing.value = false;
   }
 };
 
 const openCreateModal = () => {
+  newUser.value = emptyNewUser();
+  createError.value = "";
   showCreateModal.value = true;
   containersLoaded.value = false;
 };
+
+const modalOpen = computed(() => showCreateModal.value || showPermissionsModal.value);
+const editDialogRef = ref(null);
+const deleteDialogRef = ref(null);
+const resetDialogRef = ref(null);
+const mfaDialogRef = ref(null);
+const revokeDialogRef = ref(null);
+const inviteDialogRef = ref(null);
+const editModalA11y = useModalA11y(modalOpen, editDialogRef, { onClose: closeAllModals });
+const deleteModalA11y = useModalA11y(showDeleteModal, deleteDialogRef, { onClose: closeAllModals, initialFocus: ".modal-btn.cancel" });
+const resetModalA11y = useModalA11y(showResetModal, resetDialogRef, { onClose: closeAllModals });
+const mfaModalA11y = useModalA11y(showResetMfaModal, mfaDialogRef, { onClose: closeAllModals, initialFocus: ".modal-btn.cancel" });
+const revokeModalA11y = useModalA11y(showRevokeSessionsModal, revokeDialogRef, { onClose: closeAllModals, initialFocus: ".modal-btn.cancel" });
+const inviteModalA11y = useModalA11y(showInviteModal, inviteDialogRef, { onClose: closeAllModals });
+
 defineExpose({ openCreateModal });
 onMounted(() => {
   fetchStaff();
   fetchRoleTemplates();
   fetchTeams();
 });
-</script>
+onUnmounted(() => {
+  unmounted = true;
+  clearTimeout(patternBlurTimer);
+});</script>
 
 <style scoped>
 /* Table Container & Centered Empty State */
@@ -1290,6 +1515,12 @@ onMounted(() => {
   opacity: 0.5;
 }
 
+.premium-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 20px;
+}
+
 .toggle-rail {
   width: 36px;
   height: 20px;
@@ -1349,7 +1580,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: 5000;
   padding: 1rem;
 }
 
@@ -1703,8 +1934,21 @@ onMounted(() => {
   cursor: pointer;
 }
 
+.right-card {
+  position: relative;
+}
+
 .right-card input {
-  display: none;
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.right-card:focus-within .right-card-content {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .right-card-content {
@@ -1963,9 +2207,9 @@ onMounted(() => {
   flex-direction: column;
   gap: 0.5rem;
   padding: 0.75rem;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--bg-subtle);
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
 }
 
 .example-item {
@@ -1992,5 +2236,64 @@ onMounted(() => {
   font-size: 0.72rem;
   color: var(--text-mute);
   font-weight: 500;
+}
+
+.user-error,
+.form-error {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--error);
+  font-size: 0.85rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.user-error {
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--error);
+  border-radius: 12px;
+  background: rgba(var(--error-rgb), 0.08);
+}
+
+.form-error {
+  margin-right: auto;
+}
+
+.user-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.user-page-info {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-mute);
+}
+
+.invite-link {
+  margin-top: 1rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.modal-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
+
+@media (max-width: 640px) {
+  .modal-card-footer {
+    flex-wrap: wrap;
+  }
 }
 </style>

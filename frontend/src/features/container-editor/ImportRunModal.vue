@@ -23,8 +23,8 @@
     <div v-if="parsed" class="ce-result">
       <div class="ce-banner ce-banner-ok">
         <strong>Understood</strong>
-        Image <code>{{ parsed.spec.image }}</code>, {{ plural(parsed.spec.env.length, 'variable') }},
-        {{ plural(parsed.spec.ports.length, 'published port') }}, {{ plural(parsed.spec.mounts.length, 'mount') }}.
+        Image <code>{{ parsed.spec.image }}</code>, {{ plural((parsed.spec.env || []).length, 'variable') }},
+        {{ plural((parsed.spec.ports || []).length, 'published port') }}, {{ plural((parsed.spec.mounts || []).length, 'mount') }}.
         <template v-if="parsed.spec.name && parsed.spec.name !== currentName">
           The name <code>{{ parsed.spec.name }}</code> is ignored; use Rename or Duplicate to use it.
         </template>

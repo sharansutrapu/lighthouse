@@ -5,24 +5,34 @@ package archival
 
 import (
 	"archive/tar"
-	"bytes"
+	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"lighthouse/backup"
 	"lighthouse/db"
 
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
 	"github.com/robfig/cron/v3"
+	"gorm.io/gorm"
+)
+
+const (
+	// metricBatchSize bounds how many stat rows are held in memory at once.
+	metricBatchSize = 1000
+	// maxContainerLogBytes bounds the raw log stream archived per container.
+	maxContainerLogBytes = 256 << 20
 )
 
 var scheduler *cron.Cron
@@ -48,9 +58,11 @@ func ensureScheduler() {
 // loadLastArchivalTime resumes from the persisted end of the last archived
 // window, defaulting to the past hour on a first run.
 func loadLastArchivalTime() time.Time {
-	var s db.Setting
-	if err := db.GormDB.First(&s, 1).Error; err == nil && s.ArchivalLastRun != nil && !s.ArchivalLastRun.IsZero() {
-		return *s.ArchivalLastRun
+	if db.GormDB != nil {
+		var s db.Setting
+		if err := db.GormDB.First(&s, 1).Error; err == nil && s.ArchivalLastRun != nil && !s.ArchivalLastRun.IsZero() {
+			return *s.ArchivalLastRun
+		}
 	}
 	return time.Now().Add(-1 * time.Hour)
 }
@@ -70,6 +82,7 @@ func InitScheduler() {
 func ReloadSchedule() {
 	var settings db.Setting
 	if err := db.GormDB.First(&settings, 1).Error; err != nil {
+		log.Printf("[Archival] Could not load the archival settings, schedule unchanged: %v", err)
 		return
 	}
 
@@ -85,7 +98,12 @@ func ReloadSchedule() {
 	if settings.ArchivalEnabled && settings.ArchivalCron != "" {
 		id, err := scheduler.AddFunc(settings.ArchivalCron, func() {
 			log.Println("[Archival] Starting scheduled archival...")
-			err := RunArchival(settings)
+			current := settings
+			// Settings may have changed since the job was scheduled.
+			if err := db.GormDB.First(&current, 1).Error; err != nil {
+				current = settings
+			}
+			err := RunArchival(current)
 			if err != nil {
 				log.Printf("[Archival] Failed: %v", err)
 			} else {
@@ -101,7 +119,34 @@ func ReloadSchedule() {
 	}
 }
 
-// RunArchival archives logs and metrics to the configured cloud provider
+// newProvider builds the storage provider the archival settings point at.
+func newProvider(ctx context.Context, s db.Setting) (backup.StorageProvider, error) {
+	switch s.ArchivalProvider {
+	case "s3":
+		p, err := backup.NewS3Provider(s.ArchivalEndpoint, s.ArchivalAuth1, s.ArchivalAuth2, s.ArchivalRegion)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	case "gcs":
+		p, err := backup.NewGCSProvider(ctx, s.ArchivalAuth1)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	case "azure":
+		p, err := backup.NewAzureProvider(s.ArchivalAuth1, s.ArchivalAuth2)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
+	return nil, fmt.Errorf("unknown archival provider: %s", s.ArchivalProvider)
+}
+
+// RunArchival archives logs and metrics to the configured cloud provider. The
+// window starts where the previous successful run ended; it only advances when
+// everything asked for was uploaded.
 func RunArchival(s db.Setting) error {
 	archivalMu.Lock()
 	defer archivalMu.Unlock()
@@ -111,26 +156,19 @@ func RunArchival(s db.Setting) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
-	var provider backup.StorageProvider
-	var err error
-
-	switch s.ArchivalProvider {
-	case "s3":
-		provider, err = backup.NewS3Provider(s.ArchivalEndpoint, s.ArchivalAuth1, s.ArchivalAuth2, s.ArchivalRegion)
-	case "gcs":
-		provider, err = backup.NewGCSProvider(ctx, s.ArchivalAuth1)
-	case "azure":
-		provider, err = backup.NewAzureProvider(s.ArchivalAuth1, s.ArchivalAuth2)
-	default:
-		return fmt.Errorf("unknown archival provider: %s", s.ArchivalProvider)
-	}
+	provider, err := newProvider(ctx, s)
 	if err != nil {
 		return fmt.Errorf("failed to initialize provider %s: %v", s.ArchivalProvider, err)
 	}
+	if s.ArchivalBucket == "" && (s.ArchiveMetrics || s.ArchiveLogs) {
+		return errors.New("no archival bucket is configured")
+	}
 
+	// The window is compared with stored timestamps, which carry the server's
+	// zone; only the object names use UTC.
 	windowEnd := time.Now()
-	timestamp := windowEnd.Format("2006-01-02_15-04-05")
-	datePrefix := windowEnd.Format("2006-01-02")
+	timestamp := windowEnd.UTC().Format("2006-01-02_15-04-05")
+	datePrefix := windowEnd.UTC().Format("2006-01-02")
 
 	if s.ArchiveMetrics {
 		log.Println("[Archival] Archiving metrics...")
@@ -147,211 +185,227 @@ func RunArchival(s db.Setting) error {
 	}
 
 	lastArchivalTime = windowEnd
-	db.GormDB.Model(&db.Setting{}).Where("id = ?", 1).Update("archival_last_run", windowEnd)
+	if err := db.GormDB.Model(&db.Setting{}).Where("id = ?", 1).Update("archival_last_run", windowEnd).Error; err != nil {
+		log.Printf("[Archival] Could not persist the end of the archived window: %v", err)
+	}
 	return nil
 }
 
-// archiveMetrics compresses container and system stat rows from [start, end]
+// archiveMetrics compresses container and system stat rows from (start, end]
 // into a gzipped JSONL file and uploads it to the configured cloud bucket
 // under metrics/<datePrefix>/. Rows are not deleted from the local DB here —
-// pruning is handled separately by the regular retention job.
+// pruning is handled separately by the regular retention job. Nothing is
+// uploaded when the window holds no rows.
 func archiveMetrics(ctx context.Context, provider backup.StorageProvider, bucket, datePrefix, timestamp string, start, end time.Time) error {
 	archiveName := fmt.Sprintf("metrics_%s.jsonl.gz", timestamp)
-	archivePath := filepath.Join(os.TempDir(), archiveName)
-
-	outFile, err := os.Create(archivePath)
+	out, err := os.CreateTemp("", "lighthouse-metrics-*.jsonl.gz")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(archivePath)
-	defer outFile.Close()
+	defer os.Remove(out.Name())
+	defer out.Close()
 
-	gw := gzip.NewWriter(outFile)
+	gw := gzip.NewWriter(out)
+	enc := json.NewEncoder(gw)
+	rows := 0
+	write := func(kind string, data interface{}) error {
+		rows++
+		return enc.Encode(map[string]interface{}{"type": kind, "data": data})
+	}
+	inWindow := func() *gorm.DB {
+		return db.GormDB.WithContext(ctx).Where("timestamp > ? AND timestamp <= ?", start, end)
+	}
 
 	var containerStats []db.Stat
-	if err := db.GormDB.Where("timestamp >= ? AND timestamp <= ?", start, end).Find(&containerStats).Error; err == nil {
+	if err := inWindow().FindInBatches(&containerStats, metricBatchSize, func(_ *gorm.DB, _ int) error {
 		for _, stat := range containerStats {
-			b, err := json.Marshal(map[string]interface{}{
-				"type": "container",
-				"data": stat,
-			})
-			if os.Getenv("TEST_NO_STATS_ERR") == "1" {
-				err = fmt.Errorf("mock error")
-			}
-			if err != nil {
+			if err := write("container", stat); err != nil {
 				return err
 			}
-			gw.Write(b)
-			gw.Write([]byte("\n"))
 		}
+		return nil
+	}).Error; err != nil {
+		return fmt.Errorf("reading container stats: %w", err)
 	}
 
 	var systemStats []db.SystemStat
-	if err := db.GormDB.Where("timestamp >= ? AND timestamp <= ?", start, end).Find(&systemStats).Error; err == nil {
+	if err := inWindow().FindInBatches(&systemStats, metricBatchSize, func(_ *gorm.DB, _ int) error {
 		for _, stat := range systemStats {
-			b, err := json.Marshal(map[string]interface{}{
-				"type": "system",
-				"data": stat,
-			})
-			if os.Getenv("TEST_NO_STATS_ERR2") == "1" {
-				err = fmt.Errorf("mock error 2")
-			}
-			if err != nil {
+			if err := write("system", stat); err != nil {
 				return err
 			}
-			gw.Write(b)
-			gw.Write([]byte("\n"))
 		}
+		return nil
+	}).Error; err != nil {
+		return fmt.Errorf("reading system stats: %w", err)
 	}
 
-	gw.Close()
-	outFile.Close()
-
-	destPath := fmt.Sprintf("metrics/%s/%s", datePrefix, archiveName)
-	return provider.Upload(ctx, bucket, destPath, archivePath)
+	if err := gw.Close(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if rows == 0 {
+		log.Println("[Archival] No metrics in the window, nothing to upload")
+		return nil
+	}
+	return provider.Upload(ctx, bucket, fmt.Sprintf("metrics/%s/%s", datePrefix, archiveName), out.Name())
 }
 
-// mockHTTPClient lets tests substitute a fake Docker daemon HTTP client;
-// nil in production, in which case the real local Docker socket is used.
-var mockHTTPClient *http.Client
+// dockerHTTPClient lets tests substitute a fake Docker daemon HTTP client;
+// nil in production, in which case the daemon named by the environment (the
+// local Docker socket by default) is used.
+var dockerHTTPClient *http.Client
 
-// archiveLogs fetches full stdout/stderr history for every running container
-// via the Docker daemon, tars and gzips it, and uploads the archive to
-// logs/<datePrefix>/ in the configured cloud bucket.
+// archiveLogs fetches the stdout/stderr history of every container in the
+// window via the Docker daemon, tars and gzips it, and uploads the archive to
+// logs/<datePrefix>/ in the configured cloud bucket. Nothing is uploaded when no
+// container had logs in the window.
 func archiveLogs(ctx context.Context, provider backup.StorageProvider, bucket, datePrefix, timestamp string, start, end time.Time) error {
-	opts := []client.Opt{client.FromEnv, client.WithAPIVersionNegotiation()}
-	if mockHTTPClient != nil {
-		opts = append(opts, client.WithHTTPClient(mockHTTPClient))
+	opts := []client.Opt{client.FromEnv}
+	if dockerHTTPClient != nil {
+		opts = append(opts, client.WithHTTPClient(dockerHTTPClient))
 	}
-	cli, err := client.NewClientWithOpts(opts...)
-	if err != nil || os.Getenv("TEST_MOCK_NEW_CLIENT_ERR") == "1" {
-		if err == nil {
-			err = fmt.Errorf("mock client err")
-		}
+	cli, err := client.New(opts...)
+	if err != nil {
 		return err
 	}
 	defer cli.Close()
 
 	res, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
-	if err != nil || os.Getenv("TEST_MOCK_CLIER") == "1" {
-		if err == nil {
-			err = fmt.Errorf("mock err")
-		}
-		return err
-	}
-	containers := extractContainers(res.Items)
-
-	archiveName := fmt.Sprintf("logs_%s.tar.gz", timestamp)
-	archivePath := filepath.Join(os.TempDir(), archiveName)
-
-	outFile, err := os.Create(archivePath)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(archivePath)
-	defer outFile.Close()
 
-	gw := gzip.NewWriter(outFile)
+	archiveName := fmt.Sprintf("logs_%s.tar.gz", timestamp)
+	out, err := os.CreateTemp("", "lighthouse-logs-*.tar.gz")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
+
+	gw := gzip.NewWriter(out)
 	tw := tar.NewWriter(gw)
-
-	for _, c := range containers {
-		cID, _ := c["ID"].(string)
-		if cID == "" {
-			cID, _ = c["Id"].(string)
-		}
-		cName := cID
-		if len(cID) > 12 {
-			cName = cID[:12]
-		}
-
-		namesInterface, _ := c["Names"].([]interface{})
-		if len(namesInterface) > 0 {
-			if n, ok := namesInterface[0].(string); ok && len(n) > 1 {
-				cName = n[1:]
-			}
-		}
-
-		options := client.ContainerLogsOptions{
-			ShowStdout: true,
-			ShowStderr: true,
-			Since:      fmt.Sprintf("%d", start.Unix()),
-			Until:      fmt.Sprintf("%d", end.Unix()),
-			Timestamps: true,
-		}
-
-		logsReader, err := cli.ContainerLogs(ctx, cID, options)
+	archived := 0
+	used := map[string]bool{}
+	for _, c := range res.Items {
+		name := entryName(c.ID, c.Names, used)
+		ok, err := addContainerLogs(ctx, cli, tw, c.ID, name, start, end)
 		if err != nil {
-			log.Printf("[Archival] Could not fetch logs for container %s: %v", cName, err)
-			continue
+			return fmt.Errorf("archiving the logs of %s: %w", name, err)
 		}
-
-		var buf bytes.Buffer
-		// Docker multiplexes stdout/stderr, but for archival we can just read the raw bytes
-		// To be perfectly clean, we'd demultiplex using stdcopy, but reading raw bytes is fine for archiving
-		// unless we want to strip the 8-byte header. We'll strip the header for clean logs.
-		// Since we just want to save time/memory, we read everything. Actually, it's safer to read raw or use a custom scanner.
-		// We can just dump the raw stream into the tar.
-		_, err = io.Copy(&buf, logsReader)
-		logsReader.Close()
-		if err != nil || buf.Len() == 0 {
-			continue // skip empty logs
-		}
-
-		header := &tar.Header{
-			Name:    fmt.Sprintf("%s.log", cName),
-			Size:    int64(buf.Len()),
-			Mode:    0644,
-			ModTime: end,
-		}
-		if os.Getenv("TEST_MOCK_TW_HEADER_ERR") == "1" {
-			header.Size = -1 // trigger write header error in tar
-		}
-		if err := tw.WriteHeader(header); err != nil || os.Getenv("TEST_MOCK_TW_ERR") == "1" {
-			log.Printf("[Archival] Failed to write tar header for %s: %v", cName, err)
-			continue
-		}
-		if _, err := tw.Write(buf.Bytes()); err != nil || os.Getenv("TEST_MOCK_TW_WRITE_ERR") == "1" {
-			log.Printf("[Archival] Failed to write tar body for %s: %v", cName, err)
+		if ok {
+			archived++
 		}
 	}
 
-	tw.Close()
-	gw.Close()
-	outFile.Close()
-
-	// Upload if not empty
-	destPath := fmt.Sprintf("logs/%s/%s", datePrefix, archiveName)
-	return provider.Upload(ctx, bucket, destPath, archivePath)
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := gw.Close(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if archived == 0 {
+		log.Println("[Archival] No container logs in the window, nothing to upload")
+		return nil
+	}
+	return provider.Upload(ctx, bucket, fmt.Sprintf("logs/%s/%s", datePrefix, archiveName), out.Name())
 }
 
-// extractContainers normalizes a Docker SDK container-list response into a
-// slice of plain maps, tolerating whatever concrete shape the SDK returns.
-func extractContainers(res interface{}) []map[string]interface{} {
-	b, _ := json.Marshal(res)
-	var m interface{}
-	json.Unmarshal(b, &m)
+// entryName picks the archive entry name for a container: its name, made safe
+// as a single path element, and unique within the archive.
+func entryName(id string, names []string, used map[string]bool) string {
+	short := id
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	name := short
+	if len(names) > 0 {
+		if n := strings.TrimPrefix(names[0], "/"); n != "" {
+			name = strings.NewReplacer("/", "_", `\`, "_", "\x00", "_").Replace(n)
+		}
+	}
+	if used[name] {
+		name += "-" + short
+	}
+	used[name] = true
+	return name + ".log"
+}
 
-	if list, ok := m.([]interface{}); ok {
-		var ret []map[string]interface{}
-		for _, item := range list {
-			if mm, ok := item.(map[string]interface{}); ok {
-				ret = append(ret, mm)
-			}
+// isMultiplexed reports whether head looks like the first frame header of a
+// Docker multiplexed log stream (a container without a TTY); a TTY container's
+// stream is plain text.
+func isMultiplexed(head []byte) bool {
+	return len(head) >= 8 && head[0] <= 3 && head[1] == 0 && head[2] == 0 && head[3] == 0
+}
+
+// addContainerLogs copies one container's logs in the window into the archive
+// and reports whether it added anything. A container whose logs the daemon
+// cannot serve (removed meanwhile, a logging driver without read support) is
+// skipped; a failure while reading or writing fails the whole archive, so the
+// window is retried instead of silently losing data.
+func addContainerLogs(ctx context.Context, cli *client.Client, tw *tar.Writer, id, name string, start, end time.Time) (bool, error) {
+	logs, err := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Since:      fmt.Sprintf("%d", start.Unix()),
+		Until:      fmt.Sprintf("%d", end.Unix()),
+		Timestamps: true,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
 		}
-		return ret
+		log.Printf("[Archival] Could not fetch logs for container %s: %v", name, err)
+		return false, nil
 	}
-	if mm, ok := m.(map[string]interface{}); ok {
-		for _, val := range mm {
-			if list, ok := val.([]interface{}); ok {
-				var ret []map[string]interface{}
-				for _, item := range list {
-					if itemMap, ok := item.(map[string]interface{}); ok {
-						ret = append(ret, itemMap)
-					}
-				}
-				return ret
-			}
-		}
+	defer logs.Close()
+
+	// The tar header needs the size up front, so the demultiplexed text goes
+	// to a file first instead of growing in memory.
+	tmp, err := os.CreateTemp("", "lighthouse-containerlog-*")
+	if err != nil {
+		return false, err
 	}
-	return nil
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+
+	capped := &io.LimitedReader{R: logs, N: maxContainerLogBytes}
+	br := bufio.NewReaderSize(capped, 32<<10)
+	head, _ := br.Peek(8)
+	if isMultiplexed(head) {
+		_, err = stdcopy.StdCopy(tmp, tmp, br)
+	} else {
+		_, err = io.Copy(tmp, br)
+	}
+	if capped.N <= 0 {
+		log.Printf("[Archival] Logs of container %s exceed %d bytes; the archive holds the first part", name, int64(maxContainerLogBytes))
+		err = nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	size, err := tmp.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return false, err
+	}
+	if size == 0 {
+		return false, nil
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: name, Size: size, Mode: 0o600, ModTime: end}); err != nil {
+		return false, err
+	}
+	if _, err := io.CopyN(tw, tmp, size); err != nil {
+		return false, err
+	}
+	return true, nil
 }

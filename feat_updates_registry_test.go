@@ -238,6 +238,26 @@ func TestUpdatesRegistry_MultiArchResolutionAndSSRF(t *testing.T) {
 	assert.NoError(t, updatesIsAllowedURL("https://ghcr.io/v2/"))
 }
 
+func TestUpdatesSameSiteAndStreamedPullErrors(t *testing.T) {
+	assert.True(t, updatesSameSite("registry-1.docker.io", "auth.docker.io"))
+	assert.True(t, updatesSameSite("ghcr.io", "ghcr.io"))
+	assert.True(t, updatesSameSite("registry.gitlab.com", "gitlab.com"))
+	assert.False(t, updatesSameSite("ghcr.io", "evil.example.net"))
+	assert.False(t, updatesSameSite("10.0.0.1", "10.0.0.2"))
+	assert.False(t, updatesSameSite("", "ghcr.io"))
+
+	pull := func(body string) error {
+		cli := mockDockerClientWithRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			return makeResponse(http.StatusOK, body), nil
+		})
+		return updatesPullImageWithAuth(context.Background(), cli, "nginx:1.25")
+	}
+	assert.NoError(t, pull(`{"status":"Pulling"}`+"\n"+`{"status":"Downloaded"}`))
+	err := pull(`{"status":"Pulling"}` + "\n" + `{"errorDetail":{"message":"boom"},"error":"unauthorized: access denied"}`)
+	require.Error(t, err, "a failure reported inside the pull stream must fail the pull")
+	assert.Contains(t, err.Error(), "access denied")
+}
+
 func TestUpdatesSemverAndReleaseNotes(t *testing.T) {
 	assert.Equal(t, "patch", updatesClassifyJump("1.25.3", "1.25.4"))
 	assert.Equal(t, "minor", updatesClassifyJump("v1.25.3", "v1.26.0"))

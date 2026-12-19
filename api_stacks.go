@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"lighthouse/alerts"
@@ -84,7 +86,10 @@ func handleGETStacks(cli *client.Client) echo.HandlerFunc {
 		defer cancel()
 
 		// Fetch all containers to match compose project labels
-		containersRes, _ := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+		containersRes, listErr := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+		if listErr != nil {
+			log.Printf("[Stack Studio] could not list containers: %v", listErr)
+		}
 		containersByProject := make(map[string][]container.Summary)
 		for _, ctr := range containersRes.Items {
 			if proj, ok := ctr.Labels["com.docker.compose.project"]; ok {
@@ -95,6 +100,11 @@ func handleGETStacks(cli *client.Client) echo.HandlerFunc {
 		var responses []StackResponse
 		for _, s := range stacks {
 			resp := StackResponse{Stack: s}
+			if listErr != nil {
+				// Live state is unknown: keep the last recorded status rather than claim "stopped".
+				responses = append(responses, resp)
+				continue
+			}
 			if ctrs, ok := containersByProject[s.Name]; ok {
 				resp.ServiceCount = len(ctrs)
 				running := 0
@@ -161,7 +171,7 @@ func handleGETStackByID(cli *client.Client) echo.HandlerFunc {
 					continue
 				}
 				stackContainers = append(stackContainers, map[string]interface{}{
-					"id":      ctr.ID[:12],
+					"id":      shortContainerID(ctr.ID),
 					"name":    name,
 					"service": ctr.Labels["com.docker.compose.service"],
 					"state":   ctr.State,
@@ -209,6 +219,9 @@ func handlePOSTCreateStack() echo.HandlerFunc {
 		}
 		if req.ComposeContent == "" {
 			req.ComposeContent = "version: '3.8'\nservices:\n"
+		}
+		if stackContentTooLarge(req.ComposeContent, req.EnvContent) {
+			return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "Compose or env content is too large"})
 		}
 
 		if policyRes, _, policyStatus, policyErr := policyEnforceStackCompose(c.Request().Context(), nil, userClaims, req.Name, req.ComposeContent, req.EnvContent, policyActionCompose, false, 0); policyStatus != http.StatusOK {
@@ -261,6 +274,12 @@ func handlePUTUpdateStack() echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
 		}
+		if stackContentTooLarge(req.ComposeContent, req.EnvContent) {
+			return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "Compose or env content is too large"})
+		}
+		if strings.TrimSpace(req.ComposeContent) == "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "compose_content is required"})
+		}
 
 		if policyRes, _, policyStatus, policyErr := policyEnforceStackCompose(c.Request().Context(), nil, userClaims, stack.Name, req.ComposeContent, req.EnvContent, policyActionCompose, false, 0); policyStatus != http.StatusOK {
 			return c.JSON(policyStatus, map[string]interface{}{
@@ -305,7 +324,17 @@ func handleDELETEStack(cli *client.Client) echo.HandlerFunc {
 		}
 
 		if c.QueryParam("down") == "true" {
-			_, _ = runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "down", "--volumes")
+			if !userClaims.IsAdmin && !CanDelete {
+				return c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_DELETE flag"})
+			}
+			out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "down", "--volumes")
+			if err != nil {
+				logAudit(userClaims.ID, userClaims.Username, "DELETE_FAILED", "Stack:"+stack.Name, "Failed", truncateUTF8(string(out), 2000))
+				return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
+					"error":  "Failed to take down stack before deleting it",
+					"output": string(out),
+				}, string(out)+"\n"+err.Error()))
+			}
 		}
 
 		if err := db.GormDB.Delete(&stack).Error; err != nil {
@@ -322,6 +351,19 @@ func handleDELETEStack(cli *client.Client) echo.HandlerFunc {
 // composeRunner runs docker compose for a stack; tests replace it so no
 // container tooling is needed.
 var composeRunner = runComposeCommand
+
+// deployStackLocked enforces policy and quota and runs "up" while holding the
+// quota lock, so concurrent deployments cannot both pass the same quota check.
+func deployStackLocked(ctx context.Context, cli *client.Client, claims *UserClaims, stack db.Stack, approvalID uint) (policyRes PolicyEvalResult, createdApprovalID uint, policyStatus int, policyErr string, out []byte, runErr error) {
+	policyQuotaMu.Lock()
+	defer policyQuotaMu.Unlock()
+	policyRes, createdApprovalID, policyStatus, policyErr = policyEnforceStackCompose(ctx, cli, claims, stack.Name, stack.ComposeContent, stack.EnvContent, policyActionCompose, true, approvalID)
+	if policyStatus != http.StatusOK {
+		return policyRes, createdApprovalID, policyStatus, policyErr, nil, nil
+	}
+	out, runErr = composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
+	return policyRes, createdApprovalID, policyStatus, policyErr, out, runErr
+}
 
 func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
@@ -360,22 +402,17 @@ func handlePOSTDeployStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
 
-		policyQuotaMu.Lock()
-		policyRes, createdApprovalID, policyStatus, policyErr := policyEnforceStackCompose(c.Request().Context(), cli, userClaims, stack.Name, stack.ComposeContent, stack.EnvContent, policyActionCompose, true, approvalID)
+		policyRes, createdApprovalID, policyStatus, policyErr, out, err := deployStackLocked(c.Request().Context(), cli, userClaims, stack, approvalID)
 		if policyStatus != http.StatusOK {
-			policyQuotaMu.Unlock()
 			return c.JSON(policyStatus, map[string]interface{}{
 				"error":       policyErr,
 				"policy":      policyRes,
 				"approval_id": createdApprovalID,
 			})
 		}
-
-		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
-		policyQuotaMu.Unlock()
 		if err != nil {
 			db.GormDB.Model(&stack).Update("status", "failed")
-			logAudit(userClaims.ID, userClaims.Username, "DEPLOY_FAILED", "Stack:"+stack.Name, "Failed", string(out))
+			logAudit(userClaims.ID, userClaims.Username, "DEPLOY_FAILED", "Stack:"+stack.Name, "Failed", truncateUTF8(string(out), 2000))
 			alerts.Global.TriggerContainerEvent("deployment_failed", stack.Name, deploymentFailureDetails("Stack", stack.Name, err, out))
 			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to deploy stack",
@@ -410,6 +447,9 @@ func handlePOSTStopStack(cli *client.Client) echo.HandlerFunc {
 		if !userClaims.IsAdmin && !userClaims.CanStop {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
+		if !userClaims.IsAdmin && !CanStop {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_STOP flag"})
+		}
 
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
@@ -419,7 +459,7 @@ func handlePOSTStopStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access denied to this stack"})
 		}
 
-		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "stop")
+		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "stop")
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to stop stack",
@@ -449,6 +489,9 @@ func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 		if !userClaims.IsAdmin && !userClaims.CanDeleteDeployments {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
+		if !userClaims.IsAdmin && !CanDelete {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_DELETE flag"})
+		}
 
 		var approvalID uint
 		if rawApp := strings.TrimSpace(c.QueryParam("approval_id")); rawApp != "" {
@@ -468,6 +511,9 @@ func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "Stack not found"})
 		}
+		if !userClaims.IsAdmin && !matchesAuthorizedContainer(userClaims.ID, stack.Name) {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access denied to this stack"})
+		}
 
 		if policyRes, createdAppID, policyStatus, policyErr := policyEnforceStackDelete(userClaims, stack, approvalID); policyStatus != http.StatusOK {
 			return c.JSON(policyStatus, map[string]interface{}{
@@ -477,7 +523,7 @@ func handlePOSTDownStack(cli *client.Client) echo.HandlerFunc {
 			})
 		}
 
-		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "down")
+		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "down")
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to take down stack",
@@ -507,6 +553,9 @@ func handlePOSTRestartStack(cli *client.Client) echo.HandlerFunc {
 		if !userClaims.IsAdmin && !userClaims.CanRestart {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Permission denied"})
 		}
+		if !userClaims.IsAdmin && !CanRestart {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "Host server disabled ALLOW_RESTART flag"})
+		}
 
 		var stack db.Stack
 		if err := db.GormDB.First(&stack, id).Error; err != nil {
@@ -516,7 +565,7 @@ func handlePOSTRestartStack(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Access denied to this stack"})
 		}
 
-		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "restart")
+		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "restart")
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, withExplanation(map[string]interface{}{
 				"error":  "Failed to restart stack",
@@ -548,7 +597,7 @@ func handlePOSTValidateCompose() echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
 		}
-		if len(req.ComposeContent) > 512*1024 {
+		if len(req.ComposeContent) > maxValidateComposeSize {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Compose content exceeds 512 KiB limit"})
 		}
 
@@ -559,22 +608,25 @@ func handlePOSTValidateCompose() echo.HandlerFunc {
 		defer os.RemoveAll(tmpDir)
 
 		composePath := filepath.Join(tmpDir, "docker-compose.yml")
-		if err := os.WriteFile(composePath, []byte(req.ComposeContent), 0644); err != nil {
+		if err := writeFreshFile(composePath, []byte(req.ComposeContent)); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to write temp compose file"})
 		}
 
-		cmd := exec.Command("docker", "compose", "-f", composePath, "config", "-q")
-		out, err := cmd.CombinedOutput()
+		ctx, cancel := context.WithTimeout(c.Request().Context(), 30*time.Second)
+		defer cancel()
+		out, err := runComposeCLI(ctx, tmpDir, "-f", composePath, "config", "-q")
 		if err != nil {
-			// fallback check with docker-compose
-			cmd2 := exec.Command("docker-compose", "-f", composePath, "config", "-q")
-			out2, err2 := cmd2.CombinedOutput()
-			if err2 != nil {
-				return c.JSON(http.StatusBadRequest, map[string]interface{}{
-					"valid": false,
-					"error": strings.TrimSpace(string(out) + "\n" + string(out2)),
-				})
+			if composeBinaryMissing(err) {
+				return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Docker Compose is not available on this host"})
 			}
+			msg := strings.TrimSpace(strings.ReplaceAll(string(out), composePath, "docker-compose.yml"))
+			if msg == "" {
+				msg = err.Error()
+			}
+			return c.JSON(http.StatusBadRequest, map[string]interface{}{
+				"valid": false,
+				"error": msg,
+			})
 		}
 
 		respBody := map[string]interface{}{
@@ -594,6 +646,17 @@ func handlePOSTValidateCompose() echo.HandlerFunc {
 	}
 }
 
+const (
+	// maxStackContentBytes bounds what one save may store. Larger than the
+	// revision history keeps (maxRevisionContentBytes), which skips such saves.
+	maxStackContentBytes   = 4 << 20
+	maxValidateComposeSize = 512 * 1024
+)
+
+func stackContentTooLarge(compose, env string) bool {
+	return len(compose) > maxStackContentBytes || len(env) > maxStackContentBytes
+}
+
 func isValidStackName(name string) bool {
 	if len(name) == 0 || len(name) > 64 {
 		return false
@@ -611,6 +674,124 @@ func isValidStackName(name string) bool {
 	return true
 }
 
+const composeCommandTimeout = 30 * time.Minute
+
+var composeProjectLocks sync.Map // project name -> *sync.Mutex
+
+// composeEnvPrefixes and composeEnvNames are the only variables a compose child
+// process inherits. Compose interpolates ${VAR} from its environment, so passing
+// LightHouse's own secrets (signing keys, hub tokens) would let anyone who can
+// edit a stack copy them into a container.
+var (
+	composeEnvPrefixes = []string{"DOCKER_", "COMPOSE_", "BUILDKIT_", "XDG_", "LC_"}
+	composeEnvNames    = map[string]bool{
+		"PATH": true, "HOME": true, "USER": true, "LANG": true, "TZ": true, "TMPDIR": true,
+		"TEMP": true, "TMP": true, "SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true,
+		"PATHEXT": true, "USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+		"PROGRAMDATA": true, "PROGRAMFILES": true, "PROGRAMFILES(X86)": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+	}
+)
+
+func composeEnvironment() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(name)
+		allowed := composeEnvNames[upper]
+		for _, prefix := range composeEnvPrefixes {
+			if strings.HasPrefix(upper, prefix) {
+				allowed = true
+			}
+		}
+		if allowed {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+func lockComposeProject(name string) func() {
+	v, _ := composeProjectLocks.LoadOrStore(name, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// writeFreshFile writes a 0600 file after removing any existing one, so a file
+// or symlink planted in a shared temp directory is never written through.
+func writeFreshFile(path string, data []byte) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// ensurePrivateDir creates dir (0700) and refuses a symlink or anything that
+// is not a directory.
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// composeBinaryMissing reports that neither the compose plugin nor the legacy
+// binary could be started (as opposed to compose running and failing).
+func composeBinaryMissing(err error) bool {
+	return errors.Is(err, exec.ErrNotFound)
+}
+
+// composePluginMissing reports that the "docker compose" subcommand itself is
+// unavailable, the only case in which the legacy docker-compose binary is tried.
+func composePluginMissing(err error, out []byte) bool {
+	if composeBinaryMissing(err) {
+		return true
+	}
+	lower := strings.ToLower(string(out))
+	return strings.Contains(lower, "is not a docker command") || strings.Contains(lower, "unknown command: docker compose")
+}
+
+func execComposeBinary(ctx context.Context, dir, name string, args []string) ([]byte, error) {
+	// name is one of two fixed binaries; args are fixed verbs plus a validated
+	// project name and a file path generated above, and no shell is involved.
+	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204
+	cmd.Dir = dir
+	cmd.Env = composeEnvironment()
+	cmd.WaitDelay = 10 * time.Second
+	return cmd.CombinedOutput()
+}
+
+// runComposeCLI runs "docker compose <args>" in dir, falling back to the legacy
+// docker-compose binary only when the compose plugin is not installed. A
+// compose run that fails is never repeated with another binary.
+func runComposeCLI(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	out, err := execComposeBinary(ctx, dir, "docker", append([]string{"compose"}, args...))
+	if err == nil || !composePluginMissing(err, out) {
+		return out, err
+	}
+	legacyOut, legacyErr := execComposeBinary(ctx, dir, "docker-compose", args)
+	if legacyErr != nil && composeBinaryMissing(legacyErr) {
+		return out, err
+	}
+	return legacyOut, legacyErr
+}
+
 // runComposeCommand stages compose & env content into an isolated stack directory and executes docker compose.
 func runComposeCommand(projectName, composeYAML, envContent string, args ...string) ([]byte, error) {
 	if !isValidStackName(projectName) {
@@ -622,37 +803,39 @@ func runComposeCommand(projectName, composeYAML, envContent string, args ...stri
 	if err != nil || strings.HasPrefix(rel, "..") || rel == "." {
 		return nil, fmt.Errorf("invalid stack workspace path")
 	}
-	if err := os.MkdirAll(stackDir, 0700); err != nil {
+
+	defer lockComposeProject(projectName)()
+
+	if err := ensurePrivateDir(baseDir); err != nil {
+		return nil, fmt.Errorf("failed to create stack workspace: %w", err)
+	}
+	if err := ensurePrivateDir(stackDir); err != nil {
 		return nil, fmt.Errorf("failed to create stack workspace: %w", err)
 	}
 
 	composeFile := filepath.Join(stackDir, "docker-compose.yml")
-	if err := os.WriteFile(composeFile, []byte(composeYAML), 0600); err != nil {
+	if err := writeFreshFile(composeFile, []byte(composeYAML)); err != nil {
 		return nil, fmt.Errorf("failed to write compose file: %w", err)
 	}
 
+	// The env file is removed after every run so credentials do not stay on disk,
+	// and a previous revision's secrets can never leak into the next run.
 	envFile := filepath.Join(stackDir, ".env")
+	if err := os.Remove(envFile); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to reset env file: %w", err)
+	}
 	if envContent != "" {
-		_ = os.WriteFile(envFile, []byte(envContent), 0600)
-	} else {
-		// A previous revision's secrets must not linger and leak into this run.
-		_ = os.Remove(envFile)
+		if err := writeFreshFile(envFile, []byte(envContent)); err != nil {
+			return nil, fmt.Errorf("failed to write env file: %w", err)
+		}
+		defer os.Remove(envFile)
 	}
 
-	cmdArgs := append([]string{"compose", "-p", projectName, "-f", composeFile}, args...)
-	cmd := exec.Command("docker", cmdArgs...)
-	cmd.Dir = stackDir
-	out, err := cmd.CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), composeCommandTimeout)
+	defer cancel()
+	out, err := runComposeCLI(ctx, stackDir, append([]string{"-p", projectName, "-f", composeFile}, args...)...)
 	if err != nil {
-		// Try legacy docker-compose syntax
-		cmdArgsLegacy := append([]string{"-p", projectName, "-f", composeFile}, args...)
-		cmdLegacy := exec.Command("docker-compose", cmdArgsLegacy...)
-		cmdLegacy.Dir = stackDir
-		outLegacy, errLegacy := cmdLegacy.CombinedOutput()
-		if errLegacy == nil {
-			return outLegacy, nil
-		}
-		log.Printf("[Stack Studio] Command error for project %s: %s", projectName, string(out))
+		log.Printf("[Stack Studio] Command error for project %s: %s", projectName, truncateUTF8(string(out), 2000))
 		return out, err
 	}
 	return out, nil

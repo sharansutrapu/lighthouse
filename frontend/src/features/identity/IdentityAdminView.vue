@@ -111,13 +111,16 @@
           <span class="idn-hint">Re-applied on every sign-in; the first matching group wins. Leaving every mapped group removes the team.</span>
         </div>
 
+        <p v-if="confirmLockout" class="idn-banner warn" role="alert">
+          Password sign-in will be turned off: everyone, including you, must then sign in through single sign-on. Check the connection first with “Test saved connection”. Save again to confirm.
+        </p>
         <p v-if="saveError" class="idn-banner error" role="alert">{{ saveError }}</p>
         <p v-if="testResult" class="idn-banner" :class="testResult.ok ? 'ok' : 'error'" role="status">
           <template v-if="testResult.ok">Connection works: {{ testResult.signing_keys }} signing key(s), token endpoint {{ testResult.token_endpoint }}.</template>
           <template v-else>Connection test failed: {{ testResult.error }}</template>
         </p>
         <div class="idn-actions">
-          <button class="idn-btn primary" type="submit" :disabled="saving">{{ saving ? 'Saving…' : 'Save settings' }}</button>
+          <button class="idn-btn primary" type="submit" :disabled="saving">{{ saving ? 'Saving…' : confirmLockout ? 'Confirm and save' : 'Save settings' }}</button>
           <button class="idn-btn" type="button" :disabled="testing || !savedIssuer" @click="testConnection">{{ testing ? 'Testing…' : 'Test saved connection' }}</button>
         </div>
       </form>
@@ -190,6 +193,8 @@ const form = ref(null);
 const redirectUrl = ref('');
 const forcedByEnv = ref(false);
 const savedIssuer = ref('');
+const savedLocalLoginDisabled = ref(false);
+const confirmLockout = ref(false);
 const teams = ref([]);
 const roleTemplates = ref([]);
 const saving = ref(false);
@@ -204,6 +209,7 @@ const page = ref(1);
 const pages = ref(1);
 const pending = ref(null);
 const actionBusy = ref(false);
+let usersSeq = 0;
 
 const copy = async (text) => {
   try {
@@ -234,16 +240,20 @@ const loadSettings = async () => {
   redirectUrl.value = settings.data.oidc.redirect_url;
   forcedByEnv.value = !!settings.data.local_login_forced_by_env;
   savedIssuer.value = settings.data.oidc.issuer;
+  savedLocalLoginDisabled.value = !!settings.data.local_login_disabled;
+  confirmLockout.value = false;
   teams.value = teamList.ok ? teamList.data || [] : [];
   roleTemplates.value = roles.ok ? roles.data || [] : [];
 };
 
 // loadUsers shows one page of accounts and joins the identity status of those ids.
 const loadUsers = async (target = 1) => {
+  const seq = ++usersSeq;
   pending.value = null;
   usersLoading.value = true;
   usersError.value = '';
-  const list = await api(`/api/admin/users?page=${target}`);
+  const list = await api(`/api/admin/users?page=${encodeURIComponent(target)}`);
+  if (seq !== usersSeq) return;
   if (!list.ok) {
     usersLoading.value = false;
     usersError.value = list.error;
@@ -252,6 +262,7 @@ const loadUsers = async (target = 1) => {
   const rows = list.data?.users || [];
   const ids = rows.map((u) => u.id).join(',');
   const status = ids ? await api(`/api/admin/identity/users?ids=${ids}`) : { ok: true, data: [] };
+  if (seq !== usersSeq) return;
   usersLoading.value = false;
   if (!status.ok) {
     usersError.value = status.error;
@@ -271,8 +282,14 @@ const loadAll = async () => {
 };
 
 const save = async () => {
+  if (saving.value) return;
   saveError.value = '';
   testResult.value = null;
+  if (form.value.localLoginDisabled && !savedLocalLoginDisabled.value && !confirmLockout.value) {
+    confirmLockout.value = true;
+    return;
+  }
+  confirmLockout.value = false;
   saving.value = true;
   const res = await api('/api/admin/identity/settings', { method: 'PUT', body: formToSettings(form.value) });
   saving.value = false;
@@ -285,6 +302,7 @@ const save = async () => {
 };
 
 const testConnection = async () => {
+  if (testing.value) return;
   testing.value = true;
   testResult.value = null;
   const res = await api('/api/admin/identity/oidc/test', { method: 'POST' });
@@ -297,11 +315,12 @@ const ask = (user, action) => {
 };
 
 const runPending = async () => {
+  if (actionBusy.value || !pending.value) return;
   const { id, action, includeTokens } = pending.value;
   actionBusy.value = true;
   const res = action === 'mfa'
-    ? await api(`/api/admin/users/${id}/mfa/reset`, { method: 'POST' })
-    : await api(`/api/admin/users/${id}/sessions${includeTokens ? '?include_tokens=true' : ''}`, { method: 'DELETE' });
+    ? await api(`/api/admin/users/${encodeURIComponent(id)}/mfa/reset`, { method: 'POST' })
+    : await api(`/api/admin/users/${encodeURIComponent(id)}/sessions${includeTokens ? '?include_tokens=true' : ''}`, { method: 'DELETE' });
   actionBusy.value = false;
   pending.value = null;
   if (res.ok) {
@@ -313,8 +332,9 @@ const runPending = async () => {
 };
 
 const unlock = async (user) => {
+  if (actionBusy.value) return;
   actionBusy.value = true;
-  const res = await api(`/api/admin/users/${user.id}/unlock`, { method: 'POST' });
+  const res = await api(`/api/admin/users/${encodeURIComponent(user.id)}/unlock`, { method: 'POST' });
   actionBusy.value = false;
   if (res.ok) {
     showToast('Unlocked', `${user.username} can sign in again.`, 'success');

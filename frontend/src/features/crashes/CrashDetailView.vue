@@ -282,7 +282,10 @@ const target = computed(() => restartTarget(report.value, containers.value));
 const canRestart = computed(() => !!target.value && userCanRestart(sharedState.currentUser));
 
 const relative = (value) => relativeTime(value);
-const fullTime = (value) => (value ? new Date(value).toLocaleString() : '');
+const fullTime = (value) => {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : '';
+};
 const shortId = (id) => String(id || '').replace(/^sha256:/, '').slice(0, 12);
 const minutesBefore = (value) => {
   const at = Date.parse(value);
@@ -294,23 +297,31 @@ const minutesBefore = (value) => {
 
 // loadContainers is best effort: without it the page simply offers no "open" or
 // "restart" shortcuts.
-const loadContainers = async () => {
+const loadContainers = async (mine = generation) => {
   const res = await api('/api/containers');
+  if (mine !== generation) return;
   containers.value = res.ok && Array.isArray(res.data) ? res.data : [];
 };
 
+let generation = 0;
+
 const load = async () => {
+  const id = route.params.id;
+  if (!id) return;
+  const mine = ++generation;
   loading.value = true;
   error.value = '';
   notFound.value = false;
   report.value = null;
   askDelete.value = false;
+  deleteError.value = '';
   restart.open = false;
-  const res = await api(`/api/crashes/${encodeURIComponent(route.params.id)}`);
+  const res = await api(`/api/crashes/${encodeURIComponent(id)}`);
+  if (mine !== generation) return;
   loading.value = false;
   if (res.ok && res.data) {
     report.value = res.data;
-    loadContainers();
+    loadContainers(mine);
   } else if (res.status === 404 || res.status === 400) {
     notFound.value = true;
   } else {
@@ -321,6 +332,7 @@ const load = async () => {
 // startRestart asks the operations API for a dry run first, so the person sees
 // the plan and any policy findings before anything is restarted.
 const startRestart = async () => {
+  if (restart.busy) return;
   Object.assign(restart, { open: true, busy: true, status: '', plan: '', findings: [], error: '' });
   const res = await api('/api/operations/container.restart/run', {
     method: 'POST',
@@ -339,6 +351,7 @@ const startRestart = async () => {
 };
 
 const confirmRestart = async () => {
+  if (restart.busy) return;
   restart.busy = true;
   const res = await api('/api/operations/container.restart/run', {
     method: 'POST',
@@ -356,6 +369,7 @@ const confirmRestart = async () => {
 };
 
 const removeReport = async () => {
+  if (deleting.value) return;
   deleting.value = true;
   deleteError.value = '';
   const res = await api(`/api/crashes/${encodeURIComponent(route.params.id)}`, { method: 'DELETE' });

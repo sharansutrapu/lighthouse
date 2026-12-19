@@ -40,7 +40,7 @@ func logsDocker(t *testing.T, inspect *string, logs []byte) *client.Client {
 		}
 		return &http.Response{StatusCode: 500, Header: header, Body: io.NopCloser(strings.NewReader(`{"message":"no"}`))}, nil
 	}}
-	cli, err := client.NewClientWithOpts(client.WithHTTPClient(&http.Client{Transport: transport}))
+	cli, err := client.New(client.WithHTTPClient(&http.Client{Transport: transport}))
 	require.NoError(t, err)
 	return cli
 }

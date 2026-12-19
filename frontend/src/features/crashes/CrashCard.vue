@@ -29,6 +29,7 @@ const props = defineProps({
 const report = ref(null);
 const summary = ref('');
 let request = 0;
+let shownFor = '';
 
 const loop = computed(() => loopBadge(report.value));
 const relative = computed(() => relativeTime(report.value?.created_at));
@@ -39,15 +40,29 @@ const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimE
 const load = async () => {
   const mine = ++request;
   const name = props.container?.name;
-  report.value = null;
-  summary.value = '';
+  // A state change (a restart just happened) refreshes in place; another
+  // container's report must never linger.
+  if (name !== shownFor) {
+    report.value = null;
+    summary.value = '';
+  }
+  shownFor = name || '';
   // Reports are captured where LightHouse runs; a spoke's containers have none.
-  if (!name || props.container?.is_remote) return;
+  if (!name || props.container?.is_remote) {
+    report.value = null;
+    summary.value = '';
+    return;
+  }
 
   const list = await api(`/api/containers/${encodeURIComponent(name)}/crashes?limit=1`);
   if (mine !== request) return;
   const latest = list.ok ? list.data?.reports?.[0] : null;
-  if (!latest) return;
+  if (!latest) {
+    report.value = null;
+    summary.value = '';
+    return;
+  }
+  if (latest.id !== report.value?.id) summary.value = '';
   report.value = latest;
 
   const full = await api(`/api/crashes/${latest.id}`);

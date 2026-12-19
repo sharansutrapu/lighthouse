@@ -45,7 +45,7 @@ func mcpGetAttentionItemsHandler() server.ToolHandlerFunc {
 		if severity != "" && !validAttentionSeverity(severity) {
 			return mcp.NewToolResultError("severity must be one of: critical, high, medium, low, info"), nil
 		}
-		limit := min(getMCPIntParam(request, "limit", 20), mcpAttentionMaxItems)
+		limit := min(max(getMCPIntParam(request, "limit", 20), 1), mcpAttentionMaxItems)
 
 		wakeExpiredSnoozes(time.Now())
 		items, _, err := listVisibleAttention(caller, statuses, severity, limit, 0)

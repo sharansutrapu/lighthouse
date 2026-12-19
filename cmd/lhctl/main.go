@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -37,7 +40,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	baseURL := fs.String("url", os.Getenv("LH_URL"), "LightHouse base URL (or LH_URL)")
 	token := fs.String("token", os.Getenv("LH_TOKEN"), "Personal access token (or LH_TOKEN)")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
-	insecure := fs.Bool("insecure-skip-verify", false, "Skip TLS certificate verification")
+	insecure := fs.Bool("insecure-skip-verify", envTrue("LH_INSECURE_SKIP_VERIFY"), "Skip TLS certificate verification (UNSAFE; or LH_INSECURE_SKIP_VERIFY=true)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -66,10 +69,23 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if cfg.InsecureSkipVerify {
+		fmt.Fprintln(stderr, "WARNING: TLS certificate verification is DISABLED; the server's identity is not checked and your token can be intercepted.")
+	}
+	if cfg.Token != "" && plaintextRemote(cfg.URL) {
+		fmt.Fprintln(stderr, "WARNING: the token is sent over plain HTTP to a non-local host; use an https:// URL.")
+	}
+
 	hc := &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}, //nolint:gosec
+			Proxy:           http.ProxyFromEnvironment,
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}, // #nosec G402 -- explicit opt-in flag/env, warned about above
+		},
+		// The API never redirects; following one could replay the token over a
+		// downgraded or different connection.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("refusing to follow a redirect from the server")
 		},
 	}
 
@@ -78,6 +94,29 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func envTrue(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// plaintextRemote reports whether rawURL is an http:// URL for a host other
+// than this machine.
+func plaintextRemote(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }
 
 func printUsage(w io.Writer) {
@@ -264,7 +303,11 @@ func doAndPrint(cfg cliConfig, hc *http.Client, method, path string, body interf
 		return err
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		msg := strings.TrimSpace(string(raw))
+		if len(msg) > 512 {
+			msg = msg[:512] + "..."
+		}
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
 	if cfg.JSON {
 		fmt.Fprintln(cfg.Out, string(raw))
@@ -280,14 +323,31 @@ func doAndPrint(cfg cliConfig, hc *http.Client, method, path string, body interf
 	switch v := parsed.(type) {
 	case []interface{}:
 		for _, item := range v {
-			fmt.Fprintf(tw, "%v\n", item)
+			fmt.Fprintf(tw, "%s\n", cell(item))
 		}
 	case map[string]interface{}:
-		for k, val := range v {
-			fmt.Fprintf(tw, "%s\t%v\n", k, val)
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(tw, "%s\t%s\n", k, cell(v[k]))
 		}
 	default:
-		fmt.Fprintf(tw, "%v\n", v)
+		fmt.Fprintf(tw, "%s\n", cell(v))
 	}
 	return tw.Flush()
+}
+
+// cell renders a decoded JSON value on one line: nested objects and arrays as
+// compact JSON instead of Go's map[...] notation.
+func cell(v interface{}) string {
+	switch v.(type) {
+	case map[string]interface{}, []interface{}:
+		if raw, err := json.Marshal(v); err == nil {
+			return string(raw)
+		}
+	}
+	return fmt.Sprint(v)
 }

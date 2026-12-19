@@ -28,7 +28,7 @@ let nextModalId = 0;
 // The frame of the inbox's dialogs: a labelled, modal dialog that moves focus
 // into itself, keeps Tab inside, closes on Escape or a click outside (unless
 // something is in progress) and hands focus back to what opened it.
-import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import { ref, onMounted, onUpdated, onBeforeUnmount, nextTick } from 'vue';
 import './inbox.css';
 
 const props = defineProps({
@@ -50,6 +50,13 @@ onMounted(async () => {
   await nextTick();
   const preferred = panel.value?.querySelector('[data-autofocus]');
   (preferred || focusables()[0] || panel.value)?.focus();
+});
+
+// A button that disappears or turns disabled (a request started) drops the
+// focus to the page behind; pull it back so Escape and Tab keep working.
+onUpdated(() => {
+  const active = document.activeElement;
+  if (!active || active === document.body || active.disabled || !panel.value?.contains(active)) panel.value?.focus();
 });
 
 onBeforeUnmount(() => {

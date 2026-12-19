@@ -402,20 +402,15 @@ func (am *AlertManager) TriggerSystemAlert(eventType string, details string) {
 	if am == nil {
 		return
 	}
-	am.rulesMu.RLock()
-	defer am.rulesMu.RUnlock()
 
-	for _, rule := range am.rules {
+	for _, rule := range am.snapshotRules() {
 		if rule.EventTypes == "" {
 			continue
 		}
 		// A system alert is not tied to a specific container, so we bypass ContainerPattern
 		// and just check if the rule is listening for this event type.
-		for _, ev := range splitTrim(rule.EventTypes, ",") {
-			if ev == eventType {
-				am.triggerAlert(rule, "System", "system", details)
-				break
-			}
+		if hasEventType(rule, eventType) {
+			am.triggerAlert(rule, "System", "system", details)
 		}
 	}
 }
@@ -427,23 +422,13 @@ func (am *AlertManager) TriggerContainerEvent(eventType string, containerName st
 	if am == nil {
 		return
 	}
-	am.rulesMu.RLock()
-	defer am.rulesMu.RUnlock()
 
-	for _, rule := range am.rules {
-		if rule.EventTypes == "" {
+	for _, rule := range am.snapshotRules() {
+		if rule.EventTypes == "" || !rule.matchesContainer(containerName) {
 			continue
 		}
-
-		if !rule.matchesContainer(containerName) {
-			continue
-		}
-
-		for _, ev := range splitTrim(rule.EventTypes, ",") {
-			if ev == eventType {
-				am.triggerAlert(rule, containerName, "event", details)
-				break
-			}
+		if hasEventType(rule, eventType) {
+			am.triggerAlert(rule, containerName, "event", details)
 		}
 	}
 }
@@ -512,7 +497,9 @@ func (am *AlertManager) autoScan(msg events.Message, containerName string) {
 	log.Printf("[Alerts] Auto-scanning image %s for started container %s", img, containerName)
 	// The scanner has built-in deduplication for recent scans (1h cache),
 	// but we'll fire it off here.
-	_, _ = scanner.ExecuteAndSaveScan(context.Background(), am.cli, img)
+	if _, err := scanner.ExecuteAndSaveScan(am.context(), am.cli, img); err != nil {
+		log.Printf("[Alerts] Auto-scan of image %s failed: %v", img, err)
+	}
 }
 
 // eventMatches reports whether a rule's event token matches a Docker action;

@@ -216,6 +216,13 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
+// yamlScalar leaves plain values alone and double-quotes anything that YAML
+// could misread (spaces, '#', leading '-', ': ' ...).
+function yamlScalar(value) {
+  const text = String(value);
+  return /^[A-Za-z0-9_./@%+=][A-Za-z0-9_./:@%+=-]*$/.test(text) && !/:$/.test(text) ? text : JSON.stringify(text);
+}
+
 export function buildSpokeSnippets({ nodeName, token, hubUrl = "", image = DEFAULT_SPOKE_IMAGE }) {
   const cleanName = (nodeName || "spoke-1").trim();
   const cleanToken = (token || "").trim();
@@ -244,14 +251,14 @@ export function buildSpokeSnippets({ nodeName, token, hubUrl = "", image = DEFAU
   const composeLines = [
     "services:",
     "  lighthouse-spoke:",
-    `    image: ${cleanImage}`,
-    `    container_name: lighthouse-spoke-${cleanName}`,
+    `    image: ${yamlScalar(cleanImage)}`,
+    `    container_name: ${yamlScalar(`lighthouse-spoke-${cleanName}`)}`,
     "    restart: unless-stopped",
     "    environment:",
     "      LIGHTHOUSE_MODE: spoke",
-    `      NODE_ID: ${cleanName}`,
-    `      HUB_URL: ${cleanHub}`,
-    `      HUB_TOKEN: ${cleanToken}`,
+    `      NODE_ID: ${yamlScalar(cleanName)}`,
+    `      HUB_URL: ${yamlScalar(cleanHub)}`,
+    `      HUB_TOKEN: ${yamlScalar(cleanToken)}`,
   ];
   if (insecure) {
     composeLines.push("      HUB_ALLOW_INSECURE_WS: \"true\"");

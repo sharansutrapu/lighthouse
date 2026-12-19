@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -183,16 +184,19 @@ func parseFleetParams(p map[string]string) (fleetParams, []Finding) {
 	seen := map[string]bool{}
 	for _, raw := range strings.Split(p["nodes"], ",") {
 		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
+		if id == "" {
 			continue
 		}
-		seen[id] = true
 		if hubOwnNodeID(id) {
 			id = NodeID
 		} else if !cluster.ValidNodeID(id) {
 			findings = append(findings, fleetBlock("invalid_node", "%q is not a valid node id.", id))
 			continue
 		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		params.nodes = append(params.nodes, id)
 	}
 	if len(params.nodes) > fleetMaxNodeList {
@@ -224,18 +228,16 @@ func parseFleetParams(p map[string]string) (fleetParams, []Finding) {
 	}
 
 	if v := p["batch_size"]; v != "" {
-		var n int
-		fmt.Sscanf(v, "%d", &n)
-		if n < 1 || n > fleetMaxBatch {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 || n > fleetMaxBatch {
 			findings = append(findings, fleetBlock("invalid_batch", "The batch size must be between 1 and %d.", fleetMaxBatch))
 		} else {
 			params.batchSize = n
 		}
 	}
 	if v := p["health_timeout"]; v != "" {
-		var n int
-		fmt.Sscanf(v, "%d", &n)
-		if n < fleetMinHealthTimeout || n > fleetMaxHealthTimeout {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < fleetMinHealthTimeout || n > fleetMaxHealthTimeout {
 			findings = append(findings, fleetBlock("invalid_timeout", "The health gate timeout must be between %d and %d seconds.", fleetMinHealthTimeout, fleetMaxHealthTimeout))
 		} else {
 			params.healthTimeout = time.Duration(n) * time.Second

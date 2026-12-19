@@ -14,14 +14,17 @@
       </div>
     </div>
 
-    <div class="pol-tabs" role="tablist" aria-label="Policy sections">
+    <div class="pol-tabs" role="tablist" aria-label="Policy sections" @keydown="onTabKey">
       <button
         v-for="t in tabs"
+        :id="`pol-tab-${t.id}`"
         :key="t.id"
         type="button"
         class="pol-tab"
         role="tab"
         :aria-selected="tab === t.id"
+        :aria-controls="`pol-panel-${t.id}`"
+        :tabindex="tab === t.id ? 0 : -1"
         @click="tab = t.id"
       >
         {{ t.label }}
@@ -31,10 +34,10 @@
     <p v-if="error" class="pol-state pol-state-error" role="alert">{{ error }}</p>
 
     <!-- 1. Profiles & Allow-lists -->
-    <section v-if="tab === 'profiles'" class="pol-panel">
+    <section v-if="tab === 'profiles'" id="pol-panel-profiles" role="tabpanel" aria-labelledby="pol-tab-profiles" class="pol-panel">
       <div class="pol-head">
         <h2>Security Profile & Allow-Lists</h2>
-        <button type="button" class="pol-btn pol-btn-primary" :disabled="savingConfig" @click="saveConfig">
+        <button type="button" class="pol-btn pol-btn-primary" :disabled="savingConfig || loading" @click="saveConfig">
           {{ savingConfig ? 'Saving…' : 'Save Configuration' }}
         </button>
       </div>
@@ -101,61 +104,62 @@
     </section>
 
     <!-- 2. Rules & Overrides -->
-    <section v-if="tab === 'rules'" class="pol-panel">
+    <section v-if="tab === 'rules'" id="pol-panel-rules" role="tabpanel" aria-labelledby="pol-tab-rules" class="pol-panel">
       <div class="pol-head">
         <h2>Policy Rules ({{ rules.length }})</h2>
-        <button type="button" class="pol-btn pol-btn-primary" @click="ruleModalOpen = !ruleModalOpen">
+        <button type="button" class="pol-btn pol-btn-primary" :aria-expanded="ruleModalOpen" @click="ruleModalOpen = !ruleModalOpen">
           {{ ruleModalOpen ? 'Close Rule Form' : '+ New Custom Rule' }}
         </button>
       </div>
 
-      <div v-if="ruleModalOpen" class="pol-card" style="margin-bottom: 1rem;">
+      <form v-if="ruleModalOpen" class="pol-card" style="margin-bottom: 1rem;" @submit.prevent="createRule">
         <h3>Create Custom Declarative Rule</h3>
         <div class="pol-grid">
           <div>
-            <label>Rule ID *</label>
-            <input v-model="newRule.id" class="pol-input" placeholder="custom.no_root_user" />
+            <label for="pol-rule-id">Rule ID *</label>
+            <input id="pol-rule-id" v-model="newRule.id" class="pol-input" maxlength="80" placeholder="custom.no_root_user" />
           </div>
           <div>
-            <label>Title *</label>
-            <input v-model="newRule.title" class="pol-input" placeholder="Disallow root user" />
+            <label for="pol-rule-title">Title *</label>
+            <input id="pol-rule-title" v-model="newRule.title" class="pol-input" maxlength="120" placeholder="Disallow root user" />
           </div>
           <div>
-            <label>Effect *</label>
-            <select v-model="newRule.effect" class="pol-select">
+            <label for="pol-rule-effect">Effect *</label>
+            <select id="pol-rule-effect" v-model="newRule.effect" class="pol-select">
               <option value="deny">deny</option>
               <option value="warn">warn</option>
               <option value="require_approval">require_approval</option>
             </select>
           </div>
           <div>
-            <label>Applies To (comma-separated)</label>
-            <input v-model="newRule.appliesToText" class="pol-input" placeholder="create,update,compose" />
+            <label for="pol-rule-applies">Applies To (comma-separated)</label>
+            <input id="pol-rule-applies" v-model="newRule.appliesToText" class="pol-input" placeholder="create,update,compose" />
           </div>
         </div>
         <div class="pol-grid">
           <div>
-            <label>Message</label>
-            <input v-model="newRule.message" class="pol-input" placeholder="Workloads may not run as root." />
+            <label for="pol-rule-message">Message</label>
+            <input id="pol-rule-message" v-model="newRule.message" class="pol-input" maxlength="500" placeholder="Workloads may not run as root." />
           </div>
           <div>
-            <label>Remediation</label>
-            <input v-model="newRule.remediation" class="pol-input" placeholder="Set user: 1000:1000" />
+            <label for="pol-rule-remediation">Remediation</label>
+            <input id="pol-rule-remediation" v-model="newRule.remediation" class="pol-input" maxlength="500" placeholder="Set user: 1000:1000" />
           </div>
         </div>
         <div>
-          <label>Condition JSON (<code>when</code>)</label>
-          <textarea v-model="newRule.whenText" rows="4" class="pol-textarea"></textarea>
+          <label for="pol-rule-when">Condition JSON (<code>when</code>)</label>
+          <textarea id="pol-rule-when" v-model="newRule.whenText" rows="4" class="pol-textarea" spellcheck="false"></textarea>
         </div>
-        <p v-if="ruleError" class="pol-state pol-state-error">{{ ruleError }}</p>
+        <p v-if="ruleError" class="pol-state pol-state-error" role="alert">{{ ruleError }}</p>
         <div class="pol-row">
-          <button type="button" class="pol-btn pol-btn-primary" @click="createRule">Save Custom Rule</button>
+          <button type="submit" class="pol-btn pol-btn-primary" :disabled="!!busyKey">{{ busyKey === 'rule:create' ? 'Saving…' : 'Save Custom Rule' }}</button>
         </div>
-      </div>
+      </form>
 
-      <table class="pol-table">
+      <p v-if="loading && !loaded" class="pol-state" role="status">Loading rules…</p>
+      <table v-else class="pol-table">
         <thead>
-          <tr><th>Rule</th><th>Effect</th><th>Applies To</th><th>Status</th><th>Actions</th></tr>
+          <tr><th scope="col">Rule</th><th scope="col">Effect</th><th scope="col">Applies To</th><th scope="col">Status</th><th scope="col">Actions</th></tr>
         </thead>
         <tbody>
           <tr v-for="r in rules" :key="r.id">
@@ -170,8 +174,18 @@
             <td><span class="badge" :class="r.enabled ? 'badge-success' : 'badge-dim'">{{ r.enabled ? 'enabled' : 'disabled' }}</span></td>
             <td>
               <div class="pol-row">
-                <button type="button" class="pol-btn" @click="toggleRule(r)">{{ r.enabled ? 'Disable' : 'Enable' }}</button>
-                <button v-if="!r.built_in" type="button" class="pol-btn pol-btn-danger" @click="deleteRule(r.id)">Delete</button>
+                <template v-if="confirmKey === `rule:${r.id}:delete`">
+                  <button type="button" class="pol-btn pol-btn-danger" :disabled="!!busyKey" @click="deleteRule(r.id)">
+                    {{ busyKey === confirmKey ? 'Deleting…' : 'Confirm delete' }}
+                  </button>
+                  <button type="button" class="pol-btn" :disabled="!!busyKey" @click="confirmKey = ''">Cancel</button>
+                </template>
+                <template v-else>
+                  <button type="button" class="pol-btn" :disabled="!!busyKey" @click="toggleRule(r)">
+                    {{ busyKey === `rule:${r.id}:toggle` ? 'Saving…' : r.enabled ? 'Disable' : 'Enable' }}
+                  </button>
+                  <button v-if="!r.built_in" type="button" class="pol-btn pol-btn-danger" :disabled="!!busyKey" :aria-label="`Delete rule ${r.id}`" @click="confirmKey = `rule:${r.id}:delete`">Delete</button>
+                </template>
               </div>
             </td>
           </tr>
@@ -179,34 +193,35 @@
       </table>
 
       <h3 style="margin-top: 1.5rem;">Team, Project & Environment Overrides</h3>
-      <div class="pol-row" style="margin-bottom: 0.75rem;">
-        <select v-model="newOverride.scope_type" class="pol-select" style="max-width: 150px;">
+      <form class="pol-row" style="margin-bottom: 0.75rem;" @submit.prevent="saveOverride">
+        <select v-model="newOverride.scope_type" class="pol-select" style="max-width: 150px;" aria-label="Override scope type">
           <option value="team">team</option>
           <option value="project">project</option>
           <option value="env">env</option>
           <option value="project_env">project_env</option>
         </select>
-        <input v-model="newOverride.scope_value" class="pol-input" style="max-width: 190px;" placeholder="Scope value (e.g. prod)" />
-        <select v-model="newOverride.rule_id" class="pol-select" style="max-width: 240px;">
+        <input v-model="newOverride.scope_value" class="pol-input" style="max-width: 190px;" maxlength="128" placeholder="Scope value (e.g. prod)" aria-label="Override scope value" />
+        <select v-model="newOverride.rule_id" class="pol-select" style="max-width: 240px;" aria-label="Rule to override">
           <option value="">Select rule…</option>
           <option v-for="r in rules" :key="r.id" :value="r.id">{{ r.id }}</option>
         </select>
-        <select v-model="newOverride.enabled" class="pol-select" style="max-width: 130px;">
+        <select v-model="newOverride.enabled" class="pol-select" style="max-width: 130px;" aria-label="Override enabled state">
           <option :value="true">Enabled</option>
           <option :value="false">Disabled</option>
         </select>
-        <select v-model="newOverride.effect" class="pol-select" style="max-width: 160px;">
+        <select v-model="newOverride.effect" class="pol-select" style="max-width: 160px;" aria-label="Override effect">
           <option value="">Inherit effect</option>
           <option value="deny">deny</option>
           <option value="warn">warn</option>
           <option value="require_approval">require_approval</option>
         </select>
-        <button type="button" class="pol-btn pol-btn-primary" @click="saveOverride">Add / Update Override</button>
-      </div>
+        <button type="submit" class="pol-btn pol-btn-primary" :disabled="!!busyKey">{{ busyKey === 'override:save' ? 'Saving…' : 'Add / Update Override' }}</button>
+      </form>
+      <p v-if="overrideError" class="pol-state pol-state-error" role="alert">{{ overrideError }}</p>
 
       <table v-if="overrides.length" class="pol-table">
         <thead>
-          <tr><th>Scope</th><th>Rule</th><th>Enabled</th><th>Effect</th><th></th></tr>
+          <tr><th scope="col">Scope</th><th scope="col">Rule</th><th scope="col">Enabled</th><th scope="col">Effect</th><th scope="col"><span class="pol-sr-only">Actions</span></th></tr>
         </thead>
         <tbody>
           <tr v-for="ov in overrides" :key="ov.id">
@@ -214,29 +229,40 @@
             <td><code>{{ ov.rule_id }}</code></td>
             <td>{{ ov.enabled === null || ov.enabled === undefined ? 'inherit' : (ov.enabled ? 'enabled' : 'disabled') }}</td>
             <td>{{ ov.effect || 'inherit' }}</td>
-            <td><button type="button" class="pol-btn pol-btn-danger" @click="deleteOverride(ov.id)">Remove</button></td>
+            <td>
+              <div class="pol-row">
+                <template v-if="confirmKey === `override:${ov.id}:delete`">
+                  <button type="button" class="pol-btn pol-btn-danger" :disabled="!!busyKey" @click="deleteOverride(ov.id)">
+                    {{ busyKey === confirmKey ? 'Removing…' : 'Confirm remove' }}
+                  </button>
+                  <button type="button" class="pol-btn" :disabled="!!busyKey" @click="confirmKey = ''">Cancel</button>
+                </template>
+                <button v-else type="button" class="pol-btn pol-btn-danger" :disabled="!!busyKey" @click="confirmKey = `override:${ov.id}:delete`">Remove</button>
+              </div>
+            </td>
           </tr>
         </tbody>
       </table>
-      <p v-else class="pol-state">No team, project, or environment overrides configured.</p>
+      <p v-else-if="loaded" class="pol-state">No team, project, or environment overrides configured.</p>
     </section>
 
     <!-- 3. Team Quotas -->
-    <section v-if="tab === 'quotas'" class="pol-panel">
+    <section v-if="tab === 'quotas'" id="pol-panel-quotas" role="tabpanel" aria-labelledby="pol-tab-quotas" class="pol-panel">
       <div class="pol-head">
         <h2>Team Resource Quotas</h2>
         <span class="pol-muted" style="margin: 0;">0 means unlimited for that dimension.</span>
       </div>
-      <p v-if="!quotas.length" class="pol-state">No teams exist yet. Create teams in Admin → Teams to assign quotas.</p>
+      <p v-if="loading && !loaded" class="pol-state" role="status">Loading quotas…</p>
+      <p v-else-if="!quotas.length" class="pol-state">No teams exist yet. Create teams in Admin → Teams to assign quotas.</p>
       <table v-else class="pol-table">
         <thead>
           <tr>
-            <th>Team</th>
-            <th>Containers</th>
-            <th>Memory (MB)</th>
-            <th>CPU (Cores)</th>
-            <th>Volumes</th>
-            <th></th>
+            <th scope="col">Team</th>
+            <th scope="col">Containers</th>
+            <th scope="col">Memory (MB)</th>
+            <th scope="col">CPU (Cores)</th>
+            <th scope="col">Volumes</th>
+            <th scope="col"><span class="pol-sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
@@ -244,22 +270,24 @@
             <td><strong>{{ q.team_name }}</strong></td>
             <td>
               <div>{{ formatQuotaUsage(q.containers_used, q.max_containers) }}</div>
-              <input type="number" min="0" class="pol-input" style="max-width: 110px; margin-top: 0.25rem;" v-model.number="quotaEdits[q.team_id].max_containers" />
+              <input type="number" min="0" step="1" class="pol-input pol-quota-input" :aria-label="`Max containers for ${q.team_name}`" v-model.number="quotaEdits[q.team_id].max_containers" />
             </td>
             <td>
               <div>{{ formatQuotaUsage(q.memory_mb_used, q.max_memory_mb, 'MB') }}</div>
-              <input type="number" min="0" class="pol-input" style="max-width: 110px; margin-top: 0.25rem;" v-model.number="quotaEdits[q.team_id].max_memory_mb" />
+              <input type="number" min="0" step="1" class="pol-input pol-quota-input" :aria-label="`Max memory in MB for ${q.team_name}`" v-model.number="quotaEdits[q.team_id].max_memory_mb" />
             </td>
             <td>
               <div>{{ formatQuotaUsage(q.cpu_cores_used, q.max_cpu_cores, 'cores') }}</div>
-              <input type="number" min="0" step="0.25" class="pol-input" style="max-width: 110px; margin-top: 0.25rem;" v-model.number="quotaEdits[q.team_id].max_cpu_cores" />
+              <input type="number" min="0" step="0.25" class="pol-input pol-quota-input" :aria-label="`Max CPU cores for ${q.team_name}`" v-model.number="quotaEdits[q.team_id].max_cpu_cores" />
             </td>
             <td>
               <div>{{ formatQuotaUsage(q.volumes_used, q.max_volumes) }}</div>
-              <input type="number" min="0" class="pol-input" style="max-width: 110px; margin-top: 0.25rem;" v-model.number="quotaEdits[q.team_id].max_volumes" />
+              <input type="number" min="0" step="1" class="pol-input pol-quota-input" :aria-label="`Max volumes for ${q.team_name}`" v-model.number="quotaEdits[q.team_id].max_volumes" />
             </td>
             <td>
-              <button type="button" class="pol-btn pol-btn-primary" @click="saveQuota(q.team_id)">Save</button>
+              <button type="button" class="pol-btn pol-btn-primary" :disabled="!!busyKey" @click="saveQuota(q.team_id)">
+                {{ busyKey === `quota:${q.team_id}` ? 'Saving…' : 'Save' }}
+              </button>
             </td>
           </tr>
         </tbody>
@@ -267,34 +295,34 @@
     </section>
 
     <!-- 4. Simulator -->
-    <section v-if="tab === 'simulate'" class="pol-panel">
+    <section v-if="tab === 'simulate'" id="pol-panel-simulate" role="tabpanel" aria-labelledby="pol-tab-simulate" class="pol-panel">
       <div class="pol-head">
         <h2>Compose Policy Simulator</h2>
-        <button type="button" class="pol-btn pol-btn-primary" :disabled="simBusy" @click="runSim">
+        <button type="button" class="pol-btn pol-btn-primary" :disabled="simBusy || !simForm.compose_content.trim()" @click="runSim">
           {{ simBusy ? 'Simulating…' : 'Simulate Policy' }}
         </button>
       </div>
       <div class="pol-grid">
-        <div style="grid-column: span 2;">
+        <div class="pol-span-2">
           <label for="pol-sim-compose"><strong>docker-compose.yml</strong></label>
-          <textarea id="pol-sim-compose" v-model="simForm.compose_content" rows="10" class="pol-textarea"></textarea>
+          <textarea id="pol-sim-compose" v-model="simForm.compose_content" rows="10" class="pol-textarea" spellcheck="false"></textarea>
         </div>
         <div>
           <label for="pol-sim-env"><strong>.env (optional)</strong></label>
-          <textarea id="pol-sim-env" v-model="simForm.env_content" rows="4" class="pol-textarea" placeholder="PORT=8080"></textarea>
+          <textarea id="pol-sim-env" v-model="simForm.env_content" rows="4" class="pol-textarea" spellcheck="false" placeholder="PORT=8080"></textarea>
           <div style="margin-top: 0.5rem;">
-            <label>Project override (optional)</label>
-            <input v-model="simForm.project" class="pol-input" placeholder="e.g. billing" />
+            <label for="pol-sim-project">Project override (optional)</label>
+            <input id="pol-sim-project" v-model="simForm.project" class="pol-input" placeholder="e.g. billing" />
           </div>
           <div style="margin-top: 0.5rem;">
-            <label>Environment override (optional)</label>
-            <input v-model="simForm.environment" class="pol-input" placeholder="dev | staging | prod" />
+            <label for="pol-sim-env-name">Environment override (optional)</label>
+            <input id="pol-sim-env-name" v-model="simForm.environment" class="pol-input" placeholder="dev | staging | prod" />
           </div>
         </div>
       </div>
 
-      <p v-if="simError" class="pol-state pol-state-error" style="margin-top: 0.75rem;">{{ simError }}</p>
-      <div v-if="simResult" style="margin-top: 1rem;">
+      <p v-if="simError" class="pol-state pol-state-error" style="margin-top: 0.75rem;" role="alert">{{ simError }}</p>
+      <div v-if="simResult" style="margin-top: 1rem;" aria-live="polite">
         <div class="pol-row">
           <span class="badge" :class="policyEffectClass(simResult.decision)">{{ simResult.decision }}</span>
           <strong>{{ policyDecisionSummary(simResult) }}</strong>
@@ -315,11 +343,12 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue';
+import { ref, reactive, onMounted, onBeforeUnmount } from 'vue';
 import { api } from '../_shared/api.js';
 import { showToast } from '../../utils/sharedState';
 import {
   POLICY_PROFILES,
+  buildQuotaBody,
   formatQuotaUsage,
   policyDecisionSummary,
   policyEffectClass,
@@ -335,9 +364,13 @@ const tabs = [
 ];
 
 const tab = ref('profiles');
-const loading = ref(false);
+const loading = ref(true);
+const loaded = ref(false);
 const error = ref('');
 const savingConfig = ref(false);
+// Which action is waiting for a second click, and which one is running.
+const confirmKey = ref('');
+const busyKey = ref('');
 
 const configForm = reactive({
   profile: 'balanced',
@@ -354,6 +387,7 @@ const quotaEdits = reactive({});
 
 const ruleModalOpen = ref(false);
 const ruleError = ref('');
+const overrideError = ref('');
 const newRule = reactive({
   id: '',
   title: '',
@@ -382,43 +416,93 @@ const simForm = reactive({
   environment: '',
 });
 
-const loadAll = async () => {
-  loading.value = true;
-  error.value = '';
-  const [cfgRes, rulesRes, ovRes, qRes] = await Promise.all([
-    api('/api/policy/config'),
-    api('/api/policy/rules'),
-    api('/api/policy/overrides'),
-    api('/api/policy/quotas'),
-  ]);
-  if (!cfgRes.ok) {
-    error.value = cfgRes.error;
-    loading.value = false;
+const onTabKey = (event) => {
+  const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+  if (!step) return;
+  event.preventDefault();
+  const index = tabs.findIndex((t) => t.id === tab.value);
+  const next = tabs[(index + step + tabs.length) % tabs.length];
+  tab.value = next.id;
+  confirmKey.value = '';
+  document.getElementById(`pol-tab-${next.id}`)?.focus();
+};
+
+let loadSeq = 0;
+let simSeq = 0;
+
+// Each part reloads on its own, so changing a rule never throws away
+// edits made on another tab (an unsaved profile, a half-typed quota).
+const loadConfig = async () => {
+  const res = await api('/api/policy/config');
+  if (!res.ok) {
+    error.value = res.error;
+    return false;
+  }
+  configForm.profile = res.data?.profile || 'balanced';
+  configForm.admin_exempt = !!res.data?.admin_exempt;
+  configForm.team_approvers = !!res.data?.team_approvers;
+  configForm.hostBindText = (res.data?.host_bind_allowlist || []).join('\n');
+  configForm.registryText = (res.data?.registry_allowlist || []).join('\n');
+  return true;
+};
+
+const loadRules = async () => {
+  const res = await api('/api/policy/rules');
+  if (res.ok) rules.value = res.data || [];
+  else error.value = error.value || res.error;
+};
+
+const loadOverrides = async () => {
+  const res = await api('/api/policy/overrides');
+  if (res.ok) overrides.value = res.data || [];
+  else error.value = error.value || res.error;
+};
+
+const loadQuotas = async ({ resetEdits = false, only = null } = {}) => {
+  const res = await api('/api/policy/quotas');
+  if (!res.ok) {
+    error.value = error.value || res.error;
     return;
   }
-  configForm.profile = cfgRes.data.profile || 'balanced';
-  configForm.admin_exempt = !!cfgRes.data.admin_exempt;
-  configForm.team_approvers = !!cfgRes.data.team_approvers;
-  configForm.hostBindText = (cfgRes.data.host_bind_allowlist || []).join('\n');
-  configForm.registryText = (cfgRes.data.registry_allowlist || []).join('\n');
-
-  if (rulesRes.ok) rules.value = rulesRes.data || [];
-  if (ovRes.ok) overrides.value = ovRes.data || [];
-  if (qRes.ok) {
-    quotas.value = qRes.data || [];
-    for (const q of quotas.value) {
-      quotaEdits[q.team_id] = {
-        max_containers: q.max_containers || 0,
-        max_memory_mb: q.max_memory_mb || 0,
-        max_cpu_cores: q.max_cpu_cores || 0,
-        max_volumes: q.max_volumes || 0,
-      };
-    }
+  quotas.value = res.data || [];
+  for (const q of quotas.value) {
+    if (!resetEdits && quotaEdits[q.team_id] && q.team_id !== only) continue;
+    quotaEdits[q.team_id] = {
+      max_containers: q.max_containers || 0,
+      max_memory_mb: q.max_memory_mb || 0,
+      max_cpu_cores: q.max_cpu_cores || 0,
+      max_volumes: q.max_volumes || 0,
+    };
   }
+};
+
+const loadAll = async () => {
+  const seq = ++loadSeq;
+  loading.value = true;
+  error.value = '';
+  await Promise.all([loadConfig(), loadRules(), loadOverrides(), loadQuotas({ resetEdits: true })]);
+  if (seq !== loadSeq) return;
+  loaded.value = true;
   loading.value = false;
 };
 
+// guarded runs one mutation at a time and tells the person how it ended.
+const guarded = async (key, request, onSuccess) => {
+  if (busyKey.value) return null;
+  busyKey.value = key;
+  const res = await request();
+  busyKey.value = '';
+  confirmKey.value = '';
+  if (!res.ok) {
+    showToast('Failed', res.error, 'error');
+    return res;
+  }
+  await onSuccess(res);
+  return res;
+};
+
 const saveConfig = async () => {
+  if (savingConfig.value) return;
   savingConfig.value = true;
   const host_bind_allowlist = configForm.hostBindText.split('\n').map((s) => s.trim()).filter(Boolean);
   const registry_allowlist = configForm.registryText.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -438,10 +522,11 @@ const saveConfig = async () => {
     return;
   }
   showToast('Policy Updated', `Active profile: ${res.data.profile}`, 'success');
-  await loadAll();
+  await Promise.all([loadConfig(), loadRules()]);
 };
 
 const createRule = async () => {
+  if (busyKey.value) return;
   ruleError.value = '';
   const msg = validateRuleDraft({ ...newRule, when: newRule.whenText });
   if (msg) {
@@ -449,6 +534,7 @@ const createRule = async () => {
     return;
   }
   const applies_to = newRule.appliesToText.split(',').map((s) => s.trim()).filter(Boolean);
+  busyKey.value = 'rule:create';
   const res = await api('/api/policy/rules', {
     method: 'POST',
     body: {
@@ -462,58 +548,88 @@ const createRule = async () => {
       when: JSON.parse(newRule.whenText),
     },
   });
+  busyKey.value = '';
   if (!res.ok) {
     ruleError.value = res.error;
     return;
   }
   ruleModalOpen.value = false;
+  newRule.id = '';
+  newRule.title = '';
+  newRule.message = '';
+  newRule.remediation = '';
   showToast('Rule Created', res.data.id, 'success');
-  await loadAll();
+  await loadRules();
 };
 
-const toggleRule = async (r) => {
-  const res = await api(`/api/policy/rules/${encodeURIComponent(r.id)}`, {
-    method: 'PUT',
-    body: { ...r, enabled: !r.enabled },
-  });
-  if (!res.ok) showToast('Failed', res.error, 'error');
-  else await loadAll();
-};
+const toggleRule = (r) =>
+  guarded(
+    `rule:${r.id}:toggle`,
+    () => api(`/api/policy/rules/${encodeURIComponent(r.id)}`, { method: 'PUT', body: { ...r, enabled: !r.enabled } }),
+    () => loadRules(),
+  );
 
-const deleteRule = async (id) => {
-  const res = await api(`/api/policy/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  if (!res.ok) showToast('Failed', res.error, 'error');
-  else await loadAll();
-};
+const deleteRule = (id) =>
+  guarded(
+    `rule:${id}:delete`,
+    () => api(`/api/policy/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    async () => {
+      showToast('Rule Deleted', id, 'success');
+      await Promise.all([loadRules(), loadOverrides()]);
+    },
+  );
 
 const saveOverride = async () => {
-  const res = await api('/api/policy/overrides', { method: 'PUT', body: newOverride });
-  if (!res.ok) showToast('Failed', res.error, 'error');
-  else {
-    newOverride.scope_value = '';
-    await loadAll();
+  overrideError.value = '';
+  if (!newOverride.scope_value.trim()) {
+    overrideError.value = 'Enter the team, project or environment the override applies to.';
+    return;
   }
+  if (!newOverride.rule_id) {
+    overrideError.value = 'Select the rule to override.';
+    return;
+  }
+  await guarded(
+    'override:save',
+    () => api('/api/policy/overrides', { method: 'PUT', body: { ...newOverride, scope_value: newOverride.scope_value.trim() } }),
+    async () => {
+      showToast('Override Saved', `${newOverride.rule_id} · ${newOverride.scope_type}: ${newOverride.scope_value.trim()}`, 'success');
+      newOverride.scope_value = '';
+      await loadOverrides();
+    },
+  );
 };
 
-const deleteOverride = async (id) => {
-  const res = await api(`/api/policy/overrides/${id}`, { method: 'DELETE' });
-  if (!res.ok) showToast('Failed', res.error, 'error');
-  else await loadAll();
-};
+const deleteOverride = (id) =>
+  guarded(
+    `override:${id}:delete`,
+    () => api(`/api/policy/overrides/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    () => loadOverrides(),
+  );
 
 const saveQuota = async (teamId) => {
-  const res = await api(`/api/policy/quotas/${teamId}`, { method: 'PUT', body: quotaEdits[teamId] });
-  if (!res.ok) showToast('Failed', res.error, 'error');
-  else {
-    showToast('Quota Saved', 'Updated team resource ceilings', 'success');
-    await loadAll();
+  const { body, error: invalid } = buildQuotaBody(quotaEdits[teamId]);
+  if (invalid) {
+    showToast('Check the quota', invalid, 'error');
+    return;
   }
+  await guarded(
+    `quota:${teamId}`,
+    () => api(`/api/policy/quotas/${encodeURIComponent(teamId)}`, { method: 'PUT', body }),
+    async () => {
+      showToast('Quota Saved', 'Updated team resource ceilings', 'success');
+      await loadQuotas({ only: teamId });
+    },
+  );
 };
 
 const runSim = async () => {
+  if (simBusy.value) return;
+  const seq = ++simSeq;
   simBusy.value = true;
   simError.value = '';
   const res = await api('/api/policy/simulate', { method: 'POST', body: simForm });
+  if (seq !== simSeq) return;
   simBusy.value = false;
   if (!res.ok) {
     simError.value = res.error;
@@ -524,4 +640,8 @@ const runSim = async () => {
 };
 
 onMounted(loadAll);
+onBeforeUnmount(() => {
+  loadSeq += 1;
+  simSeq += 1;
+});
 </script>

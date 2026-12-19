@@ -27,11 +27,17 @@ func TestResetPasswordCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
+	// The CLI opens the file itself; Windows cannot share it with this handle.
+	_ = db.DB.Close()
 
 	if err := runResetPasswordCLI([]string{"admin", "newpassword1"}); err != nil {
 		t.Fatalf("reset password: %v", err)
 	}
 
+	if err := db.InitDB(dbPath); err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.DB.Close() })
 	var hash string
 	var changed bool
 	var version int
@@ -62,6 +68,7 @@ func TestResetPasswordCLI_ValidationAndNotFoundBranches(t *testing.T) {
 		{name: "hostile: missing args", args: []string{"onlyone"}, wantErr: "usage:"},
 		{name: "hostile: empty username", args: []string{"  ", "longenoughpw"}, wantErr: "username is required"},
 		{name: "hostile: password too short", args: []string{"someuser", "short"}, wantErr: "password must be at least"},
+		{name: "hostile: password beyond bcrypt limit", args: []string{"someuser", strings.Repeat("a", maxPasswordLength+1)}, wantErr: "must not exceed"},
 		{name: "hostile: in-memory DB rejected", args: []string{"someuser", "longenoughpw"}, dbPath: ":memory:", wantErr: "in-memory database"},
 	}
 

@@ -7,22 +7,31 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"sync"
 
 	"github.com/moby/moby/client"
 	"github.com/robfig/cron/v3"
 	"lighthouse/db"
 )
 
-var scheduler *cron.Cron
-var currentEntryID cron.EntryID
+var (
+	scheduler      *cron.Cron
+	scheduleMu     sync.Mutex // guards currentEntryID across concurrent settings changes
+	currentEntryID cron.EntryID
+)
 
 // AlertCallback allows higher levels to inject alerting logic to avoid import cycles
 var AlertCallback func(imageName string, resultBytes []byte)
 
 // init starts the package-wide cron scheduler immediately at process start;
-// ReloadSchedule then adds/removes the actual scan job based on settings.
+// ReloadSchedule then adds/removes the actual scan job based on settings. A
+// sweep that is still running when the next tick fires is skipped rather than
+// stacked up behind it.
 func init() {
-	scheduler = cron.New()
+	scheduler = cron.New(cron.WithChain(
+		cron.Recover(cron.DefaultLogger),
+		cron.SkipIfStillRunning(cron.DefaultLogger),
+	))
 	scheduler.Start()
 }
 
@@ -33,6 +42,9 @@ func ReloadSchedule(cli *client.Client) {
 		log.Println("[Scanner] Failed to fetch settings for scheduled scans:", err)
 		return
 	}
+
+	scheduleMu.Lock()
+	defer scheduleMu.Unlock()
 
 	// Remove existing schedule if any
 	if currentEntryID != 0 {

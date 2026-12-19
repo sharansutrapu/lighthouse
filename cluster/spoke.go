@@ -66,6 +66,9 @@ var activeExecSessions = struct {
 var syncInterval = 5 * time.Second
 var reconnectInterval = 5 * time.Second
 
+// commandTimeout bounds one hub-dispatched start/stop/restart/delete.
+const commandTimeout = 60 * time.Second
+
 var agentRunning = true
 
 // SpokeVersion is the build version a spoke reports to its hub.
@@ -461,6 +464,10 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 			respondToHub(requestID, nil, err)
 			return
 		}
+		if !validContainerRef(request.ContainerID) {
+			respondToHub(requestID, nil, fmt.Errorf("invalid container id"))
+			return
+		}
 		result, err := dockerClient.ContainerInspect(ctx, request.ContainerID, client.ContainerInspectOptions{Size: true})
 		respondToHub(requestID, result, err)
 	case "container_action":
@@ -470,6 +477,10 @@ func handleRPCRequest(requestID, action string, data json.RawMessage) {
 		}
 		if err := json.Unmarshal(data, &request); err != nil {
 			respondToHub(requestID, nil, err)
+			return
+		}
+		if !validContainerRef(request.ContainerID) {
+			respondToHub(requestID, nil, fmt.Errorf("invalid container id"))
 			return
 		}
 		respondToHub(requestID, map[string]string{"status": "success"}, runContainerAction(ctx, "rpc", request.Action, request.ContainerID))
@@ -621,7 +632,9 @@ func runResourceAction(action, resource, policyAction string, run func() error) 
 
 func pruneContainersIfRequested(ctx context.Context, removeContainers bool) string {
 	if removeContainers {
-		_, _ = dockerClient.ContainerPrune(ctx, client.ContainerPruneOptions{})
+		if _, err := dockerClient.ContainerPrune(ctx, client.ContainerPruneOptions{}); err != nil {
+			return "Stopped containers could not be removed: " + logSafe(err.Error(), 200)
+		}
 		return ""
 	}
 	filters := make(client.Filters)
@@ -672,7 +685,7 @@ func (w *hubLogWriter) Write(p []byte) (int, error) {
 }
 
 func handleLogStream(streamID, containerID string) {
-	if streamID == "" || containerID == "" || dockerClient == nil {
+	if streamID == "" || !validContainerRef(containerID) || dockerClient == nil {
 		return
 	}
 
@@ -684,10 +697,8 @@ func handleLogStream(streamID, containerID string) {
 	activeLogStreams.cancels[streamID] = cancel
 	activeLogStreams.Unlock()
 	defer func() {
+		releaseLogStream(streamID, ctx)
 		cancel()
-		activeLogStreams.Lock()
-		delete(activeLogStreams.cancels, streamID)
-		activeLogStreams.Unlock()
 		PushToHub("log_end", logStreamMessage{StreamID: streamID})
 	}()
 
@@ -719,6 +730,17 @@ func handleLogStream(streamID, containerID string) {
 	if err != nil && ctx.Err() == nil {
 		PushToHub("log_error", logStreamMessage{StreamID: streamID, Error: "Remote log stream ended unexpectedly"})
 	}
+}
+
+// releaseLogStream deregisters a finished stream. A stream whose context was
+// already cancelled was stopped or replaced by a newer stream with the same id,
+// so the registered entry is not its own any more and is left alone.
+func releaseLogStream(streamID string, ctx context.Context) {
+	activeLogStreams.Lock()
+	if ctx.Err() == nil {
+		delete(activeLogStreams.cancels, streamID)
+	}
+	activeLogStreams.Unlock()
 }
 
 func stopLogStream(streamID string) {
@@ -753,8 +775,16 @@ var scanImageFunc = scanner.ScanImageFunc
 // always reports the outcome back to the Hub via PushToHub so a failure is
 // never silently swallowed.
 func handleCommand(action, containerID string) {
-	ctx := context.Background()
+	// The spoke's read loop runs this inline, so it must finish well inside the
+	// heartbeat window (pongWait) or the hub would see a dead connection.
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
 	var err error
+	if !validContainerRef(containerID) {
+		log.Printf("[Spoke] command %q refused: invalid container id", action)
+		PushToHub("command_result", commandResult{Action: action, ContainerID: containerID, Status: "failed", Error: "invalid container id"})
+		return
+	}
 	switch action {
 	case "start", "stop", "restart", "delete":
 		name, policyErr := authorizeContainerAction(ctx, action, containerID)
@@ -805,11 +835,13 @@ func handleCommand(action, containerID string) {
 				res = map[string]interface{}{"Error": scanErr.Error()}
 			}
 			b, _ := json.Marshal(res)
-			if err := db.GormDB.Create(&db.ImageScanResult{
-				Image:  imageName,
-				Result: string(b),
-			}).Error; err != nil {
-				log.Printf("[Spoke] Failed to save scan result for %s: %v", imageName, err)
+			if db.GormDB != nil {
+				if err := db.GormDB.Create(&db.ImageScanResult{
+					Image:  imageName,
+					Result: string(b),
+				}).Error; err != nil {
+					log.Printf("[Spoke] Failed to save scan result for %s: %v", imageName, err)
+				}
 			}
 			containerName := strings.TrimPrefix(c.Container.Name, "/")
 			PushToHub("scan_result", map[string]interface{}{
@@ -861,7 +893,7 @@ func handleExecSession(execID, containerID, shell string) {
 	if execID == "" {
 		return
 	}
-	if containerID == "" || dockerClient == nil {
+	if !validContainerRef(containerID) || dockerClient == nil {
 		failExecSession(execID, "Remote terminal is unavailable")
 		return
 	}
@@ -916,7 +948,10 @@ func handleExecSession(execID, containerID, shell string) {
 		cancel()
 		attached.Close()
 		activeExecSessions.Lock()
-		delete(activeExecSessions.sessions, execID)
+		// A newer session with the same id replaced this one; it is not ours to remove.
+		if activeExecSessions.sessions[execID].execID == execResult.ID {
+			delete(activeExecSessions.sessions, execID)
+		}
 		activeExecSessions.Unlock()
 		PushToHub("exec_end", execStreamMessage{ExecID: execID})
 	}()
@@ -957,10 +992,25 @@ func writeExecInput(execID string, input []byte) {
 	session, ok := activeExecSessions.sessions[execID]
 	if ok {
 		_, _ = session.conn.Write(input)
-	} else {
+	} else if buffered := pendingExecInputBytes(execID); buffered+len(input) <= maxPendingExecInput && (len(activeExecSessions.pending) < maxPendingExecSessions || activeExecSessions.pending[execID] != nil) {
 		activeExecSessions.pending[execID] = append(activeExecSessions.pending[execID], append([]byte(nil), input...))
 	}
 	activeExecSessions.Unlock()
+}
+
+// Input that arrives before its terminal is attached is held, within bounds,
+// so the first keystrokes are not lost; the caller holds activeExecSessions.
+const (
+	maxPendingExecInput    = 64 << 10
+	maxPendingExecSessions = 64
+)
+
+func pendingExecInputBytes(execID string) int {
+	total := 0
+	for _, chunk := range activeExecSessions.pending[execID] {
+		total += len(chunk)
+	}
+	return total
 }
 
 func stopExecSession(execID string) {

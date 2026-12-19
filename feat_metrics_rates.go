@@ -70,29 +70,6 @@ func metricsNonNegRate(delta int64, dt float64) float64 {
 	return float64(delta) / dt
 }
 
-// metricsComputeCounterRates computes per-second rates from cumulative counters
-// (e.g., when comparing raw Docker counter snapshots), handling counter resets
-// where curr < prev by clamping that interval's delta to 0.
-func metricsComputeCounterRates(prev, curr metricsSamplePoint) metricsRates {
-	dt := curr.Timestamp.Sub(prev.Timestamp).Seconds()
-	if dt < metricsMinIntervalSeconds {
-		dt = metricsDefaultSampleSeconds
-	}
-	return metricsRates{
-		NetRxRate:     metricsCounterDeltaRate(prev.NetRxBytes, curr.NetRxBytes, dt),
-		NetTxRate:     metricsCounterDeltaRate(prev.NetTxBytes, curr.NetTxBytes, dt),
-		DiskReadRate:  metricsCounterDeltaRate(prev.DiskReadBytes, curr.DiskReadBytes, dt),
-		DiskWriteRate: metricsCounterDeltaRate(prev.DiskWriteBytes, curr.DiskWriteBytes, dt),
-	}
-}
-
-func metricsCounterDeltaRate(prev, curr int64, dt float64) float64 {
-	if curr <= prev || dt <= 0 {
-		return 0
-	}
-	return float64(curr-prev) / dt
-}
-
 // metricsContainerStatRates computes rates for db.Stat rows ordered DESC (newest
 // first, matching handleGETContainersIdHistory) and returns a parallel slice
 // indexed in the same DESC order.

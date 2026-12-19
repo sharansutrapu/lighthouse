@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { summarizeDoctorChecks, doctorStatusTone, computeWizardProgress } from '../src/features/onboarding/onboardingHelpers.js'
+import { summarizeDoctorChecks, doctorStatusTone, computeWizardProgress, setupStepRoute, sortDoctorChecks } from '../src/features/onboarding/onboardingHelpers.js'
 
 test('summarizeDoctorChecks counts statuses accurately', () => {
   const sum = summarizeDoctorChecks([
@@ -26,4 +26,18 @@ test('computeWizardProgress calculates percentage', () => {
     percent: 67,
   })
   assert.deepEqual(computeWizardProgress([]), { completed: 0, total: 0, percent: 0 })
+})
+
+test('setupStepRoute maps the backend /settings route to real pages', () => {
+  assert.equal(setupStepRoute({ id: 'admin_account', route: '/settings' }), '/account')
+  assert.equal(setupStepRoute({ id: 'backup_configured', route: '/settings' }), '/admin')
+  assert.equal(setupStepRoute({ id: 'first_workload', route: '/catalog' }), '/catalog')
+  assert.equal(setupStepRoute({ id: 'x' }), '')
+})
+
+test('sortDoctorChecks puts failures first and keeps order within a severity', () => {
+  const sorted = sortDoctorChecks([
+    { id: 'a', status: 'pass' }, { id: 'b', status: 'fail' }, { id: 'c', status: 'warn' }, { id: 'd', status: 'fail' },
+  ])
+  assert.deepEqual(sorted.map((c) => c.id), ['b', 'd', 'c', 'a'])
 })

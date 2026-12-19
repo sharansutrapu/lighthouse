@@ -6,7 +6,8 @@ export function timeAgo(value, now = Date.now()) {
   const t = value instanceof Date ? value.getTime() : Date.parse(value);
   if (Number.isNaN(t)) return '';
   const seconds = Math.round((now - t) / 1000);
-  if (seconds < 0) return 'in the future';
+  // A few seconds of clock skew between server and browser is not "the future".
+  if (seconds < -60) return 'in the future';
   if (seconds < 45) return 'just now';
   const minutes = Math.round(seconds / 60);
   if (minutes < 60) return `${minutes}m ago`;
@@ -18,8 +19,8 @@ export function timeAgo(value, now = Date.now()) {
 // formatDuration turns milliseconds into "850 ms", "4.2 s" or "3m 05s".
 export function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`;
+  if (ms < 999.5) return `${Math.round(ms)} ms`;
+  if (ms < 59950) return `${(ms / 1000).toFixed(1)} s`;
   const total = Math.round(ms / 1000);
   return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`;
 }
@@ -28,8 +29,12 @@ export function formatDuration(ms) {
 export function severityClass(level) {
   switch (level) {
     case 'block':
+    case 'blocked':
     case 'critical':
     case 'high':
+    case 'failed':
+    case 'denied':
+    case 'error':
       return 'badge-error';
     case 'warn':
     case 'warning':

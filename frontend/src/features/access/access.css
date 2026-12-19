@@ -414,6 +414,7 @@ button.acc-chip[aria-pressed='true'] {
 
 .acc-modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.6rem;
   margin-top: 1.1rem;
@@ -445,5 +446,15 @@ button.acc-chip[aria-pressed='true'] {
 @media (max-width: 720px) {
   .acc-form-grid {
     grid-template-columns: 1fr;
+  }
+
+  .acc-tabs {
+    display: flex;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .acc-tab {
+    flex: 1 0 auto;
   }
 }

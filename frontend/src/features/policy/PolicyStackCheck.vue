@@ -59,6 +59,7 @@ const reqBusy = ref(false);
 const error = ref('');
 const result = ref(null);
 const requestedId = ref(null);
+let checkSeq = 0;
 
 const allItems = computed(() => {
   if (!result.value) return [];
@@ -71,10 +72,12 @@ const allItems = computed(() => {
 
 const runCheck = async () => {
   const payload = buildStackSimPayload(props.stack);
-  if (!payload) return;
+  if (!payload || busy.value) return;
+  const seq = ++checkSeq;
   busy.value = true;
   error.value = '';
   const res = await api('/api/policy/simulate', { method: 'POST', body: payload });
+  if (seq !== checkSeq) return;
   busy.value = false;
   if (!res.ok) {
     error.value = res.error;
@@ -85,7 +88,7 @@ const runCheck = async () => {
 };
 
 const requestApproval = async () => {
-  if (!props.stack) return;
+  if (!props.stack || reqBusy.value) return;
   reqBusy.value = true;
   const res = await api('/api/approvals/request', {
     method: 'POST',
@@ -101,15 +104,29 @@ const requestApproval = async () => {
     error.value = res.error;
     return;
   }
+  error.value = '';
   requestedId.value = res.data.id;
 };
 
+// Another stack, or an edit of this one, makes an earlier verdict out of date.
 watch(
   () => props.stack?.id,
   () => {
+    checkSeq += 1;
+    busy.value = false;
     result.value = null;
     error.value = '';
     requestedId.value = null;
+  },
+);
+
+watch(
+  () => [props.stack?.compose_content, props.stack?.env_content],
+  () => {
+    checkSeq += 1;
+    busy.value = false;
+    result.value = null;
+    error.value = '';
   },
 );
 </script>

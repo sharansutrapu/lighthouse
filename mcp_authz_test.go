@@ -91,6 +91,9 @@ type mcpDocker struct {
 	created     int
 	updatedIDs  []string
 	archiveGets int
+	failStart   bool
+	failPrune   bool
+	pruned      []string
 }
 
 var mcpDockerContainers = map[string][2]string{
@@ -127,7 +130,16 @@ func (m *mcpDocker) handler(t *testing.T) func(req *http.Request) (*http.Respons
 			m.created++
 			return makeResponse(http.StatusCreated, `{"Id":"abcdef1234567890abcdef","Warnings":[]}`), nil
 		case req.Method == http.MethodPost && strings.HasSuffix(p, "/start"):
+			if m.failStart {
+				return makeResponse(http.StatusInternalServerError, `{"message":"cannot start"}`), nil
+			}
 			return makeResponse(http.StatusNoContent, ``), nil
+		case req.Method == http.MethodPost && strings.HasSuffix(p, "/prune"):
+			m.pruned = append(m.pruned, p)
+			if m.failPrune {
+				return makeResponse(http.StatusInternalServerError, `{"message":"prune failed"}`), nil
+			}
+			return makeResponse(http.StatusOK, `{"ImagesDeleted":[],"SpaceReclaimed":0}`), nil
 		case req.Method == http.MethodPost && strings.HasSuffix(p, "/update"):
 			m.updatedIDs = append(m.updatedIDs, p)
 			return makeResponse(http.StatusOK, `{"Warnings":[]}`), nil
@@ -400,7 +412,7 @@ func TestMCPAgentActionsAreAudited(t *testing.T) {
 	res, _ := mcpCreateContainerHandler(cli)(mcpCtx(mcpStarter), mockMCPRequestWithMap("create_container", map[string]interface{}{"name": "n1", "image": "alpine"}))
 	require.False(t, res.IsError, resultText(res))
 
-	res, _ = mcpPruneSystemHandler(cli)(mcpCtx(mcpDeleter), mockMCPRequestWithMap("prune_system", nil))
+	res, _ = mcpPruneSystemHandler(cli)(mcpCtx(mcpDeleter), mockMCPRequestWithMap("prune_system", map[string]interface{}{"prune_images": true}))
 	require.False(t, res.IsError, resultText(res))
 
 	for _, action := range []string{"CREATE_CONTAINER", "SYSTEM_PRUNE"} {
@@ -408,6 +420,118 @@ func TestMCPAgentActionsAreAudited(t *testing.T) {
 		require.NoError(t, db.GormDB.Where("action = ?", action).First(&audit).Error, action)
 		assert.Equal(t, "Success", audit.Status)
 		assert.True(t, strings.HasPrefix(audit.Message, "via MCP:"), audit.Message)
+	}
+}
+
+func TestMCPFileWrite_KeepsContentWhitespaceExactly(t *testing.T) {
+	setMCPGlobals(t, true, true, true, true)
+	setupMCPAuthzDB(t)
+	md, cli := newMCPDocker(t)
+
+	content := "  key=value\n\n"
+	res, _ := mcpWriteContainerFileHandler(cli)(mcpCtx(mcpShellUser), mockMCPRequestWithMap("write_container_file", map[string]interface{}{"container_id": "web", "path": "/etc/app.conf", "content": content}))
+	require.False(t, res.IsError, resultText(res))
+	assert.Equal(t, content, md.putTarBody, "surrounding whitespace is part of the file")
+}
+
+func TestMCPCreateContainer_AppliesTheRestNamingRulesAndReportsStartFailure(t *testing.T) {
+	setMCPGlobals(t, true, true, true, true)
+	setupMCPAuthzDB(t)
+	md, cli := newMCPDocker(t)
+	h := mcpCreateContainerHandler(cli)
+
+	for name, args := range map[string]map[string]interface{}{
+		"platform name":       {"name": "lighthouse", "image": "alpine"},
+		"platform image":      {"name": "sneaky", "image": "ghcr.io/x/lighthouse:latest"},
+		"invalid name":        {"name": "bad name!", "image": "alpine"},
+		"excluded net target": {"name": "n1", "image": "alpine", "network": "container:lighthouse"},
+	} {
+		res, _ := h(mcpCtx(mcpStarter), mockMCPRequestWithMap("create_container", args))
+		assert.True(t, res.IsError, name)
+	}
+	assert.Zero(t, md.created, "nothing may reach Docker")
+
+	md.failStart = true
+	res, _ := h(mcpCtx(mcpStarter), mockMCPRequestWithMap("create_container", map[string]interface{}{"name": "n1", "image": "alpine"}))
+	assert.True(t, res.IsError, "a container that did not start must not be reported as started")
+	assert.Contains(t, resultText(res), "failed to start")
+}
+
+func TestMCPStopStack_RespectsContainerVisibilityPatterns(t *testing.T) {
+	setMCPGlobals(t, true, true, true, true)
+	setupMCPAuthzDB(t)
+	require.NoError(t, db.GormDB.Create(&db.Stack{Name: "other", ComposeContent: "services: {}", Status: "running"}).Error)
+	_, cli := newMCPDocker(t)
+
+	res, _ := mcpStopStackHandler(cli)(mcpCtx(mcpDeployer), mockMCPRequestWithMap("stop_stack", map[string]interface{}{"stack_name": "other"}))
+	assert.True(t, isDenied(res), resultText(res))
+
+	var stack db.Stack
+	require.NoError(t, db.GormDB.Where("name = ?", "other").First(&stack).Error)
+	assert.Equal(t, "running", stack.Status)
+}
+
+func TestMCPGitopsTrigger_NeedsEditPermissionAndVisibility(t *testing.T) {
+	setMCPGlobals(t, true, true, true, true)
+	setupMCPAuthzDB(t)
+	require.NoError(t, db.GormDB.Create(&db.GitProject{ID: 7, Name: "db", SourceType: "git", Status: "synced"}).Error)
+
+	trigger := mcpTriggerGitopsDeployHandler()
+	call := func(uid int) *mcp.CallToolResult {
+		res, err := trigger(mcpCtx(uid), mockMCPRequestWithMap("trigger_gitops_deploy", map[string]interface{}{"pipeline_id": 7}))
+		require.NoError(t, err)
+		return res
+	}
+
+	assert.True(t, isDenied(call(mcpDeployer)), "create-only users cannot sync, as in the REST API")
+	assert.True(t, isDenied(call(mcpEditor)), "the editor's pattern does not match the project")
+
+	var project db.GitProject
+	require.NoError(t, db.GormDB.First(&project, 7).Error)
+	assert.Equal(t, "synced", project.Status)
+
+	excludedContainerNames = []string{"db"}
+	res, err := mcpListGitopsPipelinesHandler()(mcpCtx(mcpDeleter), mockMCPRequestWithMap("list_gitops_pipelines", nil))
+	require.NoError(t, err)
+	assert.NotContains(t, resultText(res), "\"db\"")
+}
+
+func TestMCPPruneSystem_NeedsASelectionAndReportsFailures(t *testing.T) {
+	setMCPGlobals(t, true, true, true, true)
+	setupMCPAuthzDB(t)
+	md, cli := newMCPDocker(t)
+	h := mcpPruneSystemHandler(cli)
+
+	res, _ := h(mcpCtx(mcpDeleter), mockMCPRequestWithMap("prune_system", nil))
+	assert.True(t, res.IsError)
+	assert.Empty(t, md.pruned)
+
+	md.failPrune = true
+	res, _ = h(mcpCtx(mcpDeleter), mockMCPRequestWithMap("prune_system", map[string]interface{}{"prune_volumes": true}))
+	assert.True(t, res.IsError, "a failed prune must not be reported as complete")
+	assert.Contains(t, resultText(res), "volumes")
+}
+
+func TestMCPRunOperation_StringDryRunFlagStillDryRuns(t *testing.T) {
+	setMCPGlobals(t, true, true, true, true)
+	setupMCPAuthzDB(t)
+	_, cli := newMCPDocker(t)
+
+	res, err := mcpRunOperationHandler(cli)(mcpCtx(mcpAdmin), mockMCPRequestWithMap("run_operation", map[string]interface{}{
+		"operation": "container.stop",
+		"params":    map[string]interface{}{"container": "web"},
+		"dry_run":   "true",
+	}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	assert.Contains(t, resultText(res), RunDryRun)
+}
+
+func TestMCPStreamableTransportIsReadScoped(t *testing.T) {
+	_, g, _, _ := setupEchoWithClaimsHelper(nil)
+	registerMCPRoutes(g, nil)
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		assert.Equal(t, scopeRead, requiredRouteScope(method, "/api/mcp/stream"), method)
 	}
 }
 

@@ -20,6 +20,7 @@ export default {
   ],
   nav: [
     { label: 'Topology', to: '/topology', icon: 'share-2', order: 35 },
+    { label: 'Diagnostics', to: '/diagnostics', icon: 'activity', order: 36 },
   ],
   slots: [
     { slot: 'container-detail', component: ContainerBlastRadiusCard, order: 40 },

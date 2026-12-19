@@ -1,7 +1,7 @@
 # Verification Matrix
 
-This matrix records the 2026-10-31 to 2026-11-01 verification work. It
-describes executed tests, not a guarantee that every possible input,
+This matrix describes what the automated test suites and the isolated
+integration fleet verify. It is not a guarantee that every possible input,
 deployment, or vulnerability has been eliminated.
 
 ## Test environments
@@ -44,27 +44,8 @@ deployment, or vulnerability has been eliminated.
 | Backup/archival | Existing S3/GCS/Azure provider tests; local S3-compatible upload; serialization failures; archival window preservation and concurrency |
 | GitOps | Repository validation, clone/fetch/compose failure paths, polling and cancellation lifecycle; browser view loading |
 | CLI/database | Existing CLI/reset-password/migration tests plus real PostgreSQL integration and SQLite standalone startup |
-| Frontend | Nine transport/config tests and 68 Chromium cases across hub/standalone and desktop/mobile; JS/Vue errors, overflow, navigation, filtering and theme controls |
+| Frontend | Transport/config unit tests and Chromium cases across hub/standalone and desktop/mobile; JS/Vue errors, overflow, navigation, filtering and theme controls |
 | Build/security | Frozen-lockfile builds, Go vet, race checks, dependency audits, image high/critical scan and workflow validation |
-
-## Defects exposed by stronger tests
-
-- RFC3339 string comparisons missed SQLite history rows; invalid hour values
-  could remove the system-history time filter.
-- Local container history mixed records from another node with the same ID
-  and returned success after database failures.
-- Docker inspect's duplicate `Raw` JSON bypassed environment redaction; MCP
-  inspect also returned unredacted environment values.
-- Detailed system history lacked server-side health permission enforcement.
-- Container-permission revocation remained stale in the compiled-pattern
-  cache. Generation invalidation now prevents stale in-flight cache fills.
-- Local scan permission did not enforce the caller's container visibility.
-- Shell initialization could reject an authorized user before the profile
-  request completed.
-- Archival runs raced on their window timestamp and could report success
-  after failure, advancing past unarchived data.
-- Delayed alert deliveries survived shutdown/test cleanup, and SSE/GitOps
-  tests used unsynchronized waits instead of completion signals.
 
 ## Repeatable commands
 
@@ -96,17 +77,15 @@ skipped; Playwright forbids focused-only tests and does not retry failures.
 
 CI runs the fleet before publishing and uploads the verification artifacts.
 
-## Compatibility and operational limits
+The `fleet` and `all` phases build the image and start the fleet. The
+`recovery` and `scans` phases reuse the workloads that the `fleet` phase
+creates, so run them against a fleet kept with `--keep`
+(`--phase=fleet --keep`, then `--phase=scans --keep`). Image scans bind-mount
+the exported image from each test Docker daemon, which is why every test app
+container shares a `/scan` volume with its daemon (`TRIVY_SCAN_DIR`).
 
-- Detailed system history/storage/info now require admin or the current
-  user/team `can_view_system_health` permission. Previously accepted callers
-  without that permission now receive HTTP 403.
-- Local scans now return errors for nonexistent or unauthorized containers
-  before starting background work. Authorized scans remain asynchronous.
-- Inspect responses retain their shapes but redact secret values in every
-  returned representation. Clients must not depend on reading secrets there.
-- Archival upload/serialization failures are now reported as failures and do
-  not advance the archive window. No database migration is required.
+## Operational limits
+
 - The real fleet is isolated within Docker Desktop, not deployed on separate
   physical machines. Large-fleet load, long-duration soak, arbitrary proxies,
   and production network conditions are not certified by these tests.
@@ -114,9 +93,11 @@ CI runs the fleet before publishing and uploads the verification artifacts.
   behavior require appropriate credentials and environments. Their local
   handler/provider tests are executed, but live external-service success is
   not claimed.
-- Remote GitOps deployment, remote per-container live charts, and full remote
-  historical log download remain existing capability limitations. Tests do
-  not turn unsupported features into implemented ones.
+- Remote per-container live charts and full remote historical log download
+  are capability-limited. GitOps deployment to a spoke sends the compose file
+  only, so relative bind mounts and build contexts are not available there.
+  Tests do not turn unsupported features into implemented ones.
 - Dependency scans detect known advisories, not every security defect.
-  `GO-2026-5932` remains a module-level advisory for unused OpenPGP packages;
-  the unstripped-binary/package checks distinguish that from an imported path.
+  `GO-2026-5932` is a module-level advisory for the unused, unmaintained
+  `golang.org/x/crypto/openpgp` packages; no LightHouse code imports them. It
+  is acknowledged in `.trivyignore` with an expiry date.

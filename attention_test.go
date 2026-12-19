@@ -42,6 +42,10 @@ func TestRaiseAttention_Validation(t *testing.T) {
 	assert.Error(t, err)
 	_, err = RaiseAttention(AttentionInput{Key: "k"})
 	assert.Error(t, err)
+
+	item, err := RaiseAttention(AttentionInput{Key: "k2", Title: "odd severity", Severity: "urgent!!"})
+	require.NoError(t, err)
+	assert.Equal(t, AttentionMedium, item.Severity, "an unknown severity must not sort below everything else")
 }
 
 func TestAttentionLifecycle_ResolveReopenSnooze(t *testing.T) {

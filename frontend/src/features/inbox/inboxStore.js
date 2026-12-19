@@ -16,7 +16,17 @@ export const inboxState = reactive({
   lastUpdated: 0,
 });
 
+// A response only counts if nobody signed in or out since it was requested
+// (epoch) and no newer request has already been answered (appliedRequest), so
+// a slow answer can neither show the previous user's numbers nor overwrite a
+// fresher count with an older one.
+let epoch = 0;
+let latestRequest = 0;
+let appliedRequest = 0;
+
 export function resetInboxState() {
+  epoch += 1;
+  appliedRequest = 0;
   inboxState.summary = null;
   inboxState.error = '';
   inboxState.loaded = false;
@@ -27,7 +37,11 @@ let poller = null;
 let onVisibility = null;
 
 export async function refreshSummary() {
+  const requestEpoch = epoch;
+  const requestId = ++latestRequest;
   const res = await api('/api/attention/summary');
+  if (requestEpoch !== epoch || requestId < appliedRequest) return res;
+  appliedRequest = requestId;
   if (res.ok && res.data) {
     inboxState.summary = res.data;
     inboxState.error = '';

@@ -58,7 +58,7 @@ func WriteSSHWorkspace(privateKeyPEM, knownHosts string) (keyPath, knownHostsPat
 		return "", "", func() {}, err
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- a directory needs the execute bit
 		cleanup()
 		return "", "", func() {}, err
 	}

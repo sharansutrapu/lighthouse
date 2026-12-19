@@ -24,6 +24,9 @@ type WSConn interface {
 }
 
 var upgraderFunc = func(w http.ResponseWriter, r *http.Request) (WSConn, error) {
+	// Spokes are not browsers and authenticate with a bearer credential before
+	// the upgrade, so there is no ambient browser credential for an
+	// origin check to protect.
 	u := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}

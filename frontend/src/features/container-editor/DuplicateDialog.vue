@@ -83,6 +83,7 @@ const dropPorts = ref(true);
 const nameError = computed(() => validateContainerName(name.value));
 
 async function submit() {
+  if (step.value !== 'form') return;
   if (nameError.value) return;
   step.value = 'running';
   let spec = props.spec;

@@ -211,7 +211,7 @@ test('API helper wrappers invoke the injected api function with expected paths a
   assert.equal(missingPurge.ok, false);
 });
 
-test('the safety feature registers /recycle-bin route and admin-section nav for logged-in users', () => {
+test('the safety feature registers /recycle-bin route and a main-section nav entry for logged-in users', () => {
   const features = normalizeFeatures([['safety', safety]]);
   const routes = buildRoutes(features);
   const binRoute = routes.find((r) => r.path === '/recycle-bin');
@@ -221,17 +221,17 @@ test('the safety feature registers /recycle-bin route and admin-section nav for 
   assert.deepEqual(binRoute.meta, { requiresAuth: true, layout: 'main', title: 'Recycle Bin' });
 
   const nav = buildNav(features);
-  assert.deepEqual(visibleNav(nav, 'main', { is_admin: true }, {}), []);
+  assert.deepEqual(visibleNav(nav, 'admin', { is_admin: true }, {}), []);
   assert.deepEqual(
-    visibleNav(nav, 'admin', { is_admin: false }, {}).map((n) => n.to),
+    visibleNav(nav, 'main', { is_admin: false }, {}).map((n) => n.to),
     ['/recycle-bin'],
     'any logged-in user can open the recycle bin; backend filters rows',
   );
   assert.deepEqual(
-    visibleNav(nav, 'admin', { is_admin: true }, {}).map((n) => n.to),
+    visibleNav(nav, 'main', { is_admin: true }, {}).map((n) => n.to),
     ['/recycle-bin'],
   );
-  assert.deepEqual(visibleNav(nav, 'admin', null, {}), []);
+  assert.deepEqual(visibleNav(nav, 'main', null, {}), []);
 
   const binNav = nav.find((n) => n.to === '/recycle-bin');
   assert.equal(binNav.label, 'Recycle Bin');

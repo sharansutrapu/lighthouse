@@ -8,8 +8,9 @@ import { generateClientJS, generateClientDTS } from '../scripts/gen-api-client.m
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 test('generated API client matches gen-api-client.mjs output', () => {
-  const js = readFileSync(resolve(__dirname, '../src/api/client.js'), 'utf8')
-  const dts = readFileSync(resolve(__dirname, '../src/api/client.d.ts'), 'utf8')
+  const read = (file) => readFileSync(resolve(__dirname, file), 'utf8').replace(/\r\n/g, '\n')
+  const js = read('../src/api/client.js')
+  const dts = read('../src/api/client.d.ts')
   assert.equal(js, generateClientJS())
   assert.equal(dts, generateClientDTS())
 })

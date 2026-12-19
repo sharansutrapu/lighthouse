@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	"github.com/moby/moby/client"
+	"gorm.io/gorm"
 	"lighthouse/db"
 )
 
@@ -36,6 +38,9 @@ func getShellRetentionDays() int {
 	return days
 }
 
+// auditRetentionStartDelay is the pause before the first prune; tests shorten it.
+var auditRetentionStartDelay = 15 * time.Second
+
 func runAuditRetentionWorker(ctx context.Context, _ *client.Client) {
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
@@ -44,7 +49,7 @@ func runAuditRetentionWorker(ctx context.Context, _ *client.Client) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(15 * time.Second):
+	case <-time.After(auditRetentionStartDelay):
 		pruneAuditAndShellNow(time.Now().UTC())
 	}
 
@@ -87,22 +92,29 @@ func pruneAuditLogsBefore(cutoff time.Time) (int64, error) {
 	auditChainMu.Lock()
 	defer auditChainMu.Unlock()
 
-	var candidates []db.AuditLog
-	if err := db.GormDB.Where("timestamp < ?", cutoff).Order("id ASC").Find(&candidates).Error; err != nil {
+	var count int64
+	if err := db.GormDB.Model(&db.AuditLog{}).Where("timestamp < ?", cutoff).Count(&count).Error; err != nil {
 		return 0, err
 	}
-	if len(candidates) == 0 {
+	if count == 0 {
 		return 0, nil
 	}
 
-	// Find the last hashed row among the candidates being pruned.
-	var lastHashed *db.AuditLog
-	for i := range candidates {
-		if candidates[i].Hash != "" {
-			lastHashed = &candidates[i]
-		}
+	// Only the newest pruned row and the newest pruned hashed row are needed,
+	// so the rows themselves are never loaded.
+	var newestPruned db.AuditLog
+	if err := db.GormDB.Select("id").Where("timestamp < ?", cutoff).Order("id DESC").Take(&newestPruned).Error; err != nil {
+		return 0, err
 	}
-	maxPrunedID := candidates[len(candidates)-1].ID
+	maxPrunedID := newestPruned.ID
+	var lastHashed *db.AuditLog
+	var hashedRow db.AuditLog
+	switch err := db.GormDB.Select("id", "hash").Where("timestamp < ? AND hash <> ''", cutoff).Order("id DESC").Take(&hashedRow).Error; {
+	case err == nil:
+		lastHashed = &hashedRow
+	case !errors.Is(err, gorm.ErrRecordNotFound):
+		return 0, err
+	}
 
 	// If hashed rows are being pruned, record a signed checkpoint row first so
 	// verifyAuditChain() can continue seamlessly from lastHashed.Hash.
@@ -116,7 +128,7 @@ func pruneAuditLogsBefore(cutoff time.Time) (int64, error) {
 		cp := auditCheckpointPayload{
 			PrunedUpToID:   lastHashed.ID,
 			PrunedUpToHash: lastHashed.Hash,
-			PrunedCount:    int64(len(candidates)),
+			PrunedCount:    count,
 		}
 		cp.Signature = signAuditCheckpoint(&cp)
 		detailsBytes, _ := json.Marshal(cp)
@@ -129,7 +141,7 @@ func pruneAuditLogsBefore(cutoff time.Time) (int64, error) {
 			Action:    auditActionAuditPruneCheckpoint,
 			Resource:  "AuditLog",
 			Status:    "Success",
-			Message:   fmt.Sprintf("Pruned %d audit records up to hash %s", len(candidates), lastHashed.Hash),
+			Message:   fmt.Sprintf("Pruned %d audit records up to hash %s", count, lastHashed.Hash),
 			Details:   string(detailsBytes),
 			Timestamp: time.Now().UTC().Truncate(time.Microsecond),
 		}
@@ -149,12 +161,23 @@ func pruneShellSessionsBefore(cutoff time.Time) (int64, error) {
 	if db.GormDB == nil {
 		return 0, nil
 	}
+	// Sessions still marked active that no live shell owns (the server restarted
+	// mid-session) are pruned like finished ones, or they would stay forever.
 	var ids []string
 	if err := db.GormDB.Model(&ShellSession{}).
-		Where("status <> ? AND started_at < ?", "active", cutoff).
+		Where("started_at < ?", cutoff).
 		Pluck("id", &ids).Error; err != nil {
 		return 0, err
 	}
+	activeShellRegistry.Lock()
+	prunable := ids[:0]
+	for _, id := range ids {
+		if _, live := activeShellRegistry.sessions[id]; !live {
+			prunable = append(prunable, id)
+		}
+	}
+	activeShellRegistry.Unlock()
+	ids = prunable
 	if len(ids) == 0 {
 		return 0, nil
 	}

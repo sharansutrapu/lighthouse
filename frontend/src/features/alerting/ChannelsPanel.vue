@@ -5,7 +5,7 @@
         Where alerts can be sent. Each rule picks the channels it uses. Credentials are stored sealed and are never shown
         again: leave a field empty to keep what is saved. “Send test” uses the saved settings.
       </p>
-      <button type="button" class="al-btn" :disabled="loading" @click="load">
+      <button type="button" class="al-btn" :disabled="loading" @click="load()">
         {{ loading ? 'Refreshing…' : 'Refresh' }}
       </button>
     </div>
@@ -125,6 +125,7 @@ function replace(view) {
 }
 
 async function save(ch) {
+  if (busy[ch.id]) return;
   const missing = channelMissing(ch, forms[ch.id]);
   if (missing.length) {
     results[ch.id] = { ok: false, text: `Fill in: ${missing.join(', ')}.` };
@@ -136,7 +137,7 @@ async function save(ch) {
     return;
   }
   busy[ch.id] = 'save';
-  const res = await api(`/api/admin/alerts/channels/${ch.id}`, { method: 'PUT', body: { values } });
+  const res = await api(`/api/admin/alerts/channels/${encodeURIComponent(ch.id)}`, { method: 'PUT', body: { values } });
   busy[ch.id] = '';
   if (!res.ok) {
     results[ch.id] = { ok: false, text: res.error };
@@ -148,17 +149,19 @@ async function save(ch) {
 }
 
 async function test(ch) {
+  if (busy[ch.id]) return;
   busy[ch.id] = 'test';
   results[ch.id] = null;
-  const res = await api(`/api/admin/alerts/channels/${ch.id}/test`, { method: 'POST' });
+  const res = await api(`/api/admin/alerts/channels/${encodeURIComponent(ch.id)}/test`, { method: 'POST' });
   busy[ch.id] = '';
   results[ch.id] = testOutcome(res);
 }
 
 async function clear(ch) {
+  if (busy[ch.id]) return;
   confirmClear.value = '';
   busy[ch.id] = 'clear';
-  const res = await api(`/api/admin/alerts/channels/${ch.id}`, { method: 'DELETE' });
+  const res = await api(`/api/admin/alerts/channels/${encodeURIComponent(ch.id)}`, { method: 'DELETE' });
   busy[ch.id] = '';
   if (!res.ok) {
     results[ch.id] = { ok: false, text: res.error };

@@ -107,6 +107,7 @@ const healthError = computed(() => {
 });
 
 async function start() {
+  if (step.value !== 'confirm') return;
   step.value = 'running';
   const options = { note: note.value.trim(), keepOld: keepOld.value && props.verdict.mode === 'recreate' };
   if (props.verdict.mode === 'recreate') options.healthTimeout = Number(healthTimeout.value);

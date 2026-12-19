@@ -201,6 +201,16 @@ func TestRun_EncryptedBackupsAreOpaqueAndNeedTheKey(t *testing.T) {
 		rep := VerifyBackup(ctx, VerifyOptions{Store: store, Key: res.Key, Vault: v})
 		assert.Equal(t, ResultFailed, rep.Result)
 	})
+	t.Run("a plain archive under an encrypted name is rejected", func(t *testing.T) {
+		plain := NewMemoryProvider()
+		plainRes, err := Run(ctx, RunOptions{Store: plain, Reason: "plain"})
+		require.NoError(t, err)
+		plainData, _ := plain.Get(plainRes.Key)
+		store.Put(res.Key, plainData, time.Now())
+		rep := VerifyBackup(ctx, VerifyOptions{Store: store, Key: res.Key, Vault: v})
+		assert.Equal(t, ResultFailed, rep.Result)
+		assert.Contains(t, rep.Detail, "named as encrypted")
+	})
 	store.Put(res.Key, data, time.Now())
 }
 

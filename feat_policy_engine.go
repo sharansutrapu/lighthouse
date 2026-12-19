@@ -104,40 +104,40 @@ var policyAllowedActions = map[string]bool{
 }
 
 var policyKnownFields = map[string]bool{
-	"privileged":      true,
-	"cap_add":         true,
-	"cap_drop":        true,
-	"devices":         true,
-	"security_opt":    true,
-	"pid_mode":        true,
-	"ipc_mode":        true,
-	"network_mode":    true,
-	"user":            true,
-	"bind_sources":    true,
-	"mount_targets":   true,
-	"port_numbers":    true,
-	"published_ports": true,
-	"image":           true,
-	"image.registry":  true,
-	"image.repo":      true,
-	"image.tag":       true,
-	"image.digest":    true,
-	"memory_bytes":    true,
-	"memory_mb":       true,
-	"cpu_cores":       true,
-	"cpu_shares":      true,
-	"pids_limit":      true,
-	"replicas":        true,
-	"has_healthcheck": true,
+	"privileged":       true,
+	"cap_add":          true,
+	"cap_drop":         true,
+	"devices":          true,
+	"security_opt":     true,
+	"pid_mode":         true,
+	"ipc_mode":         true,
+	"network_mode":     true,
+	"user":             true,
+	"bind_sources":     true,
+	"mount_targets":    true,
+	"port_numbers":     true,
+	"published_ports":  true,
+	"image":            true,
+	"image.registry":   true,
+	"image.repo":       true,
+	"image.tag":        true,
+	"image.digest":     true,
+	"memory_bytes":     true,
+	"memory_mb":        true,
+	"cpu_cores":        true,
+	"cpu_shares":       true,
+	"pids_limit":       true,
+	"replicas":         true,
+	"has_healthcheck":  true,
 	"read_only_rootfs": true,
-	"restart_policy":  true,
-	"env_keys":        true,
-	"environment":     true,
-	"project":         true,
-	"owner_team":      true,
-	"action":          true,
-	"kind":            true,
-	"name":            true,
+	"restart_policy":   true,
+	"env_keys":         true,
+	"environment":      true,
+	"project":          true,
+	"owner_team":       true,
+	"action":           true,
+	"kind":             true,
+	"name":             true,
 }
 
 func policyIsKnownField(field string) bool {
@@ -1148,19 +1148,26 @@ func policyCallerTeam(claims *UserClaims) (uint, string) {
 	return u.Team.ID, u.Team.Name
 }
 
-// policyActiveBreakGlassSet returns the active ElevationGrants for userID and a
-// matcher answering whether a ruleID is covered.
-func policyActiveBreakGlassSet(userID int, now time.Time) ([]uint, map[string]bool, bool) {
+// policyGrantCover is one usable break-glass grant and the rules it covers.
+type policyGrantCover struct {
+	ID    uint
+	All   bool
+	Rules map[string]bool
+}
+
+func (g policyGrantCover) covers(ruleID string) bool { return g.All || g.Rules[ruleID] }
+
+// policyActiveBreakGlassSet returns the active, unexpired, unrevoked
+// ElevationGrants of userID with the rules each one covers.
+func policyActiveBreakGlassSet(userID int, now time.Time) []policyGrantCover {
 	if userID == 0 || db.GormDB == nil {
-		return nil, nil, false
+		return nil
 	}
 	var grants []ElevationGrant
 	if err := db.GormDB.Where("user_id = ? AND status = ?", userID, elevationStatusActive).Find(&grants).Error; err != nil {
-		return nil, nil, false
+		return nil
 	}
-	var ids []uint
-	rules := map[string]bool{}
-	all := false
+	var covers []policyGrantCover
 	for _, g := range grants {
 		if g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
 			continue
@@ -1168,20 +1175,21 @@ func policyActiveBreakGlassSet(userID int, now time.Time) ([]uint, map[string]bo
 		if g.RevokedAt != nil {
 			continue
 		}
-		ids = append(ids, g.ID)
+		c := policyGrantCover{ID: g.ID, Rules: map[string]bool{}}
 		for _, tok := range strings.Split(g.Scope, ",") {
 			tok = strings.TrimSpace(tok)
 			if tok == "" {
 				continue
 			}
 			if tok == "all-policy" || tok == "*" {
-				all = true
+				c.All = true
 			} else {
-				rules[tok] = true
+				c.Rules[tok] = true
 			}
 		}
+		covers = append(covers, c)
 	}
-	return ids, rules, all
+	return covers
 }
 
 // policyEvaluateWorkloads evaluates a slice of PolicyWorkload items for a caller.
@@ -1193,11 +1201,9 @@ func policyEvaluateWorkloads(claims *UserClaims, workloads []PolicyWorkload) Pol
 	overrides := policyLoadOverrides()
 
 	callerTeamID, callerTeamName := policyCallerTeam(claims)
-	var bgGrantIDs []uint
-	var bgRules map[string]bool
-	var bgAll bool
+	var bgGrants []policyGrantCover
 	if claims != nil && claims.ID > 0 {
-		bgGrantIDs, bgRules, bgAll = policyActiveBreakGlassSet(claims.ID, time.Now())
+		bgGrants = policyActiveBreakGlassSet(claims.ID, time.Now())
 	}
 
 	res := PolicyEvalResult{
@@ -1233,12 +1239,12 @@ func policyEvaluateWorkloads(claims *UserClaims, workloads []PolicyWorkload) Pol
 				if adminExempt {
 					eff = policyEffectWarn
 					sev = SeverityWarn
-				} else if bgAll || bgRules[rule.ID] {
+				} else if covering := policyCoveringGrantIDs(bgGrants, rule.ID); len(covering) > 0 {
 					eff = policyEffectWarn
 					sev = SeverityWarn
 					usedBG = true
 					res.BreakGlassUsed = true
-					for _, gid := range bgGrantIDs {
+					for _, gid := range covering {
 						usedGrantIDs[gid] = true
 					}
 				} else {
@@ -1294,6 +1300,18 @@ func policyEvaluateWorkloads(claims *UserClaims, workloads []PolicyWorkload) Pol
 		res.Decision = policyEffectWarn
 	}
 	return res
+}
+
+// policyCoveringGrantIDs lists the grants that cover ruleID, so a bypass is
+// attributed only to the elevations that actually allowed it.
+func policyCoveringGrantIDs(grants []policyGrantCover, ruleID string) []uint {
+	var ids []uint
+	for _, g := range grants {
+		if g.covers(ruleID) {
+			ids = append(ids, g.ID)
+		}
+	}
+	return ids
 }
 
 // policyEvaluateUpdate evaluates an edit from oldW -> newW so that pre-existing

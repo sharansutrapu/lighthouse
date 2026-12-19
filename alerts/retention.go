@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"log"
 	"time"
 
 	"lighthouse/db"
@@ -34,21 +35,35 @@ func pruneAlertTables(now time.Time) {
 	}
 	cutoff := now.UTC().AddDate(0, 0, -historyRetentionFactor*days)
 
-	db.GormDB.Where("created_at < ?", cutoff).Delete(&AlertDelivery{})
+	logPruneErr := func(what string, err error) {
+		if err != nil {
+			log.Printf("[Alerts] retention: pruning %s failed: %v", what, err)
+		}
+	}
+	logPruneErr("alert deliveries", db.GormDB.Where("created_at < ?", cutoff).Delete(&AlertDelivery{}).Error)
 	// Deliveries of alerts that no longer exist (history cleared or pruned).
-	db.GormDB.Where("history_id NOT IN (?)", db.GormDB.Model(&db.AlertHistory{}).Select("id")).Delete(&AlertDelivery{})
+	logPruneErr("orphaned alert deliveries", db.GormDB.Where("history_id NOT IN (?)", db.GormDB.Model(&db.AlertHistory{}).Select("id")).Delete(&AlertDelivery{}).Error)
 
 	// Resolved incidents go in batches so one sweep never holds the database
 	// for long; a backlog is worked off over the next sweeps.
 	for batch := 0; batch < maxPruneBatches; batch++ {
 		var old []uint
-		db.GormDB.Model(&AlertIncident{}).Where("status = ? AND last_at < ?", IncidentResolved, cutoff).
-			Limit(pruneBatch).Pluck("id", &old)
+		if err := db.GormDB.Model(&AlertIncident{}).Where("status = ? AND last_at < ?", IncidentResolved, cutoff).
+			Limit(pruneBatch).Pluck("id", &old).Error; err != nil {
+			logPruneErr("resolved incidents", err)
+			break
+		}
 		if len(old) == 0 {
 			break
 		}
-		db.GormDB.Where("incident_id IN ?", old).Delete(&AlertIncidentEvent{})
-		db.GormDB.Where("id IN ?", old).Delete(&AlertIncident{})
+		if err := db.GormDB.Where("incident_id IN ?", old).Delete(&AlertIncidentEvent{}).Error; err != nil {
+			logPruneErr("incident timelines", err)
+			break
+		}
+		if err := db.GormDB.Where("id IN ?", old).Delete(&AlertIncident{}).Error; err != nil {
+			logPruneErr("resolved incidents", err)
+			break
+		}
 		if len(old) < pruneBatch {
 			break
 		}

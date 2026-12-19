@@ -121,6 +121,16 @@ test('networks are not validated while the mode has no attachments', () => {
   assert.equal(validateForm(form)['networks.2.name'], undefined);
 });
 
+test('DNS servers and extra hosts are still checked when the mode has no attachments', () => {
+  const form = valid();
+  form.network_mode = 'host';
+  form.dns.push('not-an-ip');
+  form.extra_hosts.push('nonsense');
+  const errors = validateForm(form);
+  assert.ok(errors['dns.1']);
+  assert.ok(errors['extra_hosts.1']);
+});
+
 test('masked secrets are never validated as text', () => {
   const form = valid();
   form.env.find((e) => e.key === 'DB_PASSWORD').value = '';

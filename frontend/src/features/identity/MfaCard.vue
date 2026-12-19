@@ -43,7 +43,7 @@
           <code aria-label="Setup key">{{ groupSecret(setup.secret) }}</code>
           <button type="button" class="idn-btn small" @click="copy(setup.secret)">Copy key</button>
         </div>
-        <p class="idn-muted">On a phone you can <a :href="setup.otpauth_uri">open this setup link in your authenticator app</a>. Account: <span class="idn-mono">{{ setup.account }}</span></p>
+        <p class="idn-muted"><template v-if="setupLink">On a phone you can <a :href="setupLink">open this setup link in your authenticator app</a>. </template>Account: <span class="idn-mono">{{ setup.account }}</span></p>
         <form class="idn-form" @submit.prevent="confirmSetup">
           <div class="idn-field" style="max-width: 16rem;">
             <label for="idn-mfa-code">Verification code</label>
@@ -97,7 +97,7 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { api } from '../_shared/api.js';
 import { showToast } from '../../utils/sharedState';
 import { groupSecret, recoveryCodesText } from './helpers.js';
@@ -135,12 +135,18 @@ const download = () => {
   const link = document.createElement('a');
   link.href = url;
   link.download = 'lighthouse-recovery-codes.txt';
+  document.body.appendChild(link);
   link.click();
-  URL.revokeObjectURL(url);
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
+
+// Only an otpauth:// link may be offered to the authenticator app.
+const setupLink = computed(() => (typeof setup.value?.otpauth_uri === 'string' && setup.value.otpauth_uri.startsWith('otpauth://') ? setup.value.otpauth_uri : ''));
 
 // startSetup asks the server for a fresh secret. It is shown exactly once.
 const startSetup = async () => {
+  if (busy.value) return;
   formError.value = '';
   busy.value = true;
   const res = await api('/api/user/mfa/setup', { method: 'POST' });
@@ -160,6 +166,7 @@ const cancelSetup = () => {
 };
 
 const confirmSetup = async () => {
+  if (busy.value) return;
   formError.value = '';
   busy.value = true;
   const res = await api('/api/user/mfa/enable', { method: 'POST', body: { code: code.value.trim() } });
@@ -188,6 +195,7 @@ const cancelDisable = () => {
 };
 
 const disable = async () => {
+  if (busy.value) return;
   formError.value = '';
   busy.value = true;
   const res = await api('/api/user/mfa/disable', { method: 'POST', body: { password: password.value, code: code.value.trim() } });

@@ -36,19 +36,22 @@ x-environment: &environment
   ALLOW_RESTART: "true"
   ALLOW_DELETE: "true"
   ALLOW_SHELL: "true"
+  # Each app container shares this directory with the Docker daemon it talks to,
+  # because image scans bind-mount the exported image tar from the daemon's host.
+  TRIVY_SCAN_DIR: /scan
 
 services:
   engine-hub:
     <<: *engine
-    volumes: [engine-hub-data:/var/lib/docker]
+    volumes: [engine-hub-data:/var/lib/docker, scan-hub:/scan]
 
   engine-one:
     <<: *engine
-    volumes: [engine-one-data:/var/lib/docker]
+    volumes: [engine-one-data:/var/lib/docker, scan-one:/scan]
 
   engine-two:
     <<: *engine
-    volumes: [engine-two-data:/var/lib/docker]
+    volumes: [engine-two-data:/var/lib/docker, scan-two:/scan]
 
   postgres:
     image: postgres:18-alpine
@@ -71,6 +74,7 @@ services:
   hub:
     <<: *app
     ports: [127.0.0.1:18080:8000]
+    volumes: [scan-hub:/scan]
     environment:
       <<: *environment
       LIGHTHOUSE_MODE: hub
@@ -109,7 +113,7 @@ services:
       HUB_URL: https://hub-proxy
       SSL_CERT_FILE: /test-ca/caddy/pki/authorities/local/root.crt
       DB_PATH: ":memory:"
-    volumes: [proxy-data:/test-ca:ro]
+    volumes: [proxy-data:/test-ca:ro, scan-one:/scan]
     depends_on:
       engine-one: {condition: service_healthy}
       hub-proxy: {condition: service_started}
@@ -124,7 +128,7 @@ services:
       HUB_URL: https://hub-proxy/
       SSL_CERT_FILE: /test-ca/caddy/pki/authorities/local/root.crt
       DB_PATH: ":memory:"
-    volumes: [proxy-data:/test-ca:ro]
+    volumes: [proxy-data:/test-ca:ro, scan-two:/scan]
     depends_on:
       engine-two: {condition: service_healthy}
       hub-proxy: {condition: service_started}
@@ -138,6 +142,7 @@ services:
       NODE_NAME: standalone-test
       DOCKER_HOST: tcp://engine-hub:2375
       DB_PATH: ":memory:"
+    volumes: [scan-hub:/scan]
     depends_on:
       engine-hub: {condition: service_healthy}
 
@@ -150,3 +155,6 @@ volumes:
   engine-two-data:
   postgres-data:
   proxy-data:
+  scan-hub:
+  scan-one:
+  scan-two:

@@ -13,6 +13,8 @@ import (
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/system"
+
+	"lighthouse/scanner"
 )
 
 // Posture facts are plain values distilled from `docker inspect`, `docker info`
@@ -503,29 +505,60 @@ type postureScanCounts struct {
 	Failed   bool
 }
 
-// parseScanCounts counts critical and high vulnerabilities in a stored scan
-// result. The scanner stores {"Error": ...} when a scan failed.
-func parseScanCounts(raw string) postureScanCounts {
+type postureVuln struct {
+	ID       string
+	Severity string
+}
+
+// postureScanDoc is the part of a stored Trivy result the posture score needs.
+type postureScanDoc struct {
+	Failed bool
+	Vulns  []postureVuln
+}
+
+// parseScanDoc reads the vulnerabilities of a stored scan result. The scanner
+// stores {"Error": ...} when a scan failed.
+func parseScanDoc(raw string) postureScanDoc {
 	var doc struct {
 		Error   string `json:"Error"`
 		Results []struct {
 			Vulnerabilities []struct {
+				ID       string `json:"VulnerabilityID"`
 				Severity string `json:"Severity"`
 			} `json:"Vulnerabilities"`
 		} `json:"Results"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc.Error != "" {
-		return postureScanCounts{Failed: true}
+		return postureScanDoc{Failed: true}
 	}
-	var out postureScanCounts
+	var out postureScanDoc
 	for _, r := range doc.Results {
 		for _, v := range r.Vulnerabilities {
 			switch strings.ToUpper(v.Severity) {
-			case "CRITICAL":
-				out.Critical++
-			case "HIGH":
-				out.High++
+			case "CRITICAL", "HIGH":
+				out.Vulns = append(out.Vulns, postureVuln{ID: v.ID, Severity: strings.ToUpper(v.Severity)})
 			}
+		}
+	}
+	return out
+}
+
+// counts tallies critical and high vulnerabilities, leaving out the ones an
+// active global or image suppression of the image hides (the same ones the
+// vulnerability gate ignores).
+func (d postureScanDoc) counts(set *scanner.SuppressionSet, image string) postureScanCounts {
+	if d.Failed {
+		return postureScanCounts{Failed: true}
+	}
+	var out postureScanCounts
+	for _, v := range d.Vulns {
+		if set.Match(v.ID, image, 0) != nil {
+			continue
+		}
+		if v.Severity == "CRITICAL" {
+			out.Critical++
+		} else {
+			out.High++
 		}
 	}
 	return out

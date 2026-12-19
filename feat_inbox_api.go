@@ -541,7 +541,7 @@ func transitionAttention(c echo.Context, claims *UserClaims, item AttentionItem,
 		return c.JSON(http.StatusConflict, map[string]string{"error": "The item was resolved in the meantime"})
 	}
 	if res.RowsAffected > 0 {
-		logAudit(claims.ID, claims.Username, auditAction, "Attention:"+fresh.Key, "Success", auditDetail+": "+truncateRunes(fresh.Title, 120))
+		logAudit(claims.ID, claims.Username, auditAction, "Attention:"+fresh.Key, "Success", auditDetail+": "+truncateRunes(redactSecrets(fresh.Title), 120))
 	}
 	return c.JSON(http.StatusOK, toAttentionView(fresh, claims))
 }

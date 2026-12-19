@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,6 +31,7 @@ import (
 
 	"lighthouse/cluster"
 	"lighthouse/db"
+	"lighthouse/gitops"
 	"lighthouse/scanner"
 )
 
@@ -331,6 +333,13 @@ func registerMCPRoutes(r *echo.Group, cli *client.Client) {
 	r.GET("/mcp/stream", injectClaims(streamHTTP))
 	r.POST("/mcp/stream", injectClaims(streamHTTP))
 	r.DELETE("/mcp/stream", injectClaims(streamHTTP))
+
+	// Like the SSE transport, the Streamable HTTP transport only carries tool
+	// calls; the per-tool scope is enforced on each call, so a read-only token
+	// must be able to open it.
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		RegisterRouteScope(method, "/api/mcp/stream", scopeRead)
+	}
 }
 
 // Helper to check if a user is authorized for a specific container name
@@ -468,20 +477,24 @@ func mcpGetContainerLogsHandler(cli *client.Client) server.ToolHandlerFunc {
 		}
 		defer out.Close()
 
-		stdout := new(strings.Builder)
-		stderr := new(strings.Builder)
-		_, err = stdcopy.StdCopy(stdout, stderr, out)
+		stdout := &limitedBuffer{limit: mcpMaxOutputBytes + 1}
+		stderr := &limitedBuffer{limit: mcpMaxOutputBytes + 1}
+		if container.Container.Config != nil && container.Container.Config.Tty {
+			// A TTY container's log stream is raw, not stdcopy-multiplexed.
+			_, err = io.Copy(stdout, out)
+		} else {
+			_, err = stdcopy.StdCopy(stdout, stderr, out)
+		}
 		if err != nil {
 			log.Printf("Error copying logs: %v", err)
 		}
 
 		// Cap output at 50KB to prevent large responses from overwhelming MCP clients
-		const maxBytes = 50 * 1024
-		stdoutStr := stdout.String()
-		stderrStr := stderr.String()
-		if len(stdoutStr)+len(stderrStr) > maxBytes {
-			stdoutStr = stdoutStr[:min(len(stdoutStr), maxBytes/2)] + "\n... [truncated]"
-			stderrStr = stderrStr[:min(len(stderrStr), maxBytes/2)] + "\n... [truncated]"
+		stdoutStr := stdout.buf.String()
+		stderrStr := stderr.buf.String()
+		if len(stdoutStr)+len(stderrStr) > mcpMaxOutputBytes {
+			stdoutStr = stdoutStr[:min(len(stdoutStr), mcpMaxOutputBytes/2)] + "\n... [truncated]"
+			stderrStr = stderrStr[:min(len(stderrStr), mcpMaxOutputBytes/2)] + "\n... [truncated]"
 		}
 
 		result := fmt.Sprintf("=== STDOUT ===\n%s\n=== STDERR ===\n%s", stdoutStr, stderrStr)
@@ -911,6 +924,13 @@ func mcpGetContainerStatsHandler(cli *client.Client) server.ToolHandlerFunc {
 	}
 }
 
+// mcpMaxOutputBytes caps the text a single tool result returns for command
+// output and logs, so one call cannot exhaust memory or an agent's context.
+const mcpMaxOutputBytes = 50 * 1024
+
+// mcpMaxMemoryMB bounds memory_mb arguments (16 TiB) so converting to bytes cannot overflow.
+const mcpMaxMemoryMB = 1 << 24
+
 // mcpExecCommandRunner defines the function used to execute a non-interactive command inside a container.
 // It is exposed as a package variable to allow mocking in unit tests without requiring a real Docker daemon socket hijack.
 var mcpExecCommandRunner = func(ctx context.Context, cli *client.Client, containerID string, command string) (int, string, string, error) {
@@ -930,21 +950,29 @@ var mcpExecCommandRunner = func(ctx context.Context, cli *client.Client, contain
 		return 0, "", "", fmt.Errorf("failed to attach to exec session: %w", err)
 	}
 	defer attachResp.Close()
+	// Closing the connection is what unblocks the read when the timeout fires.
+	stopClose := context.AfterFunc(ctx, func() { attachResp.Close() })
+	defer stopClose()
 
-	stdout := new(strings.Builder)
-	stderr := new(strings.Builder)
-	_, err = stdcopy.StdCopy(stdout, stderr, attachResp.Reader)
-	if err != nil && err != context.Canceled && err != context.DeadlineExceeded {
-		log.Printf("[MCP] StdCopy error during command exec: %v", err)
+	stdout := &limitedBuffer{limit: mcpMaxOutputBytes + 1}
+	stderr := &limitedBuffer{limit: mcpMaxOutputBytes + 1}
+	_, copyErr := stdcopy.StdCopy(stdout, stderr, attachResp.Reader)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, stdout.buf.String(), stderr.buf.String(), fmt.Errorf("command did not finish before the timeout; it may still be running in the container: %w", ctxErr)
+	}
+	if copyErr != nil && !errors.Is(copyErr, io.EOF) {
+		log.Printf("[MCP] StdCopy error during command exec: %v", copyErr)
 	}
 
-	exitCode := 0
-	inspectResult, err := cli.ExecInspect(ctx, execResult.ID, client.ExecInspectOptions{})
-	if err == nil {
-		exitCode = inspectResult.ExitCode
+	// The command's own deadline may be nearly spent; reading the exit code needs its own.
+	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer inspectCancel()
+	inspectResult, err := cli.ExecInspect(inspectCtx, execResult.ID, client.ExecInspectOptions{})
+	if err != nil {
+		return 0, stdout.buf.String(), stderr.buf.String(), fmt.Errorf("failed to read the command's exit status: %w", err)
 	}
 
-	return exitCode, stdout.String(), stderr.String(), nil
+	return inspectResult.ExitCode, stdout.buf.String(), stderr.buf.String(), nil
 }
 
 // mcpExecuteContainerCommandHandler implements the "execute_container_command" MCP tool.
@@ -1027,17 +1055,17 @@ func mcpExecuteContainerCommandHandler(cli *client.Client) server.ToolHandlerFun
 
 		exitCode, stdoutStr, stderrStr, err := mcpExecCommandRunner(execCtx, cli, container.Container.ID, command)
 		if err != nil {
+			logAudit(claims.ID, claims.Username, "EXEC", container.Container.ID, "Failed", "Command via MCP did not complete")
 			return mcp.NewToolResultError(fmt.Sprintf("Command execution failed: %v", err)), nil
 		}
 
 		logAudit(claims.ID, claims.Username, "EXEC", container.Container.ID, "Success", fmt.Sprintf("Executed command via MCP: %s", command))
 
-		const maxOutput = 50 * 1024
-		if len(stdoutStr) > maxOutput {
-			stdoutStr = stdoutStr[:maxOutput] + "\n... [stdout truncated]"
+		if len(stdoutStr) > mcpMaxOutputBytes {
+			stdoutStr = stdoutStr[:mcpMaxOutputBytes] + "\n... [stdout truncated]"
 		}
-		if len(stderrStr) > maxOutput {
-			stderrStr = stderrStr[:maxOutput] + "\n... [stderr truncated]"
+		if len(stderrStr) > mcpMaxOutputBytes {
+			stderrStr = stderrStr[:mcpMaxOutputBytes] + "\n... [stderr truncated]"
 		}
 
 		result := map[string]interface{}{
@@ -1384,6 +1412,17 @@ func getMCPStringParam(req mcp.CallToolRequest, key string) string {
 	return ""
 }
 
+// getMCPRawStringParam returns a string argument exactly as sent, for values
+// such as file content where surrounding whitespace is significant.
+func getMCPRawStringParam(req mcp.CallToolRequest, key string) string {
+	if args := getMCPArguments(req); args != nil {
+		if s, ok := args[key].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
 func getMCPBoolParam(req mcp.CallToolRequest, key string) bool {
 	if req.GetBool(key, false) {
 		return true
@@ -1444,35 +1483,52 @@ func isUserScanAuthorized(claims *UserClaims, isAdmin bool) bool {
 	return false
 }
 
+// getMCPUserAuthorizedImages returns the canonical references of the images used
+// by containers the user may see (nil means every image is permitted). Look an
+// image up with mcpImageAuthorized so "alpine" and "alpine:latest" agree.
 func getMCPUserAuthorizedImages(ctx context.Context, cli *client.Client, userID int, isAdmin bool) (map[string]bool, error) {
 	if isAdmin {
 		return nil, nil // nil means all images permitted
 	}
 	authorized := make(map[string]bool)
 	patterns := getAuthorizedPatterns(userID)
+	add := func(name, image string) {
+		if image == "" || isLightHouseSelfContainer(name, image) || isExcludedContainer(name, image) {
+			return
+		}
+		for _, p := range patterns {
+			if p.MatchString(name) {
+				authorized[canonicalImageRef(image)] = true
+				return
+			}
+		}
+	}
 	if cli != nil {
-		res, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+		listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		res, err := cli.ContainerList(listCtx, client.ContainerListOptions{All: true})
 		if err == nil {
 			for _, ctr := range res.Items {
 				name := "unknown"
 				if len(ctr.Names) > 0 {
 					name = strings.TrimPrefix(ctr.Names[0], "/")
 				}
-				if isLightHouseSelfContainer(name, ctr.Image) || isExcludedContainer(name, ctr.Image) {
-					continue
-				}
-				for _, p := range patterns {
-					if p.MatchString(name) {
-						if ctr.Image != "" {
-							authorized[ctr.Image] = true
-						}
-						break
-					}
-				}
+				add(name, ctr.Image)
 			}
 		}
 	}
+	if LighthouseMode == "hub" {
+		for _, ctr := range cluster.ListSpokeContainers() {
+			add(ctr.Name, ctr.Image)
+		}
+	}
 	return authorized, nil
+}
+
+// mcpImageAuthorized reports whether image is in the set returned by
+// getMCPUserAuthorizedImages; a nil set permits everything.
+func mcpImageAuthorized(authImages map[string]bool, image string) bool {
+	return authImages == nil || authImages[canonicalImageRef(image)]
 }
 
 func summarizeVulnerabilities(resultJSON string) (mcpVulnSummary, string) {
@@ -1619,7 +1675,7 @@ func mcpTriggerVulnerabilityScanHandler(cli *client.Client) server.ToolHandlerFu
 		// For non-admin without a validated container, check image authorization
 		if !isAdmin && containerID == "" {
 			authImages, _ := getMCPUserAuthorizedImages(ctx, cli, claims.ID, isAdmin)
-			if authImages != nil && !authImages[imageName] {
+			if !mcpImageAuthorized(authImages, imageName) {
 				return mcp.NewToolResultError(fmt.Sprintf("Unauthorized access to scan image %q: not associated with authorized containers", imageName)), nil
 			}
 		}
@@ -1685,12 +1741,17 @@ func mcpListVulnerabilityScansHandler(cli *client.Client) server.ToolHandlerFunc
 		var scanRecords []db.ImageScanResult
 		q := db.GormDB.Order("created_at desc")
 		if imageFilter != "" {
-			if !isAdmin && authImages != nil && !authImages[imageFilter] {
+			if !isAdmin && !mcpImageAuthorized(authImages, imageFilter) {
 				return mcp.NewToolResultError(fmt.Sprintf("Unauthorized access to scans for image %q", imageFilter)), nil
 			}
 			q = q.Where("image = ?", imageFilter)
 		}
-		if err := q.Limit(limit * 2).Find(&scanRecords).Error; err != nil {
+		// A restricted user only sees a subset of the records, so look further back for them.
+		fetchLimit := limit * 2
+		if !isAdmin {
+			fetchLimit = 200
+		}
+		if err := q.Limit(fetchLimit).Find(&scanRecords).Error; err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to query scan results: %v", err)), nil
 		}
 
@@ -1707,7 +1768,7 @@ func mcpListVulnerabilityScansHandler(cli *client.Client) server.ToolHandlerFunc
 		var items []ScanListItem
 
 		for _, rec := range scanRecords {
-			if !isAdmin && authImages != nil && !authImages[rec.Image] {
+			if !isAdmin && !mcpImageAuthorized(authImages, rec.Image) {
 				continue
 			}
 
@@ -1805,14 +1866,14 @@ func mcpGetVulnerabilityScanHandler(cli *client.Client) server.ToolHandlerFunc {
 
 		if !isAdmin && containerID == "" {
 			authImages, _ := getMCPUserAuthorizedImages(ctx, cli, claims.ID, isAdmin)
-			if authImages != nil && !authImages[imageName] {
+			if !mcpImageAuthorized(authImages, imageName) {
 				return mcp.NewToolResultError(fmt.Sprintf("Unauthorized access to image %q: not associated with authorized containers", imageName)), nil
 			}
 		}
 
 		var scan db.ImageScanResult
 		if err := db.GormDB.Where("image = ?", imageName).Order("created_at desc").First(&scan).Error; err != nil {
-			if err == gorm.ErrRecordNotFound {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return mcp.NewToolResultError(fmt.Sprintf("No vulnerability scan found for image %q. You can trigger a new scan using trigger_vulnerability_scan.", imageName)), nil
 			}
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to query scan results: %v", err)), nil
@@ -1912,6 +1973,16 @@ func mcpGetVulnerabilityScanHandler(cli *client.Client) server.ToolHandlerFunc {
 
 // ─── GitOps Handlers ────────────────────────────────────────────────────────
 
+// mcpGitopsProjectAllowed applies the REST rule for GitOps projects: a
+// non-admin reaches only projects whose name matches their container patterns
+// and is not an excluded name.
+func mcpGitopsProjectAllowed(userID int, isAdmin bool, name string) bool {
+	if isAdmin {
+		return true
+	}
+	return !isExcludedContainer(name, "") && matchesAuthorizedContainer(userID, name)
+}
+
 // mcpListGitopsPipelinesHandler implements "list_gitops_pipelines"
 func mcpListGitopsPipelinesHandler() server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1926,24 +1997,10 @@ func mcpListGitopsPipelinesHandler() server.ToolHandlerFunc {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to query GitOps projects: %v", err)), nil
 		}
 
-		var patterns []*regexp.Regexp
-		if !isAdmin {
-			patterns = getAuthorizedPatterns(claims.ID)
-		}
-
 		var visible []map[string]interface{}
 		for _, p := range projects {
-			if !isAdmin {
-				allowed := false
-				for _, pat := range patterns {
-					if pat.MatchString(p.Name) {
-						allowed = true
-						break
-					}
-				}
-				if !allowed {
-					continue
-				}
+			if !mcpGitopsProjectAllowed(claims.ID, isAdmin, p.Name) {
+				continue
 			}
 
 			visible = append(visible, map[string]interface{}{
@@ -1985,18 +2042,8 @@ func mcpGetGitopsPipelineHandler() server.ToolHandlerFunc {
 		}
 
 		isAdmin := getMCPUserIsAdmin(claims.ID)
-		if !isAdmin {
-			patterns := getAuthorizedPatterns(claims.ID)
-			allowed := false
-			for _, pat := range patterns {
-				if pat.MatchString(project.Name) {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				return mcp.NewToolResultError("Unauthorized access to this GitOps pipeline"), nil
-			}
+		if !mcpGitopsProjectAllowed(claims.ID, isAdmin, project.Name) {
+			return mcp.NewToolResultError("Unauthorized access to this GitOps pipeline"), nil
 		}
 
 		maskedToken := ""
@@ -2034,7 +2081,7 @@ func mcpTriggerGitopsDeployHandler() server.ToolHandlerFunc {
 		}
 
 		isAdmin := getMCPUserIsAdmin(claims.ID)
-		if !isAdmin && !claims.CanEditDeployments && !claims.CanCreateDeployments {
+		if !isAdmin && !claims.CanEditDeployments {
 			return mcp.NewToolResultError("Unauthorized: User lacks Edit Deployments permission"), nil
 		}
 
@@ -2048,23 +2095,17 @@ func mcpTriggerGitopsDeployHandler() server.ToolHandlerFunc {
 			return mcp.NewToolResultError("GitOps pipeline not found"), nil
 		}
 
-		if !isAdmin {
-			patterns := getAuthorizedPatterns(claims.ID)
-			allowed := false
-			for _, pat := range patterns {
-				if pat.MatchString(project.Name) {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				return mcp.NewToolResultError("Unauthorized access to this GitOps pipeline"), nil
-			}
+		if !mcpGitopsProjectAllowed(claims.ID, isAdmin, project.Name) {
+			return mcp.NewToolResultError("Unauthorized access to this GitOps pipeline"), nil
 		}
 
-		if err := db.GormDB.Model(&project).Update("status", "pending").Error; err != nil {
+		if err := db.GormDB.Model(&project).Updates(map[string]interface{}{
+			"status":        "pending",
+			"next_retry_at": nil,
+		}).Error; err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to trigger sync: %v", err)), nil
 		}
+		gitops.TriggerProjectSync(project.ID)
 
 		logAudit(claims.ID, claims.Username, "DEPLOY", fmt.Sprintf("GitOps:%d (%s)", project.ID, project.Name), "Success", "Triggered deployment sync via MCP")
 		return mcp.NewToolResultText(fmt.Sprintf("GitOps deployment triggered for pipeline %q (ID: %d). Status set to pending for immediate sync.", project.Name, project.ID)), nil
@@ -2097,18 +2138,8 @@ func mcpGetGitopsHistoryHandler() server.ToolHandlerFunc {
 		}
 
 		isAdmin := getMCPUserIsAdmin(claims.ID)
-		if !isAdmin {
-			patterns := getAuthorizedPatterns(claims.ID)
-			allowed := false
-			for _, pat := range patterns {
-				if pat.MatchString(project.Name) {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				return mcp.NewToolResultError("Unauthorized access to this GitOps pipeline"), nil
-			}
+		if !mcpGitopsProjectAllowed(claims.ID, isAdmin, project.Name) {
+			return mcp.NewToolResultError("Unauthorized access to this GitOps pipeline"), nil
 		}
 
 		var deployments []db.GitDeployment
@@ -2370,9 +2401,11 @@ func mcpGetSystemInfoHandler(cli *client.Client) server.ToolHandlerFunc {
 		}
 
 		composeVer := "Unknown"
-		if out, err := exec.Command("docker", "compose", "version", "--short").Output(); err == nil {
+		verCtx, verCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer verCancel()
+		if out, err := exec.CommandContext(verCtx, "docker", "compose", "version", "--short").Output(); err == nil {
 			composeVer = strings.TrimSpace(string(out))
-		} else if out, err = exec.Command("docker-compose", "version", "--short").Output(); err == nil {
+		} else if out, err = exec.CommandContext(verCtx, "docker-compose", "version", "--short").Output(); err == nil {
 			composeVer = strings.TrimSpace(string(out))
 		}
 
@@ -2421,7 +2454,55 @@ func mcpListStacksHandler(cli *client.Client) server.ToolHandlerFunc {
 				stacks[i].EnvContent = ""
 			}
 		}
-		b, _ := json.MarshalIndent(stacks, "", "  ")
+
+		// Report live state from the compose project labels, like the REST list, rather
+		// than the status last recorded by a deploy.
+		type projectCounts struct{ total, running int }
+		counts := map[string]*projectCounts{}
+		if cli != nil {
+			listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if res, err := cli.ContainerList(listCtx, client.ContainerListOptions{All: true}); err == nil {
+				for _, ctr := range res.Items {
+					proj, ok := ctr.Labels["com.docker.compose.project"]
+					if !ok {
+						continue
+					}
+					name := ""
+					if len(ctr.Names) > 0 {
+						name = strings.TrimPrefix(ctr.Names[0], "/")
+					}
+					if !caller.IsAdmin && isExcludedContainer(name, ctr.Image) {
+						continue
+					}
+					pc := counts[proj]
+					if pc == nil {
+						pc = &projectCounts{}
+						counts[proj] = pc
+					}
+					pc.total++
+					if ctr.State == "running" {
+						pc.running++
+					}
+				}
+			}
+		}
+		responses := make([]StackResponse, 0, len(stacks))
+		for _, s := range stacks {
+			resp := StackResponse{Stack: s}
+			resp.Status = "stopped"
+			if pc := counts[s.Name]; pc != nil {
+				resp.ServiceCount, resp.RunningCount = pc.total, pc.running
+				switch {
+				case pc.running == pc.total:
+					resp.Status = "running"
+				case pc.running > 0:
+					resp.Status = "partial"
+				}
+			}
+			responses = append(responses, resp)
+		}
+		b, _ := json.MarshalIndent(responses, "", "  ")
 		return mcp.NewToolResultText(string(b)), nil
 	}
 }
@@ -2457,7 +2538,7 @@ func mcpDeployStackHandler(cli *client.Client) server.ToolHandlerFunc {
 			}
 			return mcp.NewToolResultError(policyErr), nil
 		}
-		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
+		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "up", "-d", "--remove-orphans")
 		policyQuotaMu.Unlock()
 		if err != nil {
 			db.GormDB.Model(&stack).Update("status", "failed")
@@ -2486,14 +2567,20 @@ func mcpStopStackHandler(cli *client.Client) server.ToolHandlerFunc {
 			return mcpPermissionDenied("stop permission required to stop stacks"), nil
 		}
 		stackName := getMCPStringParam(request, "stack_name")
+		if stackName == "" {
+			return mcp.NewToolResultError("stack_name is required"), nil
+		}
 		var stack db.Stack
 		if err := db.GormDB.Where("name = ? OR id = ?", stackName, stackName).First(&stack).Error; err != nil {
 			return mcp.NewToolResultError("Stack not found"), nil
 		}
+		if !caller.IsAdmin && !matchesAuthorizedContainer(caller.ID, stack.Name) {
+			return mcpPermissionDenied("access to this stack is not permitted"), nil
+		}
 		if !CanStop {
 			return mcp.NewToolResultError("Host server policy forbids container stop operations (ALLOW_STOP=false)"), nil
 		}
-		out, err := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, "stop")
+		out, err := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, "stop")
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Stop failed: %s", string(out))), nil
 		}
@@ -2531,6 +2618,25 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		if name == "" || imageName == "" {
 			return mcp.NewToolResultError("name and image are required"), nil
 		}
+		if memoryMB > mcpMaxMemoryMB {
+			return mcp.NewToolResultError("memory_mb is out of range"), nil
+		}
+		if !isValidContainerID(name) {
+			return mcp.NewToolResultError("Invalid container name"), nil
+		}
+		if !caller.IsAdmin && isExcludedContainer(name, imageName) {
+			return mcp.NewToolResultError("Cannot create a container with an excluded or platform name"), nil
+		}
+		if !caller.IsAdmin && strings.HasPrefix(strings.ToLower(networkMode), "container:") {
+			if isExcludedContainer(strings.TrimSpace(networkMode[len("container:"):]), "") {
+				return mcp.NewToolResultError("Cannot attach to an excluded or platform container network"), nil
+			}
+		}
+		if cli == nil {
+			return mcp.NewToolResultError("Docker client unavailable"), nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
 		createReq := ContainerCreateRequest{
 			Name:       name,
 			Image:      imageName,
@@ -2568,8 +2674,7 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 			Name:       name,
 		}
 		resp, err := cli.ContainerCreate(ctx, createOpts)
-		if err != nil {
-			// Try pulling image
+		if err != nil && (strings.Contains(err.Error(), "No such image") || strings.Contains(err.Error(), "not found")) {
 			if reader, pullErr := cli.ImagePull(ctx, imageName, client.ImagePullOptions{}); pullErr == nil {
 				_, _ = io.Copy(io.Discard, reader)
 				_ = reader.Close()
@@ -2578,17 +2683,25 @@ func mcpCreateContainerHandler(cli *client.Client) server.ToolHandlerFunc {
 		}
 		policyQuotaMu.Unlock()
 		if err != nil {
+			mcpAudit(caller, "CREATE_FAILED", "Container:"+name, "Failed", "create failed")
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to create container: %v", err)), nil
 		}
+		shortID := resp.ID
+		if len(shortID) > 12 {
+			shortID = shortID[:12]
+		}
 		if start {
-			_, _ = cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{})
+			if _, startErr := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); startErr != nil {
+				mcpAudit(caller, "START_FAILED", "Container:"+shortID, "Failed", "created but failed to start")
+				return mcp.NewToolResultError(fmt.Sprintf("Container %s was created with ID %s but failed to start: %v", name, shortID, startErr)), nil
+			}
 		}
 		mcpAudit(caller, "CREATE_CONTAINER", "Container:"+name, "Success", fmt.Sprintf("created from image %s (started: %t)", imageName, start))
 		extra := ""
 		if len(policyRes.Warnings) > 0 {
 			extra = fmt.Sprintf(" (policy warnings: %d)", len(policyRes.Warnings))
 		}
-		return mcp.NewToolResultText(fmt.Sprintf("Container %s created successfully with ID %s (started: %t)%s", name, resp.ID[:12], start, extra)), nil
+		return mcp.NewToolResultText(fmt.Sprintf("Container %s created successfully with ID %s (started: %t)%s", name, shortID, start, extra)), nil
 	}
 }
 
@@ -2613,10 +2726,16 @@ func mcpUpdateContainerResourcesHandler(cli *client.Client) server.ToolHandlerFu
 		id = ref.ID
 		upCfg := container.Resources{}
 		if mem := getMCPIntParam(request, "memory_mb", 0); mem > 0 {
+			if mem > mcpMaxMemoryMB {
+				return mcp.NewToolResultError("memory_mb is out of range"), nil
+			}
 			upCfg.Memory = int64(mem) * 1024 * 1024
 		}
 		if cpu := getMCPIntParam(request, "cpu_shares", 0); cpu > 0 {
 			upCfg.CPUShares = int64(cpu)
+		}
+		if upCfg.Memory == 0 && upCfg.CPUShares == 0 {
+			return mcp.NewToolResultError("memory_mb or cpu_shares must be a positive number"), nil
 		}
 		updateOpts := client.ContainerUpdateOptions{
 			Resources: &upCfg,
@@ -2654,7 +2773,9 @@ func mcpReadContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 			}
 			return mcp.NewToolResultError(aerr.Message), nil
 		}
-		result, err := cli.CopyFromContainer(ctx, target.ID, client.CopyFromContainerOptions{
+		fileCtx, fileCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer fileCancel()
+		result, err := cli.CopyFromContainer(fileCtx, target.ID, client.CopyFromContainerOptions{
 			SourcePath: filePath,
 		})
 		if err != nil {
@@ -2674,9 +2795,16 @@ func mcpReadContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 				return mcp.NewToolResultError("Failed parsing archive"), nil
 			}
 			if !header.FileInfo().IsDir() {
-				data, _ := io.ReadAll(io.LimitReader(tarReader, 2*1024*1024))
+				data, readErr := io.ReadAll(io.LimitReader(tarReader, maxFileEditBytes))
+				if readErr != nil {
+					return mcp.NewToolResultError("Failed reading file data"), nil
+				}
 				mcpAudit(caller, "FILE_READ", "Container:"+target.Name+" File:"+filePath, "Success", fmt.Sprintf("read %d bytes", len(data)))
-				return mcp.NewToolResultText(string(data)), nil
+				text := string(data)
+				if header.Size > int64(len(data)) {
+					text += fmt.Sprintf("\n... [truncated: showing the first %d of %d bytes]", len(data), header.Size)
+				}
+				return mcp.NewToolResultText(text), nil
 			}
 		}
 		return mcp.NewToolResultError("File not found in container"), nil
@@ -2695,7 +2823,8 @@ func mcpWriteContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 		}
 		id := getMCPStringParam(request, "container_id")
 		rawPath := getMCPStringParam(request, "path")
-		content := getMCPStringParam(request, "content")
+		// Not trimmed: a file's leading and trailing whitespace is part of its content.
+		content := getMCPRawStringParam(request, "content")
 		if id == "" || rawPath == "" {
 			return mcp.NewToolResultError("container_id and path are required"), nil
 		}
@@ -2724,7 +2853,9 @@ func mcpWriteContainerFileHandler(cli *client.Client) server.ToolHandlerFunc {
 		})
 		_, _ = tw.Write([]byte(content))
 		_ = tw.Close()
-		_, err = cli.CopyToContainer(ctx, target.ID, client.CopyToContainerOptions{
+		fileCtx, fileCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer fileCancel()
+		_, err = cli.CopyToContainer(fileCtx, target.ID, client.CopyToContainerOptions{
 			DestinationPath: dir,
 			Content:         &tarBuf,
 		})
@@ -2810,30 +2941,58 @@ func mcpPruneSystemHandler(cli *client.Client) server.ToolHandlerFunc {
 		if !CanDelete {
 			return mcp.NewToolResultError("Host server policy forbids resource deletion (ALLOW_DELETE=false)"), nil
 		}
+		pruneContainers := getMCPBoolParam(request, "prune_containers")
+		pruneImages := getMCPBoolParam(request, "prune_images")
+		pruneVolumes := getMCPBoolParam(request, "prune_volumes")
+		pruneBuildCache := getMCPBoolParam(request, "prune_build_cache")
+		if !pruneContainers && !pruneImages && !pruneVolumes && !pruneBuildCache {
+			return mcp.NewToolResultError("Select at least one of prune_containers, prune_images, prune_volumes or prune_build_cache"), nil
+		}
+		if cli == nil {
+			return mcp.NewToolResultError("Docker client unavailable"), nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+
 		var totalReclaimed uint64
-		if getMCPBoolParam(request, "prune_containers") {
+		var failures []string
+		if pruneContainers {
 			if r, err := cli.ContainerPrune(ctx, client.ContainerPruneOptions{}); err == nil {
 				totalReclaimed += r.Report.SpaceReclaimed
+			} else {
+				failures = append(failures, fmt.Sprintf("containers: %v", err))
 			}
 		}
-		if getMCPBoolParam(request, "prune_images") {
+		if pruneImages {
 			if r, err := cli.ImagePrune(ctx, client.ImagePruneOptions{}); err == nil {
 				totalReclaimed += r.Report.SpaceReclaimed
+			} else {
+				failures = append(failures, fmt.Sprintf("images: %v", err))
 			}
 		}
-		if getMCPBoolParam(request, "prune_volumes") {
+		if pruneVolumes {
 			if r, err := cli.VolumePrune(ctx, client.VolumePruneOptions{}); err == nil {
 				totalReclaimed += r.Report.SpaceReclaimed
+			} else {
+				failures = append(failures, fmt.Sprintf("volumes: %v", err))
 			}
 		}
-		if getMCPBoolParam(request, "prune_build_cache") {
+		if pruneBuildCache {
 			if r, err := cli.BuildCachePrune(ctx, client.BuildCachePruneOptions{}); err == nil {
 				totalReclaimed += r.Report.SpaceReclaimed
+			} else {
+				failures = append(failures, fmt.Sprintf("build cache: %v", err))
 			}
 		}
-		mcpAudit(caller, "SYSTEM_PRUNE", "System", "Success", fmt.Sprintf("containers=%t images=%t volumes=%t build_cache=%t reclaimed=%d bytes",
-			getMCPBoolParam(request, "prune_containers"), getMCPBoolParam(request, "prune_images"),
-			getMCPBoolParam(request, "prune_volumes"), getMCPBoolParam(request, "prune_build_cache"), totalReclaimed))
+		status := "Success"
+		if len(failures) > 0 {
+			status = "Partial"
+		}
+		mcpAudit(caller, "SYSTEM_PRUNE", "System", status, fmt.Sprintf("containers=%t images=%t volumes=%t build_cache=%t reclaimed=%d bytes",
+			pruneContainers, pruneImages, pruneVolumes, pruneBuildCache, totalReclaimed))
+		if len(failures) > 0 {
+			return mcp.NewToolResultError(fmt.Sprintf("System prune finished with errors (%s). Reclaimed %d bytes of disk space.", strings.Join(failures, "; "), totalReclaimed)), nil
+		}
 		return mcp.NewToolResultText(fmt.Sprintf("System prune complete. Reclaimed %d bytes of disk space.", totalReclaimed)), nil
 	}
 }
@@ -2966,6 +3125,9 @@ func mcpGetContainerEfficiencyHandler(cli *client.Client) server.ToolHandlerFunc
 			}
 
 			if item.CPULimitCores > 0 && item.CPUPercent > (item.CPULimitCores*90.0) {
+				if item.Flag == "optimal" {
+					optimalCount-- // reclassified below, so it no longer counts as optimal
+				}
 				item.Flag = "cpu_throttling_risk"
 				item.Recommendation = fmt.Sprintf("CPU usage (%.1f%%) is near quota limit (%.1f cores). Container is at risk of cgroup throttling.", item.CPUPercent, item.CPULimitCores)
 			}
@@ -3020,9 +3182,11 @@ func mcpGetSystemDiagnosticsHandler(cli *client.Client) server.ToolHandlerFunc {
 		liveStatsMu.RUnlock()
 
 		var dbSizeBytes int64
-		if fi, err := os.Stat("lighthouse.db"); err == nil {
-			dbSizeBytes = fi.Size()
-		} else if fi, err := os.Stat("/data/lighthouse.db"); err == nil {
+		dbPath := os.Getenv("DB_PATH")
+		if dbPath == "" {
+			dbPath = defaultDBPath
+		}
+		if fi, err := os.Stat(dbPath); err == nil {
 			dbSizeBytes = fi.Size()
 		}
 

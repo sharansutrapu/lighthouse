@@ -155,7 +155,7 @@ func stageImage(ctx context.Context, cli *client.Client, imageName string) (*sta
 		return nil, fmt.Errorf("could not create a scan directory: %w", err)
 	}
 	st := &stagedImage{dir: dir, hostFile: hostFileFor(dir)}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- a directory needs the execute bit
 		st.cleanup()
 		return nil, fmt.Errorf("could not secure the scan directory: %w", err)
 	}
@@ -184,7 +184,7 @@ func exportImage(ctx context.Context, cli *client.Client, imageName, dest string
 	}
 	defer rc.Close()
 
-	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) // #nosec G302 G304 -- dest is inside the private 0700 scan directory
 	if err != nil {
 		return fmt.Errorf("could not create the image export: %w", err)
 	}

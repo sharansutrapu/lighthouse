@@ -53,6 +53,22 @@ func TestGitopsAPI_NeverReturnsAuthToken(t *testing.T) {
 	})
 }
 
+func TestToGitProjectView_RedactsCredentialsEmbeddedInURLs(t *testing.T) {
+	view := toGitProjectView(db.GitProject{
+		Name:      "p",
+		RepoURL:   "https://deploy:ghp_secret123@github.com/org/repo.git",
+		LastError: "fatal: unable to access 'https://deploy:ghp_secret123@github.com/org/repo.git/': The requested URL returned error: 403",
+	})
+	assert.NotContains(t, view.RepoURL, "ghp_secret123")
+	assert.Contains(t, view.RepoURL, "deploy:xxxxx@github.com/org/repo.git")
+	assert.NotContains(t, view.LastError, "ghp_secret123")
+	assert.Contains(t, view.LastError, "returned error: 403")
+
+	assert.Equal(t, "https://github.com/org/repo.git", toGitProjectView(db.GitProject{RepoURL: "https://github.com/org/repo.git"}).RepoURL)
+	assert.Equal(t, "git@github.com:org/repo.git", toGitProjectView(db.GitProject{RepoURL: "git@github.com:org/repo.git"}).RepoURL)
+	assert.Equal(t, "ssh://git@host/repo.git", toGitProjectView(db.GitProject{RepoURL: "ssh://git@host/repo.git"}).RepoURL, "a user name without a password is not a secret")
+}
+
 func TestGitopsUpdate_AuthTokenSemantics(t *testing.T) {
 	const old = "old-token"
 

@@ -3,6 +3,7 @@
     <div
       v-if="isMobileMenuOpen"
       class="mobile-overlay"
+      aria-hidden="true"
       @click="isMobileMenuOpen = false"
     ></div>
 
@@ -24,9 +25,11 @@
         </router-link>
 
         <button
+          type="button"
           class="sidebar-toggle-btn desktop-only"
           @click="isSidebarCollapsed = !isSidebarCollapsed"
           aria-label="Toggle sidebar"
+          :aria-expanded="!isSidebarCollapsed"
         >
           <svg
             viewBox="0 0 24 24"
@@ -63,6 +66,7 @@
 
         <!-- Mobile Close Button -->
         <button
+          type="button"
           class="sidebar-close-btn mobile-only"
           @click="isMobileMenuOpen = false"
           aria-label="Close menu"
@@ -88,6 +92,7 @@
           type="button"
           class="nav-section-toggle"
           @click="toggleSection('core')"
+          :aria-expanded="openSections.core"
         >
           <span>Core</span>
           <span class="nav-section-arrow">{{ openSections.core ? '▾' : '▸' }}</span>
@@ -171,6 +176,7 @@
           type="button"
           class="nav-section-toggle"
           @click="toggleSection('infra')"
+          :aria-expanded="openSections.infra"
         >
           <span>Infrastructure</span>
           <span class="nav-section-arrow">{{ openSections.infra ? '▾' : '▸' }}</span>
@@ -238,6 +244,7 @@
           type="button"
           class="nav-section-toggle"
           @click="toggleSection('observability')"
+          :aria-expanded="openSections.observability"
         >
           <span>Security &amp; Tools</span>
           <span class="nav-section-arrow">{{ openSections.observability ? '▾' : '▸' }}</span>
@@ -289,6 +296,7 @@
           type="button"
           class="nav-section-toggle"
           @click="toggleSection('admin')"
+          :aria-expanded="openSections.admin"
         >
           <span>Administration</span>
           <span class="nav-section-arrow">{{ openSections.admin ? '▾' : '▸' }}</span>
@@ -357,7 +365,7 @@
           </div>
         </div>
         <div class="logout-button" style="display: flex; gap: 0.5rem; flex-direction: column;">
-          <button class="logout-link mcp-btn" @click="showMcpConfigModal = true" style="justify-content: center; color: var(--accent);">
+          <button type="button" class="logout-link mcp-btn" @click="showMcpConfigModal = true" style="justify-content: center; color: var(--accent);">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 22v-5"></path>
               <path d="M9 8V2"></path>
@@ -367,7 +375,7 @@
             <span v-if="!isSidebarCollapsed">MCP Config</span>
           </button>
           
-          <button class="logout-link" @click="logout" style="justify-content: center;">
+          <button type="button" class="logout-link" :disabled="isLoggingOut" @click="logout" style="justify-content: center;">
             <svg
               viewBox="0 0 24 24"
               width="16"
@@ -391,6 +399,7 @@
         <div class="header-left">
           <!-- Mobile Menu Trigger -->
           <button
+            type="button"
             class="nav-icon-btn mobile-only"
             v-if="!isFullBleedPage"
             @click="isMobileMenuOpen = true"
@@ -461,6 +470,7 @@
           </div>
 
           <button
+            type="button"
             class="nav-icon-btn glass"
             @click="toggleTheme"
             :data-tooltip="themeToggleLabel"
@@ -505,64 +515,17 @@
       </div>
     </div>
 
-    <!-- Global Toast Notification -->
-    <Transition name="slide-up">
-      <div
-        v-if="sharedState.toast.visible"
-        :class="['toast-notification', sharedState.toast.type]"
-      >
-        <div class="toast-icon">
-          <svg
-            v-if="sharedState.toast.type === 'success'"
-            viewBox="0 0 24 24"
-            width="22"
-            height="22"
-            stroke="currentColor"
-            stroke-width="2.5"
-            fill="none"
-          >
-            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-            <polyline points="22 4 12 14.01 9 11.01"></polyline>
-          </svg>
-          <svg
-            v-else
-            viewBox="0 0 24 24"
-            width="22"
-            height="22"
-            stroke="currentColor"
-            stroke-width="2.5"
-            fill="none"
-          >
-            <circle cx="12" cy="12" r="10"></circle>
-            <line x1="15" y1="9" x2="9" y2="15"></line>
-            <line x1="9" y1="9" x2="15" y2="15"></line>
-          </svg>
-        </div>
-        <div class="toast-content">
-          <h4>{{ sharedState.toast.title }}</h4>
-          <p>{{ sharedState.toast.message }}</p>
-        </div>
-        <button class="toast-close" @click="sharedState.toast.visible = false">
-          <svg
-            viewBox="0 0 24 24"
-            width="18"
-            height="18"
-            stroke="currentColor"
-            stroke-width="2.5"
-            fill="none"
-          >
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
-      </div>
-    </Transition>
-
     <!-- Password Change Modal -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="sharedState.showPasswordModal" class="modal-overlay" role="presentation">
-          <div
+        <div
+          v-if="sharedState.showPasswordModal"
+          class="modal-overlay"
+          role="presentation"
+          @keydown="passwordModalA11y.onKeydown"
+        >
+          <form
+            ref="passwordDialogRef"
             :class="[
               'modal-content',
               'shadow-2xl',
@@ -571,6 +534,9 @@
             role="dialog"
             aria-modal="true"
             aria-labelledby="password-modal-title"
+            tabindex="-1"
+            novalidate
+            @submit.prevent="updatePassword"
           >
             <div class="modal-icon">
               <svg
@@ -578,6 +544,7 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
+                aria-hidden="true"
               >
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
                 <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
@@ -599,7 +566,10 @@
                 type="password"
                 v-model="currentPassword"
                 placeholder="Current password"
+                aria-label="Current password"
+                autocomplete="current-password"
                 class="premium-input"
+                :disabled="isUpdatingPassword"
                 @input="passwordError = ''"
               />
             </div>
@@ -608,7 +578,10 @@
                 type="password"
                 v-model="newPassword"
                 placeholder="Enter new password"
+                aria-label="New password"
+                autocomplete="new-password"
                 class="premium-input"
+                :disabled="isUpdatingPassword"
                 @input="passwordError = ''"
               />
             </div>
@@ -617,30 +590,35 @@
                 type="password"
                 v-model="confirmPassword"
                 placeholder="Confirm new password"
+                aria-label="Confirm new password"
+                autocomplete="new-password"
                 class="premium-input"
+                :disabled="isUpdatingPassword"
+                :aria-invalid="passwordError ? 'true' : 'false'"
                 @input="passwordError = ''"
               />
-              <p v-if="passwordError" class="input-error">
+              <p v-if="passwordError" class="input-error" role="alert">
                 {{ passwordError }}
               </p>
             </div>
             <div class="modal-actions">
               <button
                 v-if="!sharedState.forcePasswordChange"
+                type="button"
+                :disabled="isUpdatingPassword"
                 @click="sharedState.showPasswordModal = false"
                 class="modal-btn cancel"
               >
                 Cancel
               </button>
-              <button @click="updatePassword" class="modal-btn confirm">
-                Update Password
+              <button type="submit" :disabled="isUpdatingPassword" class="modal-btn confirm">
+                {{ isUpdatingPassword ? "Updating..." : "Update Password" }}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       </Transition>
-    </Teleport>
-    <McpConfigModal v-model="showMcpConfigModal" />
+    </Teleport>    <McpConfigModal v-model="showMcpConfigModal" />
   </div>
 </template>
 
@@ -666,6 +644,7 @@ import { apiFetch, apiStatus } from "../utils/apiFetch";
 import { endServerSession } from "../utils/authRefresh";
 import McpConfigModal from "./McpConfigModal.vue";
 import AppIcon from "./AppIcon.vue";
+import { useModalA11y } from "./ui/useModalA11y.js";
 import { featureNav } from "../features/registry";
 import { visibleNav, isActive as isNavItemActive } from "../features/nav";
 
@@ -684,9 +663,8 @@ const featureBadge = (item) => {
     return null;
   }
 };
-const showUserMenu = ref(false);
 const isMobileMenuOpen = ref(false);
-const isMobileSearchOpen = ref(false);
+const isLoggingOut = ref(false);
 const isSidebarCollapsed = ref(false);
 const defaultSections = { core: true, infra: true, observability: true, admin: false };
 const loadSavedSections = () => {
@@ -717,7 +695,7 @@ const inventoryNotice = computed(() => {
   };
   const status = apiStatus[paths[route.path]];
   if (status?.error) return status.error;
-  if (status?.unavailableNodes.length) return `Inventory incomplete. Unavailable nodes: ${status.unavailableNodes.join(', ')}.`;
+  if (status?.unavailableNodes?.length) return `Inventory incomplete. Unavailable nodes: ${status.unavailableNodes.join(', ')}.`;
   return '';
 });
 const showMcpConfigModal = ref(false);
@@ -730,6 +708,8 @@ const newPassword = ref("");
 const confirmPassword = ref("");
 const currentPassword = ref("");
 const passwordError = ref("");
+const isUpdatingPassword = ref(false);
+const passwordDialogRef = ref(null);
 
 const userInitial = computed(
   () => sharedState.currentUser?.username?.charAt(0).toUpperCase() || "A",
@@ -749,14 +729,15 @@ const getStatColor = (val) => {
   return "var(--accent)";
 };
 
-// toggleDashboardSidebar shows/hides the mobile navigation drawer.
-const toggleDashboardSidebar = () => {
-  isMobileMenuOpen.value = !isMobileMenuOpen.value;
-};
-
 // logout ends the server session (best effort), clears the stored session, and returns to the login page.
 const logout = async () => {
-  await endServerSession();
+  if (isLoggingOut.value) return;
+  isLoggingOut.value = true;
+  try {
+    await endServerSession();
+  } finally {
+    isLoggingOut.value = false;
+  }
   secureStorage.removeItem("token");
   secureStorage.removeItem("refresh_token");
   secureStorage.removeItem("user");
@@ -766,33 +747,34 @@ const logout = async () => {
   router.push("/login");
 };
 
-// openPasswordModal resets the change-password form and shows it (from the
-// user menu — as opposed to the mandatory forced version shown after first login).
-const openPasswordModal = () => {
-  newPassword.value = "";
-  confirmPassword.value = "";
-  currentPassword.value = "";
-  passwordError.value = "";
-  sharedState.showPasswordModal = true;
-  showUserMenu.value = false;
-};
-
+const passwordModalA11y = useModalA11y(() => sharedState.showPasswordModal, passwordDialogRef, {
+  // The first-login password change cannot be dismissed.
+  onClose: () => {
+    if (!sharedState.forcePasswordChange && !isUpdatingPassword.value) sharedState.showPasswordModal = false;
+  },
+});
 // updatePassword submits the change-password form; the current password is
 // only required for a voluntary change, not the mandatory forced one.
 const updatePassword = async () => {
+  if (isUpdatingPassword.value) return;
+  if (!sharedState.forcePasswordChange && !currentPassword.value) {
+    passwordError.value = "Current password is required";
+    return;
+  }
   if (newPassword.value.length < 8) {
     passwordError.value = "Password must be at least 8 characters";
+    return;
+  }
+  if (newPassword.value.length > 128) {
+    passwordError.value = "Password must not exceed 128 characters";
     return;
   }
   if (newPassword.value !== confirmPassword.value) {
     passwordError.value = "Passwords do not match";
     return;
   }
-  if (!sharedState.forcePasswordChange && !currentPassword.value) {
-    passwordError.value = "Current password is required";
-    return;
-  }
 
+  isUpdatingPassword.value = true;
   try {
     const token = secureStorage.getItem("token");
     const formData = new FormData();
@@ -806,33 +788,38 @@ const updatePassword = async () => {
       body: formData,
     });
     if (res.ok) {
+      // The server signs out every session when the password changes.
       secureStorage.removeItem("token");
       secureStorage.removeItem("refresh_token");
       secureStorage.removeItem("user");
       sharedState.currentUser = null;
       sharedState.showPasswordModal = false;
+      sharedState.forcePasswordChange = false;
+      newPassword.value = "";
+      confirmPassword.value = "";
+      currentPassword.value = "";
       showToast("Password updated", "Sign in again with your new password.", "success");
       router.replace("/login");
       return;
-    } else {
-      const data = await res.json();
-      passwordError.value = data.error || "Failed to update password";
     }
-  } catch (err) {
-    passwordError.value = "Connection error";
+    const data = await res.json().catch(() => ({}));
+    passwordError.value = data.error || `Failed to update password (HTTP ${res.status})`;
+  } catch {
+    passwordError.value = "Connection error. Please try again.";
+  } finally {
+    isUpdatingPassword.value = false;
   }
 };
 
-// handleGlobalClick closes the user menu on any click outside it.
-const handleGlobalClick = () => {
-  showUserMenu.value = false;
+// Escape closes the mobile navigation drawer.
+const handleDrawerKeydown = (e) => {
+  if (e.key === "Escape" && isMobileMenuOpen.value) isMobileMenuOpen.value = false;
 };
 
 watch(
   () => route.path,
   () => {
     isMobileMenuOpen.value = false;
-    isMobileSearchOpen.value = false;
   },
 );
 
@@ -845,6 +832,7 @@ const initializeLayoutData = async () => {
   if (sharedState.forcePasswordChange) return;
 
   await fetchSystemStats();
+  if (!layoutMounted || sharedState.forcePasswordChange || !sharedState.currentUser) return;
 
   const closeStatsWs = () => {
     if (statsReconnectTimer) {
@@ -866,7 +854,9 @@ const initializeLayoutData = async () => {
       try {
         const data = JSON.parse(event.data);
         sharedState.systemStats = data;
-      } catch (e) {}
+      } catch {
+        // Ignore malformed frames; the next one replaces the stats.
+      }
     };
 
     statsWs.onclose = () => {
@@ -881,17 +871,20 @@ const initializeLayoutData = async () => {
   if (userInterval) clearInterval(userInterval);
   userInterval = setInterval(async () => {
     const current = await fetchCurrentUser();
-    if (current.status === "forbidden") {
+    if (current.status === "forbidden" && layoutMounted) {
       clearInterval(userInterval);
       router.replace("/login");
     }
-  }, 60000); // Check session every 60 seconds instead of every 2 seconds
+  }, 60000);
 };
 
 onMounted(async () => {
   layoutMounted = true;
-  window.addEventListener("click", handleGlobalClick);
+  window.addEventListener("online", handleOnline);
+  window.addEventListener("offline", handleOffline);
+  window.addEventListener("keydown", handleDrawerKeydown);
   const session = await fetchCurrentUser();
+  if (!layoutMounted) return;
   if (session.status === "forbidden") {
     router.replace("/login");
     return;
@@ -902,9 +895,6 @@ onMounted(async () => {
   if (!sharedState.forcePasswordChange) {
     initializeLayoutData();
   }
-
-  window.addEventListener("online", handleOnline);
-  window.addEventListener("offline", handleOffline);
 });
 
 // handleOnline/handleOffline surface the browser's network status via toast.
@@ -934,6 +924,7 @@ watch(
   () => sharedState.forcePasswordChange,
   (forced) => {
     if (!forced) {
+      if (!sharedState.currentUser) return;
       initializeLayoutData();
     } else {
       if (statsWs) {
@@ -948,7 +939,7 @@ watch(
 
 onUnmounted(() => {
   layoutMounted = false;
-  window.removeEventListener("click", handleGlobalClick);
+  window.removeEventListener("keydown", handleDrawerKeydown);
   window.removeEventListener("online", handleOnline);
   window.removeEventListener("offline", handleOffline);
   if (statsReconnectTimer) {
@@ -1333,12 +1324,6 @@ onUnmounted(() => {
   .layout-body {
     padding: 1rem;
   }
-  .toast-notification {
-    top: 1rem;
-    right: 1rem;
-    left: 1rem;
-    min-width: 0;
-  }
   .p-name {
     font-size: 0.85rem;
   }
@@ -1445,95 +1430,6 @@ img.m-logo-img {
   padding: 0;
 }
 
-/* Premium Toast Notifications */
-.toast-notification {
-  position: fixed;
-  top: 1.25rem;
-  right: 1.25rem;
-  display: flex;
-  align-items: flex-start;
-  gap: 0.85rem;
-  padding: 0.9rem 1.1rem;
-  min-width: 300px;
-  max-width: 400px;
-  background: var(--glass-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: 0 16px 40px var(--shadow);
-  z-index: 9999;
-}
-
-.toast-notification.success {
-  border-left: 4px solid var(--success);
-}
-
-.toast-notification.error {
-  border-left: 4px solid var(--error);
-}
-
-.toast-icon {
-  margin-top: 0.1rem;
-  flex-shrink: 0;
-}
-
-.toast-notification.success .toast-icon {
-  color: var(--success);
-}
-.toast-notification.error .toast-icon {
-  color: var(--error);
-}
-
-.toast-content {
-  flex: 1;
-  min-width: 0;
-}
-
-.toast-content h4 {
-  margin: 0;
-  font-size: 0.9rem;
-  font-weight: 700;
-  color: var(--text-main);
-}
-
-.toast-content p {
-  margin: 0.25rem 0 0;
-  font-size: 0.85rem;
-  font-weight: 500;
-  color: var(--text-mute);
-  line-height: 1.5;
-}
-
-.toast-close {
-  padding: 0.25rem;
-  background: transparent;
-  border: none;
-  color: var(--text-mute);
-  cursor: pointer;
-  transition: all 0.2s;
-  opacity: 0.6;
-}
-
-.toast-close:hover {
-  opacity: 1;
-  color: var(--text-main);
-  transform: scale(1.05);
-}
-
-/* Toast Transitions */
-.slide-up-enter-active,
-.slide-up-leave-active {
-  transition: all 0.4s cubic-bezier(0.23, 1, 0.32, 1);
-}
-.slide-up-enter-from {
-  opacity: 0;
-  transform: translateY(-20px) translateX(20px) scale(0.9);
-}
-.slide-up-leave-to {
-  opacity: 0;
-  transform: translateY(-20px) scale(0.9);
-}
 .system-stats-global {
   display: flex;
   gap: 1.5rem;

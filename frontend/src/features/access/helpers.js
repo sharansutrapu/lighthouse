@@ -311,6 +311,18 @@ export function allowedCounts(capabilities) {
   return { allowed, denied: list.length - allowed, total: list.length };
 }
 
+// normalizeExplanation fills the lists the server sends as null when they are
+// empty (an account with no warnings gets `"warnings": null`), so the page
+// never has to guard each one.
+export function normalizeExplanation(data) {
+  return {
+    ...data,
+    warnings: data?.warnings || [],
+    patterns: data?.patterns || [],
+    capabilities: data?.capabilities || [],
+  };
+}
+
 // explainHeadline is the one-line answer above the reason trees.
 export function explainHeadline(explanation) {
   if (!explanation?.user || !explanation?.container) return '';

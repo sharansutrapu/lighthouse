@@ -76,6 +76,20 @@ test('parseAsciicast parses v2 header, output, resize events, and skips corrupt 
   assert.equal(formatReplayTime(65.4), '01:05.4');
 });
 
+test('parseAsciicast caps terminal sizes from a hostile recording', () => {
+  const parsed = parseAsciicast(
+    [
+      JSON.stringify({ version: 2, width: 9999999, height: 2.7 }),
+      JSON.stringify([0.5, 'r', '99999x99999']),
+      JSON.stringify([1, 'r', '0x5']),
+      JSON.stringify([1.5, 'r', '90x30']),
+    ].join('\n'),
+  );
+  assert.equal(parsed.header.width, 1000);
+  assert.equal(parsed.header.height, 2);
+  assert.deepEqual(parsed.events.map((e) => [e.cols, e.rows]), [[null, null], [null, null], [90, 30]]);
+});
+
 test('summarizeAccessDiff counts added, removed, and changed users', () => {
   assert.deepEqual(summarizeAccessDiff(null), { added: 0, removed: 0, changed: 0, totalChanges: 0 });
   assert.deepEqual(

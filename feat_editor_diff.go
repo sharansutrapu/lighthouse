@@ -30,7 +30,7 @@ const (
 	riskMedium = "medium"
 	riskHigh   = "high"
 
-	secretDisplay = "••••••••"
+	secretDisplay = "••••••••" // #nosec G101 -- display placeholder, not a credential
 )
 
 // Sections group changes the way the editor groups its form.
@@ -611,6 +611,13 @@ var dockerDefaultCaps = map[string]bool{
 	"NET_BIND_SERVICE": true, "SYS_CHROOT": true, "KILL": true, "AUDIT_WRITE": true,
 }
 
+// sensitiveHostDirs are host directories whose contents (or any path below
+// them) give control of the host: system configuration and credentials, kernel
+// interfaces, device nodes and the Docker data directory.
+var sensitiveHostDirs = []string{
+	"/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/var/lib/docker",
+}
+
 // sensitiveBindReason explains why mounting the host path is dangerous, or
 // returns "". The Docker socket gives control of the host, and so does any
 // directory that contains it.
@@ -621,6 +628,11 @@ func sensitiveBindReason(source string) string {
 		return "it exposes the whole host filesystem"
 	case strings.HasSuffix(p, "/docker.sock"), p == "/var/run", p == "/run", p == "/var":
 		return "it exposes the Docker socket, which gives full control of the host"
+	}
+	for _, dir := range sensitiveHostDirs {
+		if p == dir || strings.HasPrefix(p, dir+"/") {
+			return "it exposes " + dir + ", which can be used to take control of the host"
+		}
 	}
 	return ""
 }
@@ -636,8 +648,11 @@ func dangerousSettings(s ContainerSpec) []dangerousSetting {
 		}
 	}
 	for field, mode := range map[string]string{"network_mode": s.NetworkMode, "pid_mode": s.PidMode, "ipc_mode": s.IpcMode} {
-		if mode == "host" {
+		switch {
+		case mode == "host":
 			out = append(out, dangerousSetting{field + ":host", field, fmt.Sprintf("%s=host shares the host's namespace with the container", field)})
+		case isSharedNamespace(mode):
+			out = append(out, dangerousSetting{field + ":" + mode, field, fmt.Sprintf("%s=%s shares another container's namespace, which the account may not be allowed to reach", field, truncate(mode, 80))})
 		}
 	}
 	for _, m := range s.Mounts {

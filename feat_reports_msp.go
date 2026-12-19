@@ -8,8 +8,9 @@ import (
 
 	"lighthouse/db"
 
-	"github.com/moby/moby/client"
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
+	"gorm.io/gorm"
 )
 
 // Tenant represents an organizational grouping for Scoped MSP Mode.
@@ -50,10 +51,12 @@ func init() {
 func handleGETMspSummary() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
-		var tenants []Tenant
-		_ = db.GormDB.Order("name ASC").Find(&tenants).Error
+		tenants := []Tenant{}
+		if err := db.GormDB.Order("name ASC").Find(&tenants).Error; err != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to list tenants")
+		}
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"isolation":    "organizational_only",
 			"note":         "Tenants provide organizational grouping and reporting only within this LightHouse instance.",
@@ -66,10 +69,12 @@ func handleGETMspSummary() echo.HandlerFunc {
 func handleGETMspTenants() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
-		var tenants []Tenant
-		_ = db.GormDB.Order("name ASC").Find(&tenants).Error
+		tenants := []Tenant{}
+		if err := db.GormDB.Order("name ASC").Find(&tenants).Error; err != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to list tenants")
+		}
 		return c.JSON(http.StatusOK, map[string]interface{}{"tenants": tenants})
 	}
 }
@@ -78,21 +83,23 @@ func handlePOSTMspTenant() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		var req Tenant
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request"})
 		}
 		req.Slug = strings.TrimSpace(strings.ToLower(req.Slug))
-		if !isValidCatalogSlug(req.Slug) || strings.TrimSpace(req.Name) == "" {
+		req.Name = strings.TrimSpace(req.Name)
+		if !isValidCatalogSlug(req.Slug) || req.Name == "" || len(req.Name) > 128 || len(req.Description) > 512 {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Valid slug and name are required"})
 		}
 		req.ID = 0
+		req.CreatedAt = time.Time{}
 		if err := db.GormDB.Create(&req).Error; err != nil {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "Tenant slug already exists"})
 		}
-		logAuditCtx(c, admin.ID, admin.Username, "MSP_TENANT_SAVE", req.Slug, "success", "Created tenant "+req.Name)
+		logAuditCtx(c, admin.ID, admin.Username, "MSP_TENANT_SAVE", req.Slug, "Success", "Created tenant "+req.Name)
 		return c.JSON(http.StatusCreated, req)
 	}
 }
@@ -101,16 +108,31 @@ func handleDELETEMspTenant() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid tenant id"})
 		}
-		_ = db.GormDB.Where("tenant_id = ?", id).Delete(&TenantNode{}).Error
-		_ = db.GormDB.Where("tenant_id = ?", id).Delete(&TenantMember{}).Error
-		_ = db.GormDB.Delete(&Tenant{}, id).Error
-		logAuditCtx(c, admin.ID, admin.Username, "MSP_TENANT_DELETE", fmt.Sprintf("%d", id), "success", "Deleted tenant")
+		var deleted int64
+		err := db.GormDB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("tenant_id = ?", id).Delete(&TenantNode{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("tenant_id = ?", id).Delete(&TenantMember{}).Error; err != nil {
+				return err
+			}
+			res := tx.Delete(&Tenant{}, id)
+			deleted = res.RowsAffected
+			return res.Error
+		})
+		if err != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to delete tenant")
+		}
+		if deleted == 0 {
+			return jsonError(c, http.StatusNotFound, "Tenant not found")
+		}
+		logAuditCtx(c, admin.ID, admin.Username, "MSP_TENANT_DELETE", fmt.Sprintf("%d", id), "Success", "Deleted tenant")
 		return c.JSON(http.StatusOK, map[string]uint{"deleted": id})
 	}
 }
@@ -118,7 +140,7 @@ func handleDELETEMspTenant() echo.HandlerFunc {
 func handleGETMspTenantReport(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {

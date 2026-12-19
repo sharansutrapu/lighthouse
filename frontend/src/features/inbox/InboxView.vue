@@ -77,10 +77,11 @@
           </span>
           <h2>{{ checksHealthy ? 'All clear' : 'Nothing is open right now' }}</h2>
           <p v-if="checksHealthy">Nothing needs your attention. LightHouse keeps checking in the background and will list anything that does.</p>
-          <p v-else>
+          <p v-else-if="failingChecks.length">
             Nothing is listed, but {{ plural(failingChecks.length, 'check') }} could not run on the last try
             ({{ failingChecks.map((d) => d.name).join(', ') }}), so this is not a guarantee.
           </p>
+          <p v-else>Nothing is listed, but the checks have not run yet, so this is not a guarantee. Check back in a moment.</p>
           <ul v-if="detectors.length" class="inbox-checks" aria-label="Checks and when they last ran">
             <li
               v-for="d in detectors"
@@ -147,7 +148,7 @@
 // The Attention Inbox page: what needs a person right now, grouped by severity.
 // Acknowledge, snooze and resolve go to the inbox API; operation actions open a
 // dialog that previews them with a dry run before anything changes.
-import { ref, reactive, computed, watch, onMounted } from 'vue';
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { api } from '../_shared/api.js';
 import { plural, timeAgo } from '../_shared/format.js';
 import { showToast, sharedState } from '../../utils/sharedState';
@@ -188,7 +189,7 @@ const detectors = computed(() => inboxState.summary?.detectors || []);
 const failingChecks = computed(() => detectors.value.filter((d) => d.last_error));
 const checksHealthy = computed(() => failingChecks.value.length === 0 && detectors.value.some((d) => d.last_run));
 
-const updatedText = computed(() => (loadedAt.value ? `Updated ${timeAgo(loadedAt.value)}` : ''));
+const updatedText = computed(() => (loadedAt.value ? `Updated ${timeAgo(new Date(loadedAt.value))}` : ''));
 
 const load = async ({ silent = false } = {}) => {
   const token = ++loadToken;
@@ -213,11 +214,15 @@ const reload = async () => {
 const loadMore = async () => {
   const last = items.value[items.value.length - 1];
   if (!last || loadingMore.value) return;
+  const token = loadToken;
   loadingMore.value = true;
   const res = await api(listPath(tab.value, last.id));
   loadingMore.value = false;
+  // The tab changed or the list was reloaded while this page was on its way.
+  if (token !== loadToken) return;
   if (res.ok && Array.isArray(res.data)) {
-    items.value = [...items.value, ...res.data];
+    const known = new Set(items.value.map((i) => i.id));
+    items.value = [...items.value, ...res.data.filter((i) => !known.has(i.id))];
     hasMore.value = res.data.length >= PAGE_SIZE;
   } else {
     showToast('Could not load more', res.error || 'Try again in a moment.', 'error');
@@ -295,6 +300,10 @@ watch(
 
 onMounted(async () => {
   await Promise.all([load(), inboxState.loaded ? Promise.resolve() : refreshSummary()]);
+});
+
+onBeforeUnmount(() => {
+  loadToken += 1;
 });
 </script>
 

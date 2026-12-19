@@ -8,9 +8,9 @@ import (
 	"lighthouse/db"
 )
 
-// mfaEnrolmentPaths are the only endpoints an administrator who still has to
-// enrol in MFA may use: enough to read their profile, enrol, change the
-// password and sign out.
+// mfaEnrolmentPath reports whether path is one of the only endpoints an
+// administrator who still has to enrol in MFA may use: enough to read their
+// profile, enrol, change the password and sign out.
 func mfaEnrolmentPath(path string) bool {
 	switch path {
 	case "/api/user/me", "/api/user/change-password", "/api/user/logout":

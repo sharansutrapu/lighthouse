@@ -198,8 +198,6 @@ func newExplainFacts(ctx context.Context, cli *client.Client, user db.User, targ
 	return f
 }
 
-func (f *explainFacts) isAdmin() bool { return f.user.IsAdmin }
-
 func (f *explainFacts) teamName() string {
 	if f.user.Team != nil {
 		return f.user.Team.Name
@@ -246,7 +244,7 @@ func (f *explainFacts) explain() map[string]interface{} {
 
 // warnings are account-level findings worth an administrator's attention.
 func (f *explainFacts) warnings() []string {
-	var w []string
+	w := []string{}
 	u := f.user
 	if u.Team != nil && !u.IsRestrictedAccess {
 		w = append(w, fmt.Sprintf("%s is a member of team %q, which makes the account restricted to the visibility patterns even though its own \"restricted access\" setting is off.", u.Username, u.Team.Name))
@@ -260,7 +258,7 @@ func (f *explainFacts) warnings() []string {
 		}
 	}
 	if !u.IsAdmin && f.platform && f.matched != nil {
-		w = append(w, "A visibility pattern matches the LightHouse platform container: this account can view its details and logs (but not operate it).")
+		w = append(w, "A visibility pattern matches the LightHouse platform container: this account can view its details (but not read its logs or operate it).")
 	}
 	if !u.IsAdmin && !f.unrestricted && len(f.patterns) == 1 && f.patterns[0].Source == patternSourceDefault {
 		w = append(w, "No visibility patterns are configured, so this restricted account sees no containers.")

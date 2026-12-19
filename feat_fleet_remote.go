@@ -125,6 +125,7 @@ func remoteLogsPage(c echo.Context, _ *UserClaims, target cluster.SpokeContainer
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid 'until' timestamp format"})
 	}
 	tail, _ := strconv.Atoi(c.QueryParam("tail"))
+	tail = min(max(tail, 0), logsMaxPageLimit)
 	raw, err := remoteCall(c, target.NodeID, "container_logs", map[string]interface{}{
 		"container_id": target.ID, "mode": "page", "until": until, "tail": tail,
 	}, 30*time.Second)
@@ -195,8 +196,9 @@ func remoteLogsDownload(c echo.Context, claims *UserClaims, target cluster.Spoke
 		body = append([]byte("# LightHouse: older log output was omitted; this file holds only the most recent part.\n"), body...)
 	}
 	logAudit(claims.ID, claims.Username, "DOWNLOAD_LOGS", target.ID, "Success", detail)
-	c.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename=\""+target.ID+"_full.log\"")
-	return c.Blob(http.StatusOK, "text/plain", body)
+	c.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename=\""+logsFilenameUnsafeRe.ReplaceAllString(target.ID, "_")+"_full.log\"")
+	c.Response().Header().Set("X-Content-Type-Options", "nosniff")
+	return c.Blob(http.StatusOK, "text/plain; charset=utf-8", body)
 }
 
 func remoteStatsNow(c echo.Context, _ *UserClaims, target cluster.SpokeContainer) error {

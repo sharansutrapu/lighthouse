@@ -306,6 +306,7 @@ func TestOperationStackLifecycle_Authorization(t *testing.T) {
 		{"unknown stack", userActor(mcpAdmin), "stack.deploy", "nope", RunDenied},
 		{"empty compose is blocked", userActor(mcpAdmin), "stack.deploy", "empty", RunBlocked},
 		{"stack addressed by id", userActor(mcpAdmin), "stack.stop", "1", RunDryRun},
+		{"stop is limited to visible stacks", userActor(mcpDeployer), "stack.stop", "s1", RunDenied},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -317,6 +318,25 @@ func TestOperationStackLifecycle_Authorization(t *testing.T) {
 			assert.Equal(t, tc.want, report.Run.Status)
 		})
 	}
+}
+
+// The REST deploy endpoint refuses everyone, admins included, while
+// ALLOW_START is off, so the operation must not be a way around it.
+func TestOperationStackDeploy_AdminsObeyTheStartToggle(t *testing.T) {
+	opsTestEnv(t)
+	require.NoError(t, db.GormDB.Create(&db.Stack{Name: "s1", ComposeContent: "services: {}"}).Error)
+	_, cli := newOpsDocker(t)
+	CanStart = false
+
+	report, err := RunOperation(context.Background(), cli, userActor(mcpAdmin), "stack.deploy", map[string]string{"stack": "s1"}, RunOptions{DryRun: true})
+	require.NoError(t, err)
+	assert.Equal(t, RunDenied, report.Run.Status)
+
+	op, _ := GetOperation("stack.deploy")
+	assert.False(t, op.Allowed(&UserClaims{ID: mcpAdmin, IsAdmin: true}))
+	stop, _ := GetOperation("stack.stop")
+	CanStop = false
+	assert.True(t, stop.Allowed(&UserClaims{ID: mcpAdmin, IsAdmin: true}), "admins still bypass the other toggles")
 }
 
 // ── REST ──────────────────────────────────────────────────────────────────────

@@ -161,13 +161,6 @@ func (d *safetyDocker) findContainer(key string) (int, map[string]interface{}) {
 	return -1, nil
 }
 
-func fieldString(m map[string]interface{}, key string) string {
-	if v, ok := m[key].(string); ok {
-		return v
-	}
-	return ""
-}
-
 func (d *safetyDocker) handle(req *http.Request) (*http.Response, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

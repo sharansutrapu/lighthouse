@@ -12,5 +12,6 @@ export function groupToolsByScope(tools = []) {
     if (!grouped[t.scope]) grouped[t.scope] = []
     grouped[t.scope].push(t)
   }
+  for (const list of Object.values(grouped)) list.sort((a, b) => (a.name || '').localeCompare(b.name || ''))
   return grouped
 }

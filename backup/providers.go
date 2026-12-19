@@ -2,10 +2,13 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"strings"
 
 	"cloud.google.com/go/storage"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -29,13 +32,14 @@ type S3Provider struct {
 // NewS3Provider creates an S3-compatible provider (works with AWS S3, MinIO,
 // and other S3-API-compatible object stores) from an endpoint/credentials.
 func NewS3Provider(endpoint, accessKey, secretKey, region string) (*S3Provider, error) {
-	// If endpoint has https://, we must pass secure=true, else false
+	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	secure := true
-	if len(endpoint) > 7 && endpoint[:7] == "http://" {
+	switch lower := strings.ToLower(endpoint); {
+	case strings.HasPrefix(lower, "http://"):
 		secure = false
-		endpoint = endpoint[7:]
-	} else if len(endpoint) > 8 && endpoint[:8] == "https://" {
-		endpoint = endpoint[8:]
+		endpoint = endpoint[len("http://"):]
+	case strings.HasPrefix(lower, "https://"):
+		endpoint = endpoint[len("https://"):]
 	}
 
 	client, err := minio.New(endpoint, &minio.Options{
@@ -95,14 +99,23 @@ type GCSProvider struct {
 }
 
 // NewGCSProvider creates a Google Cloud Storage provider, authenticating
-// with the given service-account JSON key (or no auth, for tests against a
-// local GCS emulator).
+// with the given service-account JSON key. Only service-account keys are
+// accepted: other credential types (external_account, authorized_user) can make
+// the client fetch arbitrary URLs or read local files.
 func NewGCSProvider(ctx context.Context, jsonKey string) (*GCSProvider, error) {
-	var opts []option.ClientOption
-	if os.Getenv("TEST_MOCK_GCS") == "1" {
-		opts = append(opts, option.WithoutAuthentication())
+	opts := []option.ClientOption{option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(jsonKey))}
+	if gcsTestOptions != nil {
+		opts = gcsTestOptions()
 	} else {
-		opts = append(opts, option.WithCredentialsJSON([]byte(jsonKey)))
+		var key struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(jsonKey), &key); err != nil {
+			return nil, errors.New("the GCS credentials are not valid JSON")
+		}
+		if key.Type != "service_account" {
+			return nil, errors.New("the GCS credentials must be a service-account key (\"type\": \"service_account\")")
+		}
 	}
 	client, err := storage.NewClient(ctx, opts...)
 	if err != nil {
@@ -111,21 +124,26 @@ func NewGCSProvider(ctx context.Context, jsonKey string) (*GCSProvider, error) {
 	return &GCSProvider{client: client}, nil
 }
 
-// Upload streams filePath's contents into bucket as objectName on GCS.
+// gcsTestOptions replaces the client options in tests (an emulator, no auth).
+var gcsTestOptions func() []option.ClientOption
+
+// Upload streams filePath's contents into bucket as objectName on GCS. The
+// object only appears once every byte was sent: a failed copy cancels the
+// write instead of committing a truncated object.
 func (g *GCSProvider) Upload(ctx context.Context, bucket, objectName, filePath string) error {
-	if os.Getenv("TEST_UPLOAD_SKIP") == "1" {
-		return nil
-	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	wc := g.client.Bucket(bucket).Object(objectName).NewWriter(ctx)
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wc := g.client.Bucket(bucket).Object(objectName).NewWriter(wctx)
 	wc.ContentType = "application/gzip"
 	if _, err := io.Copy(wc, f); err != nil {
-		wc.Close()
+		cancel()
+		_ = wc.Close()
 		return err
 	}
 	return wc.Close()
@@ -170,16 +188,25 @@ type AzureProvider struct {
 	client *azblob.Client
 }
 
+var azureAccountRe = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+
 // NewAzureProvider creates an Azure Blob Storage provider authenticated with
 // a storage account name/key pair.
 func NewAzureProvider(accountName, accountKey string) (*AzureProvider, error) {
+	accountName = strings.TrimSpace(accountName)
+	if !azureAccountRe.MatchString(accountName) {
+		return nil, errors.New("the Azure storage account name must be 3-24 lowercase letters or digits")
+	}
 	cred, err := azblob.NewSharedKeyCredential(accountName, accountKey)
 	if err != nil {
 		return nil, err
 	}
 
 	serviceURL := fmt.Sprintf("https://%s.blob.core.windows.net/", accountName)
-	client, _ := azblob.NewClientWithSharedKeyCredential(serviceURL, cred, nil)
+	client, err := azblob.NewClientWithSharedKeyCredential(serviceURL, cred, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	return &AzureProvider{client: client}, nil
 }

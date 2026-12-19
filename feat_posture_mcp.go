@@ -28,7 +28,7 @@ func registerPostureMCP(s *server.MCPServer, _ *client.Client) {
 		mcp.WithString("severity", mcp.Description("critical, high, medium, low or info.")),
 		mcp.WithString("category", mcp.Description("container, image or host.")),
 		mcp.WithString("subject", mcp.Description("Exact container name, image reference or host subject.")),
-		mcp.WithNumber("limit", mcp.Description("Maximum findings to return (default 200, at most 100 for agents).")),
+		mcp.WithNumber("limit", mcp.Description("Maximum findings to return (default and maximum 100 for agents).")),
 	), mcpPostureFindingsHandler())
 
 	s.AddTool(mcp.NewTool("list_detections",

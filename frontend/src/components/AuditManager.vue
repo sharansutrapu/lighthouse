@@ -76,6 +76,7 @@
           type="text"
           v-model="filters.q"
           placeholder="Search user, action, resource, or message..."
+          aria-label="Search audit log"
           @keyup.enter="applyFilters"
         />
       </div>
@@ -100,7 +101,7 @@
           @keyup.enter="applyFilters"
         />
 
-        <button @click="showDateModal = true" class="page-btn" type="button">
+        <button @click="openDateModal" class="page-btn" type="button">
           <svg
             viewBox="0 0 24 24"
             width="14"
@@ -140,7 +141,12 @@
       </div>
     </div>
 
-    <div class="premium-table-container" :class="{ embedded }">
+    <div v-if="logsError" class="audit-error" role="alert">
+      <span>{{ logsError }}</span>
+      <button type="button" class="btn-secondary" @click="applyFilters">Retry</button>
+    </div>
+
+    <div class="premium-table-container" :class="{ embedded }" :aria-busy="loadingLogs ? 'true' : 'false'">
       <table class="premium-table audit-table">
         <thead>
           <tr>
@@ -218,12 +224,15 @@
                       <line x1="16" y1="17" x2="8" y2="17"></line>
                     </svg>
                   </div>
+                  <p v-if="loadingLogs" class="empty-text" role="status">Loading audit logs...</p>
+                  <template v-else>
                   <h4 class="empty-title">No Audit Logs Found</h4>
                   <p class="empty-text">
                     We couldn't find any activity matching your current filters.
                   </p>
+                  </template>
                   <button
-                    v-if="hasFilters"
+                    v-if="hasFilters && !loadingLogs"
                     @click="resetFilters"
                     class="btn-secondary mini mt-4"
                     type="button"
@@ -252,8 +261,8 @@
     <!-- DATE RANGE MODAL -->
     <Teleport to="body">
       <Transition name="modal-bounce">
-        <div v-if="showDateModal" class="modal-overlay">
-          <div class="modal-card wide-modal glass shadow-2xl" role="dialog" aria-modal="true">
+        <div v-if="showDateModal" class="modal-overlay" role="presentation" @keydown="dateModalA11y.onKeydown">
+          <div ref="dateDialogRef" class="modal-card wide-modal glass shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="audit-date-title" tabindex="-1">
             <div class="modal-card-header">
               <div class="header-content">
                 <div class="header-icon">
@@ -264,27 +273,27 @@
                   </svg>
                 </div>
                 <div>
-                  <h3 class="modal-title">Time Filter</h3>
+                  <h3 id="audit-date-title" class="modal-title">Time Filter</h3>
                   <p class="modal-subtitle">Narrow down logs by a specific window</p>
                 </div>
               </div>
-              <button class="close-btn" @click="showDateModal = false" aria-label="Close">×</button>
+              <button type="button" class="close-btn" @click="closeDateModal" aria-label="Close">×</button>
             </div>
 
             <div class="modal-card-body">
               <div class="form-grid dual">
                 <div class="input-group">
-                  <label class="label-caps">From</label>
-                  <input type="datetime-local" v-model="dateRange.from" class="premium-input" />
+                  <label class="label-caps" for="audit-from">From</label>
+                  <input id="audit-from" type="datetime-local" v-model="dateRange.from" class="premium-input" @input="dateError = ''" />
                 </div>
                 <div class="input-group">
-                  <label class="label-caps">To</label>
-                  <input type="datetime-local" v-model="dateRange.to" class="premium-input" />
+                  <label class="label-caps" for="audit-to">To</label>
+                  <input id="audit-to" type="datetime-local" v-model="dateRange.to" class="premium-input" @input="dateError = ''" />
                 </div>
               </div>
 
               <div class="perm-section">
-                <label class="label-caps mb-3">Quick Presets</label>
+                <span class="label-caps mb-3">Quick Presets</span>
                 <div class="preset-grid">
                   <button @click="setPreset('today')" class="preset-tag" type="button">Today</button>
                   <button @click="setPreset('yesterday')" class="preset-tag" type="button">Yesterday</button>
@@ -295,7 +304,9 @@
             </div>
 
             <div class="modal-card-footer">
-              <button @click="showDateModal = false" class="btn-secondary" type="button">Cancel</button>
+              <p v-if="dateError" class="form-error" role="alert">{{ dateError }}</p>
+              <button @click="clearDateRange" class="btn-secondary" type="button">Clear</button>
+              <button @click="closeDateModal" class="btn-secondary" type="button">Cancel</button>
               <button @click="applyDateRange" class="btn-primary" type="button">Apply Window</button>
             </div>
           </div>
@@ -306,30 +317,36 @@
     <!-- AUDIT & SHELL RECORDING SETTINGS MODAL -->
     <Teleport to="body">
       <Transition name="modal-bounce">
-        <div v-if="showSettingsModal" class="modal-overlay">
-          <div class="modal-card wide-modal glass shadow-2xl" role="dialog" aria-modal="true">
+        <div v-if="showSettingsModal" class="modal-overlay" role="presentation" @keydown="settingsModalA11y.onKeydown">
+          <form ref="settingsDialogRef" class="modal-card wide-modal glass shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="audit-settings-title" tabindex="-1" novalidate @submit.prevent="saveAuditSettings">
             <div class="modal-card-header">
               <div>
-                <h3 class="modal-title">Audit &amp; Shell Recording Settings</h3>
+                <h3 id="audit-settings-title" class="modal-title">Audit &amp; Shell Recording Settings</h3>
                 <p class="modal-subtitle">Retention, forwarding, and shell recording controls</p>
               </div>
-              <button class="close-btn" @click="showSettingsModal = false" aria-label="Close">×</button>
+              <button type="button" class="close-btn" @click="closeSettingsModal" aria-label="Close">×</button>
             </div>
 
             <div class="modal-card-body settings-modal-body">
-              <div class="input-group">
-                <label class="label-caps">Audit Retention (days, 0 = keep forever)</label>
-                <input type="number" min="0" max="36500" v-model.number="auditSettings.retention_days" class="premium-input" />
+              <p v-if="settingsLoading" class="hint-line" role="status">Loading current settings...</p>
+              <div v-if="settingsError" class="audit-error" role="alert">
+                <span>{{ settingsError }}</span>
+                <button v-if="!settingsLoaded" type="button" class="btn-secondary" @click="loadAuditSettings">Retry</button>
               </div>
 
               <div class="input-group">
-                <label class="label-caps">Shell Recording Retention (days, 0 = keep forever)</label>
-                <input type="number" min="0" max="36500" v-model.number="auditSettings.shell_retention_days" class="premium-input" />
+                <label class="label-caps" for="audit-retention">Audit Retention (days, 0 = keep forever)</label>
+                <input id="audit-retention" type="number" min="0" max="36500" step="1" v-model.number="auditSettings.retention_days" class="premium-input" :disabled="!settingsLoaded" />
+              </div>
+
+              <div class="input-group">
+                <label class="label-caps" for="audit-shell-retention">Shell Recording Retention (days, 0 = keep forever)</label>
+                <input id="audit-shell-retention" type="number" min="0" max="36500" step="1" v-model.number="auditSettings.shell_retention_days" class="premium-input" :disabled="!settingsLoaded" />
               </div>
 
               <div class="input-group">
                 <label class="checkbox-row">
-                  <input type="checkbox" v-model="auditSettings.shell_record_input" />
+                  <input type="checkbox" v-model="auditSettings.shell_record_input" :disabled="!settingsLoaded" />
                   <span>Record interactive shell input (keystrokes)</span>
                 </label>
                 <p v-if="auditSettings.shell_record_input" class="input-warning">
@@ -338,17 +355,20 @@
               </div>
 
               <div class="input-group">
-                <label class="label-caps">Syslog Target (optional, e.g. udp://logs.example.com:514)</label>
-                <input type="text" v-model="auditSettings.syslog_addr" class="premium-input" placeholder="udp://host:514 or tcp://host:6514" />
+                <label class="label-caps" for="audit-syslog">Syslog Target (optional, e.g. udp://logs.example.com:514)</label>
+                <input id="audit-syslog" type="text" v-model="auditSettings.syslog_addr" class="premium-input" placeholder="udp://host:514 or tcp://host:6514" autocomplete="off" :disabled="!settingsLoaded" />
               </div>
 
               <div class="input-group">
-                <label class="label-caps">
+                <label class="label-caps" for="audit-webhook">
                   Audit Webhook URL
                   <span v-if="auditSettings.has_webhook_url" class="configured-pill">Configured</span>
                 </label>
                 <input
+                  id="audit-webhook"
                   type="url"
+                  autocomplete="off"
+                  :disabled="!settingsLoaded || auditSettings.clear_webhook_url"
                   v-model="auditSettings.webhook_url"
                   class="premium-input"
                   :placeholder="auditSettings.has_webhook_url ? 'Leave blank to keep existing URL' : 'https://siem.example.com/audit'"
@@ -361,12 +381,12 @@
             </div>
 
             <div class="modal-card-footer">
-              <button @click="showSettingsModal = false" class="btn-secondary" type="button">Cancel</button>
-              <button @click="saveAuditSettings" class="btn-primary" type="button" :disabled="savingSettings">
+              <button @click="closeSettingsModal" class="btn-secondary" type="button" :disabled="savingSettings">Cancel</button>
+              <button class="btn-primary" type="submit" :disabled="savingSettings || !settingsLoaded">
                 {{ savingSettings ? 'Saving...' : 'Save Settings' }}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       </Transition>
     </Teleport>
@@ -374,9 +394,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
 import { showToast } from "../utils/sharedState";
 import { apiFetch, getAPIError } from "../utils/apiFetch";
+import { useModalA11y } from "./ui/useModalA11y.js";
+import { presetRange, localInputToISO, validateRange } from "./ui/dateRange.js";
 import {
   AUDIT_CATEGORIES,
   AUDIT_ACTOR_TYPES,
@@ -385,11 +407,17 @@ import {
   buildAuditQueryParams,
 } from "../features/audit/auditHelpers.js";
 
-const props = defineProps({
+// The parent still passes the session token; requests authenticate through
+// apiFetch, which always uses the freshest one.
+defineProps({
   token: String,
   embedded: { type: Boolean, default: false },
 });
 const emit = defineEmits(["update-count"]);
+
+let unmounted = false;
+let logsSequence = 0;
+let verifySequence = 0;
 
 const auditLogs = ref([]);
 const loadingLogs = ref(false);
@@ -400,11 +428,18 @@ const chainResult = ref(null);
 const nextCursor = ref(0);
 const hasMore = ref(false);
 
+const logsError = ref("");
 const showDateModal = ref(false);
 const dateRange = ref({ from: "", to: "" });
+const dateError = ref("");
+const dateDialogRef = ref(null);
+const settingsDialogRef = ref(null);
 
 const showSettingsModal = ref(false);
 const savingSettings = ref(false);
+const settingsLoading = ref(false);
+const settingsLoaded = ref(false);
+const settingsError = ref("");
 const auditSettings = reactive({
   retention_days: 400,
   shell_retention_days: 30,
@@ -470,8 +505,8 @@ function currentFilterPayload(cursor = 0) {
   let from = "";
   let to = "";
   if (dateRange.value.from && dateRange.value.to) {
-    from = dateRange.value.from.replace("T", " ") + ":00";
-    to = dateRange.value.to.replace("T", " ") + ":59";
+    from = localInputToISO(dateRange.value.from);
+    to = localInputToISO(dateRange.value.to, true);
   }
   return {
     paginated: true,
@@ -487,22 +522,28 @@ function currentFilterPayload(cursor = 0) {
   };
 }
 
+// fetchAuditLogs loads the first page (or appends the next one). A newer call
+// supersedes an older one still in flight, so a slow answer for outdated
+// filters never overwrites the table.
 const fetchAuditLogs = async (append = false) => {
+  const seq = ++logsSequence;
   if (append) {
     loadingMore.value = true;
   } else {
     loadingLogs.value = true;
+    loadingMore.value = false;
   }
+  logsError.value = "";
   try {
     const qs = buildAuditQueryParams(currentFilterPayload(append ? nextCursor.value : 0)).toString();
-    const res = await apiFetch(`/api/admin/audit?${qs}`, {
-      headers: props.token ? { Authorization: `Bearer ${props.token}` } : {},
-    });
+    const res = await apiFetch(`/api/admin/audit?${qs}`);
+    if (seq !== logsSequence || unmounted) return;
     if (!res.ok) {
-      showToast("Error", await getAPIError(res, "Failed to load audit logs"), "error");
+      logsError.value = await getAPIError(res, "Failed to load audit logs");
       return;
     }
     const payload = await res.json();
+    if (seq !== logsSequence || unmounted) return;
     const items = Array.isArray(payload) ? payload : payload.items || [];
     if (append) {
       auditLogs.value = [...auditLogs.value, ...items];
@@ -512,15 +553,15 @@ const fetchAuditLogs = async (append = false) => {
     hasMore.value = !Array.isArray(payload) && Boolean(payload.has_more);
     nextCursor.value = !Array.isArray(payload) ? Number(payload.next_cursor || 0) : 0;
     emit("update-count", auditLogs.value.length);
-  } catch (err) {
-    console.error(err);
-    showToast("Error", "Failed to load audit logs.", "error");
+  } catch {
+    if (seq === logsSequence && !unmounted) logsError.value = "Could not reach the server to load audit logs.";
   } finally {
-    loadingLogs.value = false;
-    loadingMore.value = false;
+    if (seq === logsSequence) {
+      loadingLogs.value = false;
+      loadingMore.value = false;
+    }
   }
 };
-
 const applyFilters = () => {
   nextCursor.value = 0;
   fetchAuditLogs(false);
@@ -537,24 +578,25 @@ const loadMore = () => {
 };
 
 const verifyChain = async () => {
+  const seq = ++verifySequence;
   verifyingChain.value = true;
   try {
-    const res = await apiFetch("/api/admin/audit/verify", {
-      headers: props.token ? { Authorization: `Bearer ${props.token}` } : {},
-    });
+    const res = await apiFetch("/api/admin/audit/verify");
+    if (seq !== verifySequence || unmounted) return;
     if (res.ok) {
       chainResult.value = await res.json();
     } else {
       showToast("Error", await getAPIError(res, "Failed to verify audit chain"), "error");
     }
-  } catch (err) {
-    console.error(err);
+  } catch {
+    if (seq === verifySequence && !unmounted) showToast("Error", "Could not reach the server to verify the audit chain.", "error");
   } finally {
-    verifyingChain.value = false;
+    if (seq === verifySequence) verifyingChain.value = false;
   }
 };
 
 const exportAudit = async (format) => {
+  if (exporting.value) return;
   exporting.value = true;
   try {
     const params = buildAuditQueryParams({ ...currentFilterPayload(0), paginated: false });
@@ -562,9 +604,7 @@ const exportAudit = async (format) => {
     params.delete("limit");
     params.delete("cursor");
     params.set("format", format);
-    const res = await apiFetch(`/api/admin/audit/export?${params.toString()}`, {
-      headers: props.token ? { Authorization: `Bearer ${props.token}` } : {},
-    });
+    const res = await apiFetch(`/api/admin/audit/export?${params.toString()}`);
     if (!res.ok) {
       showToast("Error", await getAPIError(res, "Export failed"), "error");
       return;
@@ -577,37 +617,58 @@ const exportAudit = async (format) => {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
     showToast("Exported", `Audit log exported as ${format.toUpperCase()}.`, "success");
     fetchAuditLogs(false);
-  } catch (err) {
-    console.error(err);
+  } catch {
     showToast("Error", "Export failed.", "error");
   } finally {
     exporting.value = false;
   }
 };
 
-const openSettingsModal = async () => {
-  showSettingsModal.value = true;
+const loadAuditSettings = async () => {
+  settingsLoading.value = true;
+  settingsError.value = "";
   try {
     const res = await apiFetch("/api/admin/audit/settings");
-    if (res.ok) {
-      const data = await res.json();
-      auditSettings.retention_days = data.retention_days ?? 400;
-      auditSettings.shell_retention_days = data.shell_retention_days ?? 30;
-      auditSettings.shell_record_input = Boolean(data.shell_record_input);
-      auditSettings.syslog_addr = data.syslog_addr || "";
-      auditSettings.has_webhook_url = Boolean(data.has_webhook_url);
-      auditSettings.webhook_url = "";
-      auditSettings.clear_webhook_url = false;
+    if (unmounted) return;
+    if (!res.ok) {
+      settingsError.value = await getAPIError(res, "Could not load the current settings.");
+      return;
     }
-  } catch (err) {
-    console.error(err);
+    const data = await res.json();
+    auditSettings.retention_days = data.retention_days ?? 400;
+    auditSettings.shell_retention_days = data.shell_retention_days ?? 30;
+    auditSettings.shell_record_input = Boolean(data.shell_record_input);
+    auditSettings.syslog_addr = data.syslog_addr || "";
+    auditSettings.has_webhook_url = Boolean(data.has_webhook_url);
+    auditSettings.webhook_url = "";
+    auditSettings.clear_webhook_url = false;
+    settingsLoaded.value = true;
+  } catch {
+    if (!unmounted) settingsError.value = "Could not reach the server to load the current settings.";
+  } finally {
+    settingsLoading.value = false;
   }
 };
 
+const openSettingsModal = () => {
+  settingsLoaded.value = false;
+  settingsError.value = "";
+  showSettingsModal.value = true;
+  loadAuditSettings();
+};
+
+const validDays = (value) => Number.isInteger(value) && value >= 0 && value <= 36500;
+
 const saveAuditSettings = async () => {
+  if (savingSettings.value || !settingsLoaded.value) return;
+  if (!validDays(auditSettings.retention_days) || !validDays(auditSettings.shell_retention_days)) {
+    settingsError.value = "Retention must be a whole number of days between 0 and 36500.";
+    return;
+  }
+  settingsError.value = "";
   savingSettings.value = true;
   try {
     const res = await apiFetch("/api/admin/audit/settings", {
@@ -617,51 +678,51 @@ const saveAuditSettings = async () => {
         retention_days: auditSettings.retention_days,
         shell_retention_days: auditSettings.shell_retention_days,
         shell_record_input: auditSettings.shell_record_input,
-        syslog_addr: auditSettings.syslog_addr,
-        webhook_url: auditSettings.webhook_url,
+        syslog_addr: auditSettings.syslog_addr.trim(),
+        webhook_url: auditSettings.webhook_url.trim(),
         clear_webhook_url: auditSettings.clear_webhook_url,
       }),
     });
     if (!res.ok) {
-      showToast("Error", await getAPIError(res, "Failed to update settings"), "error");
+      settingsError.value = await getAPIError(res, "Failed to update settings");
       return;
     }
     showSettingsModal.value = false;
     showToast("Saved", "Audit & shell settings updated.", "success");
     fetchAuditLogs(false);
+  } catch {
+    settingsError.value = "Network error. Please try again.";
   } finally {
     savingSettings.value = false;
   }
 };
-
 const setPreset = (type) => {
-  const now = new Date();
-  const today = now.toISOString().split("T")[0];
-  const nowTime = now.toTimeString().split(" ")[0].substring(0, 5);
-
-  if (type === "today") {
-    dateRange.value = { from: `${today}T00:00`, to: `${today}T${nowTime}` };
-  } else if (type === "yesterday") {
-    const yesterday = new Date(now);
-    yesterday.setDate(now.getDate() - 1);
-    const yStr = yesterday.toISOString().split("T")[0];
-    dateRange.value = { from: `${yStr}T00:00`, to: `${yStr}T23:59` };
-  } else if (type === "7d") {
-    const start = new Date(now);
-    start.setDate(now.getDate() - 7);
-    dateRange.value = { from: start.toISOString().substring(0, 16), to: now.toISOString().substring(0, 16) };
-  } else if (type === "30d") {
-    const start = new Date(now);
-    start.setDate(now.getDate() - 30);
-    dateRange.value = { from: start.toISOString().substring(0, 16), to: now.toISOString().substring(0, 16) };
+  const range = presetRange(type);
+  if (range) {
+    dateRange.value = range;
+    dateError.value = "";
   }
 };
 
+const openDateModal = () => {
+  dateError.value = "";
+  showDateModal.value = true;
+};
+
+const clearDateRange = () => {
+  dateRange.value = { from: "", to: "" };
+  dateError.value = "";
+};
+
 const applyDateRange = () => {
+  const problem = validateRange(dateRange.value.from, dateRange.value.to);
+  if (problem) {
+    dateError.value = problem;
+    return;
+  }
   showDateModal.value = false;
   applyFilters();
 };
-
 const resetFilters = () => {
   filters.q = "";
   filters.category = "";
@@ -672,18 +733,34 @@ const resetFilters = () => {
   applyFilters();
 };
 
-const formatAuditDate = (ts) =>
-  new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });
-const formatAuditTimeOnly = (ts) =>
-  new Date(ts).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+const formatAuditDate = (ts) => {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleDateString([], { month: "short", day: "numeric" });
+};
+const formatAuditTimeOnly = (ts) => {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime())
+    ? ""
+    : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+};
+
+const closeDateModal = () => {
+  showDateModal.value = false;
+};
+const closeSettingsModal = () => {
+  if (savingSettings.value) return;
+  showSettingsModal.value = false;
+};
+const dateModalA11y = useModalA11y(showDateModal, dateDialogRef, { onClose: closeDateModal });
+const settingsModalA11y = useModalA11y(showSettingsModal, settingsDialogRef, { onClose: closeSettingsModal });
 
 onMounted(() => {
   fetchAuditLogs(false);
   verifyChain();
+});
+
+onUnmounted(() => {
+  unmounted = true;
 });
 </script>
 
@@ -1077,7 +1154,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: 5000;
   padding: 1rem;
 }
 
@@ -1229,5 +1306,68 @@ onMounted(() => {
 @keyframes bounce {
   from { opacity: 0; transform: scale(0.9); }
   to { opacity: 1; transform: scale(1); }
+}
+
+.audit-error,
+.form-error {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--error);
+  font-size: 0.85rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.audit-error {
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--error);
+  border-radius: 12px;
+  background: rgba(var(--error-rgb), 0.08);
+}
+
+.form-error {
+  margin-right: auto;
+}
+
+.hint-line {
+  font-size: 0.8rem;
+  color: var(--text-mute);
+}
+
+.modal-card {
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.page-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.search-box:focus-within,
+.premium-input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+@media (max-width: 640px) {
+  .modal-card-header,
+  .modal-card-body,
+  .modal-card-footer {
+    padding: 1rem;
+  }
+  .modal-card-footer {
+    flex-wrap: wrap;
+  }
+  .filter-input-sm,
+  .filter-select {
+    flex: 1 1 140px;
+    width: auto;
+  }
 }
 </style>

@@ -57,3 +57,66 @@ func TestLhctl_CommandsAndAuth(t *testing.T) {
 		t.Fatalf("version failed: code=%d out=%s", code, out.String())
 	}
 }
+
+func TestLhctl_InsecureSkipVerifyIsOptInAndLoud(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"--url", srv.URL, "doctor"}, &out, &errBuf); code != 0 {
+		t.Fatalf("doctor failed: %s", errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "DISABLED") {
+		t.Fatalf("TLS verification must be on by default: %s", errBuf.String())
+	}
+
+	errBuf.Reset()
+	t.Setenv("LH_INSECURE_SKIP_VERIFY", "true")
+	if code := runCLI([]string{"--url", srv.URL, "doctor"}, &out, &errBuf); code != 0 {
+		t.Fatalf("doctor failed: %s", errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "DISABLED") {
+		t.Fatalf("expected a loud warning when verification is skipped, got %q", errBuf.String())
+	}
+}
+
+func TestLhctl_RefusesRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.invalid/steal", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"--url", srv.URL, "--token", "pat", "doctor"}, &out, &errBuf); code == 0 {
+		t.Fatal("a redirect must fail the command")
+	}
+	if !strings.Contains(errBuf.String(), "redirect") {
+		t.Fatalf("expected a redirect error, got %q", errBuf.String())
+	}
+}
+
+func TestPlaintextRemote(t *testing.T) {
+	for url, want := range map[string]bool{
+		"http://lighthouse.example.com":  true,
+		"http://10.0.0.5:8080":           true,
+		"http://localhost:8080":          false,
+		"http://127.0.0.1:8080":          false,
+		"http://[::1]:8080":              false,
+		"https://lighthouse.example.com": false,
+	} {
+		if got := plaintextRemote(url); got != want {
+			t.Errorf("plaintextRemote(%q) = %v, want %v", url, got, want)
+		}
+	}
+}
+
+func TestCell_NestedValuesAreCompactJSON(t *testing.T) {
+	if got := cell(map[string]interface{}{"a": []interface{}{1.0, "x"}}); got != `{"a":[1,"x"]}` {
+		t.Fatalf("unexpected cell: %s", got)
+	}
+	if got := cell("plain"); got != "plain" {
+		t.Fatalf("unexpected cell: %s", got)
+	}
+}

@@ -126,14 +126,13 @@ func containerNameImageFromInspect(name string, configImage string) (string, str
 
 // inspectContainerExcluded is the check handlers run after ContainerInspect:
 // admins bypass exclusion entirely, everyone else is blocked from the
-// LightHouse platform container and any EXCLUDE_CONTAINERS entry.
+// LightHouse platform container and any EXCLUDE_CONTAINERS entry. Handlers that
+// let admins act on the platform container check isLightHouseSelfContainer
+// themselves for the actions that stay forbidden.
 func inspectContainerExcluded(isAdmin bool, name, configImage string) bool {
 	if isAdmin {
 		return false
 	}
 	containerName, containerImage := containerNameImageFromInspect(name, configImage)
-	if isLightHouseSelfContainer(containerName, containerImage) {
-		return false
-	}
 	return isExcludedContainer(containerName, containerImage)
 }

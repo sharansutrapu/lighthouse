@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"lighthouse/db"
 	"lighthouse/scanner"
@@ -323,7 +324,7 @@ func TestListSuppressions(t *testing.T) {
 	assert.Equal(t, true, out["can_global"])
 	assert.EqualValues(t, 365, out["max_days"])
 
-	ids, out = list(mcpAdmin, "?include_expired=1")
+	ids, _ = list(mcpAdmin, "?include_expired=1")
 	assert.Contains(t, ids, "CVE-2024-0004")
 
 	ids, out = list(mcpObserver, "")
@@ -352,6 +353,13 @@ func TestListSuppressions(t *testing.T) {
 }
 
 // ─── OpenVEX ─────────────────────────────────────────────────────────────────
+
+func TestSupplyTruncateKeepsValidUTF8(t *testing.T) {
+	got := supplyTruncate(strings.Repeat("é", 10), 5)
+	assert.True(t, utf8.ValidString(got), "a cut inside a multi-byte character must not leave invalid UTF-8")
+	assert.Equal(t, "éé", got)
+	assert.Equal(t, "abc", supplyTruncate("abc", 5))
+}
 
 func TestVEXExportAndImport(t *testing.T) {
 	cli := supplyTestSetup(t)

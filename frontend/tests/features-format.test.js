@@ -15,14 +15,23 @@ test('timeAgo buckets into just now / minutes / hours / days', () => {
 
 test('formatDuration', () => {
   assert.equal(formatDuration(850), '850 ms');
+  assert.equal(formatDuration(999.7), '1.0 s');
   assert.equal(formatDuration(4200), '4.2 s');
+  assert.equal(formatDuration(59990), '1m 00s');
   assert.equal(formatDuration(185000), '3m 05s');
   assert.equal(formatDuration(-1), '');
   assert.equal(formatDuration(NaN), '');
 });
 
+test('timeAgo tolerates small clock skew', () => {
+  const now = Date.parse('2026-06-10T12:00:00Z');
+  assert.equal(timeAgo('2026-06-10T12:00:20Z', now), 'just now');
+});
+
 test('severityClass maps levels onto badge classes', () => {
   assert.equal(severityClass('block'), 'badge-error');
+  assert.equal(severityClass('failed'), 'badge-error');
+  assert.equal(severityClass('denied'), 'badge-error');
   assert.equal(severityClass('warn'), 'badge-warning');
   assert.equal(severityClass('succeeded'), 'badge-success');
   assert.equal(severityClass('dry_run'), 'badge-dim');

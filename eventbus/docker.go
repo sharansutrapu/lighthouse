@@ -37,7 +37,7 @@ func Run(ctx context.Context, src Source, bus *Bus) {
 		if ctx.Err() != nil {
 			return
 		}
-		wait := backoff + time.Duration(rand.Int63n(int64(backoff)/2+1))
+		wait := backoff + time.Duration(rand.Int63n(int64(backoff)/2+1)) // #nosec G404 -- backoff jitter, not security-sensitive
 		select {
 		case <-ctx.Done():
 			return

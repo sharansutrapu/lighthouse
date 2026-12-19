@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	gitops2DriftInterval        = 60 * time.Second
-	gitops2DefaultHealDelayMin  = 5
-	gitops2AutoHealCooldown     = 10 * time.Minute
-	gitops2AutoHealMaxAttempts  = 3
+	gitops2DriftInterval       = 60 * time.Second
+	gitops2DefaultHealDelayMin = 5
+	gitops2AutoHealCooldown    = 10 * time.Minute
+	gitops2AutoHealMaxAttempts = 3
 )
 
 // GitOps2DriftReport stores the latest drift evaluation for a GitOps project.

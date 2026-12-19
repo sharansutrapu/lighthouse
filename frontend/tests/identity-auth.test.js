@@ -460,14 +460,17 @@ test('session, MFA, and MCP formatting helpers render expected output', () => {
   assert.match(txt, /AAAA-BBBB\nCCCC-DDDD/);
 
   const mcp = JSON.parse(buildMcpConfig('https://lh.example.com', 'lh_pat_abc'));
-  assert.deepEqual(mcp.mcpServers['lighthouse-mcp'].args, [
+  const server = mcp.mcpServers['lighthouse-mcp'];
+  assert.deepEqual(server.args, [
     '-y',
-    '@cloudmcp/connect',
-    '--url',
+    'mcp-remote',
     'https://lh.example.com/api/mcp/sse',
+    '--transport',
+    'sse-only',
     '--header',
-    'Authorization: Bearer lh_pat_abc',
+    'Authorization:${AUTH_HEADER}',
   ]);
+  assert.deepEqual(server.env, { AUTH_HEADER: 'Bearer lh_pat_abc' });
   assert.ok(buildMcpConfig('https://lh.example.com').includes('<YOUR_TOKEN>'));
 });
 

@@ -107,7 +107,7 @@ func supplyTidy(s string) string {
 
 func supplyTruncate(s string, n int) string {
 	if len(s) > n {
-		return s[:n]
+		return strings.ToValidUTF8(s[:n], "")
 	}
 	return s
 }

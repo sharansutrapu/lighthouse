@@ -25,9 +25,9 @@ func (m *mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func mockDockerClient(transport *mockTransport) *client.Client {
-	cli, _ := client.NewClientWithOpts(
+	cli, _ := client.New(
 		client.WithHTTPClient(&http.Client{Transport: transport}),
-		client.WithVersion("1.41"),
+		client.WithAPIVersion("1.41"),
 	)
 	return cli
 }

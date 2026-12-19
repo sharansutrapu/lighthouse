@@ -16,7 +16,26 @@ import {
   validateBreakGlassRequest,
   buildCreateSimPayload,
   buildStackSimPayload,
+  buildQuotaBody,
 } from '../src/features/policy/helpers.js';
+
+test('quota usage hides floating-point noise and quota bodies reject bad input', () => {
+  assert.equal(formatQuotaUsage(0.1 + 0.2, 2, 'cores'), '0.3 / 2 cores');
+  assert.equal(formatQuotaUsage(1.256, 0, 'cores'), '1.26 cores (unlimited)');
+  assert.equal(quotaPercent(NaN, 4), 0);
+  assert.equal(quotaPercent(2, NaN), 0);
+  assert.deepEqual(buildQuotaBody({ max_containers: '', max_memory_mb: 512, max_cpu_cores: 0.5, max_volumes: 3 }), {
+    body: { max_containers: 0, max_memory_mb: 512, max_cpu_cores: 0.5, max_volumes: 3 },
+  });
+  assert.match(buildQuotaBody({ max_containers: -1 }).error, /zero or positive/);
+  assert.match(buildQuotaBody({ max_volumes: 1.5 }).error, /whole numbers/);
+  assert.match(buildQuotaBody({ max_memory_mb: 'abc' }).error, /zero or positive/);
+});
+
+test('break-glass duration must be a whole number of minutes', () => {
+  assert.match(validateBreakGlassRequest({ scope: 'all-policy', reason: 'fix', duration_minutes: 1.5 }), /whole number/);
+  assert.match(validateBreakGlassRequest({ scope: 'all-policy', reason: 'fix', duration_minutes: '' }), /1 and 480/);
+});
 
 test('profileMetadata returns known profile details with balanced fallback', () => {
   assert.equal(POLICY_PROFILES.length, 3);

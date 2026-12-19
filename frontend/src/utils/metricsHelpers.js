@@ -26,13 +26,22 @@ export function uptimeBadgeClass(pct) {
 }
 
 export function formatForecastLabel(forecast) {
-  if (!forecast || !forecast.available) {
-    return forecast?.reason || 'Insufficient disk history for forecast';
+  if (!forecast || forecast.available === false || forecast.status === 'insufficient_data') {
+    return forecast?.message || forecast?.reason || 'Insufficient disk history for forecast';
   }
-  const days = Number(forecast.days_until_full);
+  // The API reports a null days_until_full when disk usage is flat or shrinking.
+  const days = forecast.days_until_full == null ? NaN : Number(forecast.days_until_full);
   if (!Number.isFinite(days) || days < 0) return 'Disk usage flat or shrinking';
+  if (days === 0) return 'Critical: disk is full';
   if (days < 7) return `Critical: disk full in ~${Math.max(1, Math.round(days))}d`;
   return `Estimated full in ~${Math.round(days)}d`;
+}
+
+export function formatMemoryMBValue(mb) {
+  const n = Number(mb);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n >= 1024) return `${(n / 1024).toFixed(2)} GB`;
+  return `${Math.round(n)} MB`;
 }
 
 export function formatMemoryMB(bytes) {

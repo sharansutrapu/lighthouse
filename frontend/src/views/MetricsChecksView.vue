@@ -5,10 +5,11 @@
         <h1>Uptime Checks</h1>
         <p class="text-mute">HTTP, TCP, and TLS certificate checks with 24h / 7d / 30d uptime tracking.</p>
       </div>
-      <button class="btn-primary" @click="load" :disabled="loading">Refresh</button>
+      <button class="btn-primary" @click="load" :disabled="loading">{{ loading ? 'Refreshing...' : 'Refresh' }}</button>
     </div>
 
-    <div v-if="error" class="error-banner">{{ error }}</div>
+    <div v-if="error" class="error-banner" role="alert">{{ error }}</div>
+    <div v-else-if="loading && !loaded" class="empty-box">Loading uptime checks...</div>
     <div v-else-if="checks.length === 0" class="empty-box">No uptime checks configured yet. Add labels like <code>lighthouse.check.http</code> or create checks via API.</div>
     <div v-else class="checks-grid">
       <div v-for="chk in checks" :key="chk.id" class="check-card glass">
@@ -30,25 +31,31 @@
 
 <script setup>
 import { ref, onMounted } from 'vue';
-import { apiFetch } from '../utils/apiFetch';
+import { apiFetch, getAPIError } from '../utils/apiFetch';
 import { formatUptimePct, uptimeBadgeClass } from '../utils/metricsHelpers';
 
 const checks = ref([]);
 const loading = ref(false);
+const loaded = ref(false);
 const error = ref('');
+let loadSeq = 0;
 
 const load = async () => {
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
   try {
     const res = await apiFetch('/api/checks');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new Error(await getAPIError(res, `Failed to load checks (HTTP ${res.status})`));
     const data = await res.json();
+    if (seq !== loadSeq) return;
     checks.value = Array.isArray(data) ? data : (data.checks || []);
+    loaded.value = true;
   } catch (e) {
+    if (seq !== loadSeq) return;
     error.value = e?.message || 'Failed to load checks';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 };
 
@@ -59,6 +66,8 @@ onMounted(load);
 .metrics-page { padding: 1.5rem; max-width: 1100px; margin: 0 auto; }
 .page-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; }
 .btn-primary { padding: 0.45rem 0.9rem; border-radius: 8px; border: none; background: var(--primary); color: #fff; cursor: pointer; }
+.btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+.empty-box, .error-banner { padding: 1rem; border-radius: 10px; border: 1px solid var(--border); }
 .checks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0.85rem; }
 .check-card { padding: 1rem; border-radius: 10px; border: 1px solid var(--border); display: flex; flex-direction: column; gap: 0.45rem; }
 .check-top { display: flex; justify-content: space-between; align-items: center; }

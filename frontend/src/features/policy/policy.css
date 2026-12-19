@@ -39,6 +39,7 @@
   border-radius: var(--radius-lg);
   padding: 1rem 1.25rem;
   color: var(--text-main);
+  overflow-x: auto;
 }
 
 .pol-head {
@@ -63,8 +64,35 @@
 
 .pol-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
   gap: 0.9rem;
+}
+
+.pol-span-2 {
+  grid-column: span 2;
+}
+
+.pol-quota-input {
+  max-width: 110px;
+  margin-top: 0.25rem;
+}
+
+.pol-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 560px) {
+  .pol-span-2 {
+    grid-column: auto;
+  }
 }
 
 .pol-card {
@@ -101,6 +129,15 @@
 .pol-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.pol-btn:focus-visible,
+.pol-tab:focus-visible,
+.pol-input:focus-visible,
+.pol-textarea:focus-visible,
+.pol-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .pol-btn-primary {

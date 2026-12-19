@@ -8,7 +8,10 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +57,106 @@ type ContainerCreateRequest struct {
 	ApprovalID    uint              `json:"approval_id,omitempty"`
 }
 
+var validRestartPolicies = map[string]bool{"": true, "no": true, "always": true, "unless-stopped": true, "on-failure": true}
+
+// maxContainerMemoryMB keeps MB-to-bytes conversions far from int64 overflow.
+const maxContainerMemoryMB = 1 << 30
+
+var hostPortPattern = regexp.MustCompile(`^[0-9]{1,5}(-[0-9]{1,5})?$`)
+
+// portSpecError is shown to the user as written, hence the capitalised message.
+type portSpecError string
+
+func (e portSpecError) Error() string { return string(e) }
+
+func badPortSpec(format string, args ...any) error {
+	return portSpecError(fmt.Sprintf(format, args...))
+}
+
+// validHostPortRange checks a host port or "low-high" range that already has
+// the right shape: every number must be a valid port and a range must ascend.
+func validHostPortRange(s string) bool {
+	prev := -1
+	for _, part := range strings.Split(s, "-") {
+		n, err := strconv.Atoi(part)
+		if err != nil || n > 65535 || n < prev {
+			return false
+		}
+		prev = n
+	}
+	return true
+}
+
+// parseContainerPorts reads "[ip:]hostPort:containerPort[/proto]" and
+// "containerPort[/proto]" specs. A spec it cannot read is an error instead of
+// being dropped, so a port is never silently left unpublished.
+func parseContainerPorts(specs []string) (network.PortSet, network.PortMap, error) {
+	exposed := make(network.PortSet)
+	bindings := make(network.PortMap)
+	for _, raw := range specs {
+		spec := strings.TrimSpace(raw)
+		if spec == "" {
+			continue
+		}
+		proto := "tcp"
+		if i := strings.LastIndex(spec, "/"); i >= 0 {
+			proto = strings.ToLower(spec[i+1:])
+			spec = spec[:i]
+		}
+		if proto != "tcp" && proto != "udp" && proto != "sctp" {
+			return nil, nil, badPortSpec("Invalid port mapping %q: protocol must be tcp, udp or sctp", raw)
+		}
+
+		var hostIP, hostPort, ctrPort string
+		if strings.HasPrefix(spec, "[") {
+			end := strings.Index(spec, "]")
+			if end < 0 {
+				return nil, nil, badPortSpec("Invalid port mapping %q", raw)
+			}
+			hostIP = spec[1:end]
+			parts := strings.Split(strings.TrimPrefix(spec[end+1:], ":"), ":")
+			if len(parts) != 2 {
+				return nil, nil, badPortSpec("Invalid port mapping %q", raw)
+			}
+			hostPort, ctrPort = parts[0], parts[1]
+		} else {
+			parts := strings.Split(spec, ":")
+			switch len(parts) {
+			case 1:
+				ctrPort = parts[0]
+			case 2:
+				hostPort, ctrPort = parts[0], parts[1]
+			case 3:
+				hostIP, hostPort, ctrPort = parts[0], parts[1], parts[2]
+			default:
+				return nil, nil, badPortSpec("Invalid port mapping %q", raw)
+			}
+		}
+
+		key, err := network.ParsePort(ctrPort + "/" + proto)
+		if err != nil || key.Num() == 0 {
+			return nil, nil, badPortSpec("Invalid container port in %q", raw)
+		}
+		exposed[key] = struct{}{}
+		if hostPort == "" && hostIP == "" {
+			continue
+		}
+		if !hostPortPattern.MatchString(hostPort) || !validHostPortRange(hostPort) {
+			return nil, nil, badPortSpec("Invalid host port in %q", raw)
+		}
+		binding := network.PortBinding{HostPort: hostPort}
+		if hostIP != "" {
+			addr, err := netip.ParseAddr(hostIP)
+			if err != nil {
+				return nil, nil, badPortSpec("Invalid host IP in %q", raw)
+			}
+			binding.HostIP = addr
+		}
+		bindings[key] = append(bindings[key], binding)
+	}
+	return exposed, bindings, nil
+}
+
 func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		userClaims, ok := liveCaller(c)
@@ -75,8 +178,25 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 
 		req.Name = strings.TrimSpace(req.Name)
 		req.Image = strings.TrimSpace(req.Image)
+		req.Network = strings.TrimSpace(req.Network)
 		if req.Image == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Container image is required"})
+		}
+		if !validRestartPolicies[req.RestartPolicy] {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid restart policy"})
+		}
+		if req.MemoryMB < 0 || req.MemoryMB > maxContainerMemoryMB || req.CPUShares < 0 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Memory and CPU shares must be positive values within range"})
+		}
+		exposedPorts, portBindings, err := parseContainerPorts(req.Ports)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		var cmd []string
+		if strings.TrimSpace(req.Command) != "" {
+			if cmd, err = shellSplit(req.Command); err != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid command: " + err.Error()})
+			}
 		}
 		if req.Name != "" {
 			if !isValidContainerID(req.Name) {
@@ -109,42 +229,12 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 
 		// Prepare container config
 		cfg := &container.Config{
-			Image:  req.Image,
-			Env:    req.Env,
-			Labels: req.Labels,
+			Image:        req.Image,
+			Env:          req.Env,
+			Labels:       req.Labels,
+			Cmd:          cmd,
+			ExposedPorts: exposedPorts,
 		}
-
-		if strings.TrimSpace(req.Command) != "" {
-			cfg.Cmd = strings.Fields(req.Command)
-		}
-
-		// Configure Port Bindings
-		exposedPorts := make(network.PortSet)
-		portBindings := make(network.PortMap)
-		for _, p := range req.Ports {
-			parts := strings.Split(p, ":")
-			if len(parts) == 2 {
-				hostPort := parts[0]
-				ctrPortStr := parts[1]
-				proto := "tcp"
-				if strings.Contains(ctrPortStr, "/") {
-					sub := strings.Split(ctrPortStr, "/")
-					ctrPortStr = sub[0]
-					proto = sub[1]
-				}
-				if portKey, err := network.ParsePort(fmt.Sprintf("%s/%s", ctrPortStr, proto)); err == nil {
-					exposedPorts[portKey] = struct{}{}
-					portBindings[portKey] = append(portBindings[portKey], network.PortBinding{
-						HostPort: hostPort,
-					})
-				}
-			} else if len(parts) == 1 && parts[0] != "" {
-				if portKey, err := network.ParsePort(parts[0] + "/tcp"); err == nil {
-					exposedPorts[portKey] = struct{}{}
-				}
-			}
-		}
-		cfg.ExposedPorts = exposedPorts
 
 		// Configure HostConfig
 		hostConfig := &container.HostConfig{
@@ -180,21 +270,23 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 		}
 
 		createResp, err := cli.ContainerCreate(ctx, createOpts)
-		if err != nil {
-			// If image not found locally, try to pull it first
-			if strings.Contains(err.Error(), "No such image") || strings.Contains(err.Error(), "not found") {
-				reader, pullErr := cli.ImagePull(ctx, req.Image, client.ImagePullOptions{})
-				if pullErr == nil {
-					_, _ = io.Copy(io.Discard, reader)
-					_ = reader.Close()
-					createResp, err = cli.ContainerCreate(ctx, createOpts)
-				} else {
-					subject := req.Name
-					if subject == "" {
-						subject = req.Image
-					}
-					alerts.Global.TriggerContainerEvent("image_pull_error", subject, fmt.Sprintf("Failed to pull image %s: %v", req.Image, pullErr))
+		if err != nil && strings.Contains(err.Error(), "No such image") {
+			// The image is not local: pull it (with stored credentials for its registry) and retry.
+			pullOpts := client.ImagePullOptions{}
+			if reg := findRegistryForImage(req.Image); reg != nil {
+				pullOpts.RegistryAuth = encodeRegistryAuth(reg)
+			}
+			reader, pullErr := cli.ImagePull(ctx, req.Image, pullOpts)
+			if pullErr == nil {
+				_, _ = io.Copy(io.Discard, reader)
+				_ = reader.Close()
+				createResp, err = cli.ContainerCreate(ctx, createOpts)
+			} else {
+				subject := req.Name
+				if subject == "" {
+					subject = req.Image
 				}
+				alerts.Global.TriggerContainerEvent("image_pull_error", subject, fmt.Sprintf("Failed to pull image %s: %v", req.Image, pullErr))
 			}
 		}
 
@@ -208,7 +300,7 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 		// Optionally auto-start
 		if req.Start {
 			if _, startErr := cli.ContainerStart(ctx, createResp.ID, client.ContainerStartOptions{}); startErr != nil {
-				logAudit(userClaims.ID, userClaims.Username, "START_FAILED", "Container:"+createResp.ID[:12], "Failed", startErr.Error())
+				logAudit(userClaims.ID, userClaims.Username, "START_FAILED", "Container:"+shortContainerID(createResp.ID), "Failed", startErr.Error())
 				return c.JSON(http.StatusCreated, map[string]interface{}{
 					"id":       createResp.ID,
 					"warnings": createResp.Warnings,
@@ -218,7 +310,7 @@ func handlePOSTContainersCreate(cli *client.Client) echo.HandlerFunc {
 			}
 		}
 
-		logAudit(userClaims.ID, userClaims.Username, "CREATE", "Container:"+createResp.ID[:12], "Success", fmt.Sprintf("Created container %s with image %s", req.Name, req.Image))
+		logAudit(userClaims.ID, userClaims.Username, "CREATE", "Container:"+shortContainerID(createResp.ID), "Success", fmt.Sprintf("Created container %s with image %s", req.Name, req.Image))
 		respBody := map[string]interface{}{
 			"id":       createResp.ID,
 			"warnings": createResp.Warnings,
@@ -258,6 +350,16 @@ func handlePOSTContainersUpdate(cli *client.Client) echo.HandlerFunc {
 		var req ContainerUpdateRequest
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid update payload"})
+		}
+		if req.MemoryMB < 0 || req.MemorySwapMB < 0 || req.CPUShares < 0 || req.NanoCPUs < 0 ||
+			req.MemoryMB > maxContainerMemoryMB || req.MemorySwapMB > maxContainerMemoryMB {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Resource limits must be positive values within range"})
+		}
+		if !validRestartPolicies[req.RestartPolicy] {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid restart policy"})
+		}
+		if req.MemoryMB == 0 && req.MemorySwapMB == 0 && req.CPUShares == 0 && req.NanoCPUs == 0 && req.RestartPolicy == "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "No resource changes requested"})
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
@@ -302,7 +404,7 @@ func handlePOSTContainersUpdate(cli *client.Client) echo.HandlerFunc {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed to update container: %v", err)})
 		}
 
-		logAudit(userClaims.ID, userClaims.Username, "RESOURCE_TUNING", "Container:"+id, "Success", fmt.Sprintf("Updated limits: mem=%dMB, cpu_shares=%d", req.MemoryMB, req.CPUShares))
+		logAudit(userClaims.ID, userClaims.Username, "RESOURCE_TUNING", "Container:"+id, "Success", fmt.Sprintf("Updated limits: mem=%dMB, swap=%dMB, cpu_shares=%d, nano_cpus=%d, restart=%q", req.MemoryMB, req.MemorySwapMB, req.CPUShares, req.NanoCPUs, req.RestartPolicy))
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"message":  "Container resources updated successfully",
 			"warnings": resp.Warnings,
@@ -451,15 +553,25 @@ func handlePUTContainerFileContent(cli *client.Client) echo.HandlerFunc {
 		dir := path.Dir(req.Path)
 		base := path.Base(req.Path)
 
-		// Create in-memory tar archive containing the file
-		var tarBuf bytes.Buffer
-		tw := tar.NewWriter(&tarBuf)
-
+		// An edit must keep the file's mode and owner (an executable script stays
+		// executable); a new file is created as root:root 0644.
 		hdr := &tar.Header{
 			Name: base,
 			Mode: 0644,
 			Size: int64(len(req.Content)),
 		}
+		existing, isDir := existingFileHeader(ctx, cli, id, req.Path)
+		if isDir {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Target path is a directory, not a file"})
+		}
+		if existing != nil {
+			hdr.Mode, hdr.Uid, hdr.Gid = existing.Mode, existing.Uid, existing.Gid
+		}
+
+		// Create in-memory tar archive containing the file
+		var tarBuf bytes.Buffer
+		tw := tar.NewWriter(&tarBuf)
+
 		if err := tw.WriteHeader(hdr); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to create tar header"})
 		}
@@ -473,6 +585,7 @@ func handlePUTContainerFileContent(cli *client.Client) echo.HandlerFunc {
 		_, err = cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{
 			DestinationPath: dir,
 			Content:         &tarBuf,
+			CopyUIDGID:      existing != nil,
 		})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed copying file to container"})
@@ -481,6 +594,24 @@ func handlePUTContainerFileContent(cli *client.Client) echo.HandlerFunc {
 		logAudit(claims.ID, claims.Username, "FILE_WRITE", "Container:"+target.Name+" File:"+req.Path, "Success", fmt.Sprintf("Updated file content (%d bytes)", len(req.Content)))
 		return c.JSON(http.StatusOK, map[string]string{"message": "File saved successfully"})
 	}
+}
+
+// existingFileHeader returns the tar header of the regular file at filePath,
+// or reports that the path is a directory. A missing file yields nil, false.
+func existingFileHeader(ctx context.Context, cli *client.Client, id, filePath string) (*tar.Header, bool) {
+	res, err := cli.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{SourcePath: filePath})
+	if err != nil {
+		return nil, false
+	}
+	defer res.Content.Close()
+	if res.Stat.Mode.IsDir() {
+		return nil, true
+	}
+	hdr, err := tar.NewReader(res.Content).Next()
+	if err != nil || hdr.Typeflag != tar.TypeReg {
+		return nil, false
+	}
+	return hdr, false
 }
 
 func handleGETContainerFileDownload(cli *client.Client) echo.HandlerFunc {

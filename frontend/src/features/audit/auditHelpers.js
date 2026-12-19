@@ -105,8 +105,16 @@ export function escapeCsvCell(value) {
   return s;
 }
 
+const MAX_TERMINAL_SIZE = 1000;
+
+function terminalSize(value, fallback) {
+  const n = Math.floor(Number(value));
+  return n > 0 ? Math.min(n, MAX_TERMINAL_SIZE) : fallback;
+}
+
 /**
  * Parses an asciicast v2 NDJSON recording into header metadata + timed events.
+ * Terminal sizes are capped so a hostile recording cannot allocate a huge screen.
  */
 export function parseAsciicast(rawText) {
   const lines = String(rawText || '')
@@ -125,8 +133,8 @@ export function parseAsciicast(rawText) {
     if (first && typeof first === 'object' && !Array.isArray(first)) {
       header = {
         version: Number(first.version) || 2,
-        width: Number(first.width) > 0 ? Number(first.width) : 80,
-        height: Number(first.height) > 0 ? Number(first.height) : 24,
+        width: terminalSize(first.width, 80),
+        height: terminalSize(first.height, 24),
         timestamp: first.timestamp || 0,
         title: first.title || '',
         env: first.env || {},
@@ -152,8 +160,12 @@ export function parseAsciicast(rawText) {
       if (code === 'r') {
         const m = /^(\d+)x(\d+)$/.exec(data);
         if (m) {
-          cols = Number(m[1]);
-          rows = Number(m[2]);
+          const c = Number(m[1]);
+          const r = Number(m[2]);
+          if (c > 0 && r > 0 && c <= MAX_TERMINAL_SIZE && r <= MAX_TERMINAL_SIZE) {
+            cols = c;
+            rows = r;
+          }
         }
       }
       events.push({ time, code, data, cols, rows });

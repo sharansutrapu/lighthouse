@@ -4,8 +4,8 @@ export const confirmState = reactive({
   open: false,
   title: 'Confirm Action',
   message: '',
-  confirmText: 'Confirm',
-  cancelText: 'Cancel',
+  confirmText: '',
+  cancelText: '',
   variant: 'default', // 'default' | 'danger' | 'warning' | 'success'
   requireTyped: '',
   typedValue: '',
@@ -22,8 +22,8 @@ export function confirmDialog(options = {}) {
 
   confirmState.title = options.title || 'Confirm Action';
   confirmState.message = options.message || '';
-  confirmState.confirmText = options.confirmText || 'Confirm';
-  confirmState.cancelText = options.cancelText || 'Cancel';
+  confirmState.confirmText = options.confirmText || '';
+  confirmState.cancelText = options.cancelText || '';
   confirmState.variant = options.variant || 'default';
   confirmState.requireTyped = options.requireTyped || '';
   confirmState.typedValue = '';

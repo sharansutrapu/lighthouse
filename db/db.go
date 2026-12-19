@@ -5,11 +5,17 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
-	"database/sql"
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -30,7 +36,7 @@ type User struct {
 	Username             string     `gorm:"uniqueIndex" json:"username"`
 	Password             string     `json:"-"`
 	Email                string     `gorm:"uniqueIndex" json:"email"`
-	InviteToken          string     `json:"invite_token"`
+	InviteToken          string     `json:"-"`
 	InviteExpiresAt      *time.Time `json:"invite_expires_at"`
 	RoleTemplateID       *uint      `json:"role_template_id"`
 	IsAdmin              bool       `gorm:"default:false" json:"is_admin"`
@@ -83,16 +89,18 @@ type Team struct {
 
 // Stat is one periodic CPU/memory/network/disk sample for a single container.
 type Stat struct {
-	ID             uint      `gorm:"primaryKey" json:"id"`
-	NodeID         string    `gorm:"index" json:"node_id"`
-	ContainerID    string    `gorm:"index:idx_stats_container_time" json:"container_id"`
-	CPU            float64   `json:"cpu"`
-	Memory         int64     `json:"memory"`
-	NetRxBytes     int64     `gorm:"default:0" json:"net_rx_bytes"`
-	NetTxBytes     int64     `gorm:"default:0" json:"net_tx_bytes"`
-	DiskReadBytes  int64     `gorm:"default:0" json:"disk_read_bytes"`
-	DiskWriteBytes int64     `gorm:"default:0" json:"disk_write_bytes"`
-	Timestamp      time.Time `gorm:"index:idx_stats_container_time;autoCreateTime" json:"timestamp"`
+	ID             uint    `gorm:"primaryKey" json:"id"`
+	NodeID         string  `gorm:"index" json:"node_id"`
+	ContainerID    string  `gorm:"index:idx_stats_container_time" json:"container_id"`
+	CPU            float64 `json:"cpu"`
+	Memory         int64   `json:"memory"`
+	NetRxBytes     int64   `gorm:"default:0" json:"net_rx_bytes"`
+	NetTxBytes     int64   `gorm:"default:0" json:"net_tx_bytes"`
+	DiskReadBytes  int64   `gorm:"default:0" json:"disk_read_bytes"`
+	DiskWriteBytes int64   `gorm:"default:0" json:"disk_write_bytes"`
+	// Timestamp also has its own index: retention pruning and time-window
+	// queries filter on it alone, which the composite index cannot serve.
+	Timestamp time.Time `gorm:"index:idx_stats_container_time;index:idx_stats_timestamp;autoCreateTime" json:"timestamp"`
 }
 
 // SystemStat is one periodic CPU/memory/network/disk sample for the host
@@ -248,11 +256,10 @@ type AlertHistory struct {
 // hub keeps one row per spoke that ever authenticated, so a node that is
 // offline (or the hub that restarted) stays visible with its last-seen time.
 // Name is the spoke's node id; Labels is a JSON object of operator-set labels.
+// Credentials live in the hub's node_tokens table, never here.
 type Node struct {
 	ID          uint       `gorm:"primaryKey" json:"id"`
 	Name        string     `gorm:"uniqueIndex" json:"name"`
-	Address     string     `json:"address"` // e.g., http://192.168.1.10:8080
-	Token       string     `json:"token"`
 	DisplayName string     `json:"display_name"`
 	Labels      string     `gorm:"type:text" json:"labels"`
 	Maintenance bool       `json:"maintenance"`
@@ -323,7 +330,7 @@ type GitProject struct {
 // a GitProject, including the resulting docker-compose output.
 type GitDeployment struct {
 	ID              int       `json:"id" gorm:"primaryKey"`
-	ProjectID       int       `json:"project_id"`
+	ProjectID       int       `json:"project_id" gorm:"index"`
 	CommitSHA       string    `json:"commit_sha"`
 	Status          string    `json:"status"` // "success", "failed"
 	Logs            string    `json:"logs"`
@@ -416,13 +423,14 @@ func InitDB(dataSourceName string) error {
 		}
 	}
 
-	config := &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Error),
-	}
+	config := &gorm.Config{Logger: newGormLogger(os.Stderr)}
 
 	if dbType == "postgres" {
 		GormDB, err = gorm.Open(postgres.Open(dbDSN), config)
 	} else {
+		if err := prepareSQLiteFile(dbDSN); err != nil {
+			return err
+		}
 		GormDB, err = gorm.Open(sqlite.Open(dbDSN), config)
 	}
 
@@ -491,8 +499,63 @@ func InitDB(dataSourceName string) error {
 		return err
 	}
 
+	scrubLegacyNodeCredentials()
 	seedDefaults()
 	return nil
+}
+
+// newGormLogger keeps GORM's output to what an operator can act on: errors and
+// slow queries. A missing row is an expected answer (seeding and lookups use
+// First to ask "does it exist?"), so it is not logged. Parameters are kept out
+// of the SQL text so a failing statement never prints a secret.
+func newGormLogger(out io.Writer) logger.Interface {
+	return logger.New(log.New(out, "", log.LstdFlags), logger.Config{
+		SlowThreshold:             2 * time.Second,
+		LogLevel:                  logger.Warn,
+		IgnoreRecordNotFoundError: true,
+		ParameterizedQueries:      true,
+	})
+}
+
+// prepareSQLiteFile makes sure the database file is readable by its owner
+// alone: it holds password hashes, API token hashes and (encrypted) secrets.
+// SQLite gives its -wal and -shm files the permissions of the main file. The
+// directory is the caller's to create (0750); a missing one is left for the
+// driver to report.
+func prepareSQLiteFile(dsn string) error {
+	path := sqliteFilePath(dsn)
+	if path == "" || strings.Contains(dsn, "mode=ro") {
+		return nil
+	}
+	if info, err := os.Stat(filepath.Dir(path)); err != nil || !info.IsDir() { // #nosec G703 -- operator-configured database path
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 G703 -- operator-configured database path
+	if err != nil {
+		return fmt.Errorf("opening the database file: %w", err)
+	}
+	defer f.Close()
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if info, err := f.Stat(); err == nil && info.Mode().Perm()&0o077 != 0 {
+		if err := f.Chmod(0o600); err != nil {
+			log.Printf("[DB] WARNING: could not restrict the database file to its owner (mode %04o): %v", info.Mode().Perm(), err) // #nosec G706 -- error text only
+		}
+	}
+	return nil
+}
+
+// scrubLegacyNodeCredentials blanks the plaintext "token" column that early
+// hub versions kept on nodes. Nothing reads it any more; per-node tokens are
+// stored only as hashes in node_tokens.
+func scrubLegacyNodeCredentials() {
+	if !GormDB.Migrator().HasColumn("nodes", "token") {
+		return
+	}
+	if err := GormDB.Exec("UPDATE nodes SET token = '' WHERE token IS NOT NULL AND token <> ''").Error; err != nil {
+		log.Printf("[DB] could not clear legacy node tokens: %v", err)
+	}
 }
 
 // seedDefaults inserts the baseline Setting row, default RoleTemplates, and
@@ -504,18 +567,35 @@ func seedDefaults() {
 	var count int64
 	GormDB.Model(&Setting{}).Where("id = ?", 1).Count(&count)
 	if count == 0 {
-		GormDB.Create(&Setting{ID: 1, MetricsRetentionDays: 30})
+		if err := GormDB.Create(&Setting{ID: 1, MetricsRetentionDays: 30}).Error; err != nil {
+			log.Printf("[DB] could not seed the default settings: %v", err)
+		}
 	}
 
 	// Role Templates
 	defaultRoles := []RoleTemplate{
-		{ID: 1, Name: "Full Admin", CanStart: true, CanStop: true, CanRestart: true, CanDelete: true, CanShell: true, IsRestrictedAccess: false, AllowedContainers: ".*"},
-		{ID: 2, Name: "Read-Only Observer", CanStart: false, CanStop: false, CanRestart: false, CanDelete: false, CanShell: false, IsRestrictedAccess: false, AllowedContainers: ".*"},
+		{Name: "Full Admin", CanStart: true, CanStop: true, CanRestart: true, CanDelete: true, CanShell: true,
+			CanViewSystemHealth: true, CanRunScans: true, CanCreateDeployments: true, CanEditDeployments: true, CanDeleteDeployments: true,
+			IsRestrictedAccess: false, AllowedContainers: ".*"},
+		{Name: "Read-Only Observer", IsRestrictedAccess: false, AllowedContainers: ".*"},
 	}
 	for _, r := range defaultRoles {
 		var existing RoleTemplate
 		if err := GormDB.Where("name = ?", r.Name).First(&existing).Error; err != nil {
-			GormDB.Create(&r)
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				log.Printf("[DB] could not look up role template %q: %v", r.Name, err)
+				continue
+			}
+			unrestricted := !r.IsRestrictedAccess
+			if err := GormDB.Create(&r).Error; err != nil {
+				log.Printf("[DB] could not seed role template %q: %v", r.Name, err)
+				continue
+			}
+			// Create replaces a false bool with the column default (true), so an
+			// unrestricted template must be switched back afterwards.
+			if unrestricted {
+				GormDB.Model(&RoleTemplate{}).Where("id = ?", r.ID).Update("is_restricted_access", false)
+			}
 		}
 	}
 
@@ -554,6 +634,7 @@ func seedDefaults() {
 		if err := GormDB.Where("name = ?", r.Name).First(&existing).Error; err != nil {
 			wantEnabled := r.Enabled
 			if err := GormDB.Create(&r).Error; err != nil {
+				log.Printf("[DB] could not seed alert rule %q: %v", r.Name, err)
 				continue
 			}
 			// Create replaces a false bool with the column default (true), so a

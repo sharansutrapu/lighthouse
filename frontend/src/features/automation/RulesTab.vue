@@ -10,13 +10,16 @@
       </div>
     </div>
 
-    <p v-if="loading && !rules.length" class="au-dim" role="status">Loading rules…</p>
-    <div v-else-if="error" class="au-callout bad" role="alert">
+    <p v-if="loading && !loaded" class="au-dim" role="status">Loading rules…</p>
+    <div v-else-if="error && !loaded" class="au-callout bad" role="alert">
       <p>Could not load the automation rules: {{ error }}</p>
       <button type="button" class="au-btn au-btn-sm" style="margin-top: 0.5rem" @click="load">Try again</button>
     </div>
 
     <template v-else>
+      <div v-if="error" class="au-callout warn" role="alert">
+        <p>Could not refresh the automation rules ({{ error }}). What you see may be out of date.</p>
+      </div>
       <section v-if="templates.length" class="au-stack" aria-labelledby="au-templates-h">
         <div class="au-row between">
           <h3 id="au-templates-h" style="margin: 0; font-size: 1rem">Start from a template</h3>
@@ -138,6 +141,7 @@ const emit = defineEmits(['show-log']);
 const rules = ref([]);
 const templates = ref([]);
 const loading = ref(true);
+const loaded = ref(false);
 const error = ref('');
 const showTemplates = ref(true);
 const wizard = ref(null);
@@ -146,6 +150,7 @@ const confirmBusy = ref(false);
 const busy = ref(0);
 const backtestFor = ref(null);
 let timer = null;
+let loadSeq = 0;
 let firstLoad = true;
 
 const confirmTitle = computed(() => {
@@ -165,17 +170,20 @@ function recentText(rule) {
 }
 
 async function load() {
+  const mine = ++loadSeq;
   loading.value = true;
   const [list, tpl] = await Promise.all([api('/api/automation/rules'), api('/api/automation/templates')]);
+  if (mine !== loadSeq) return;
   loading.value = false;
   if (list.ok) {
     rules.value = list.data ?? [];
     error.value = '';
+    loaded.value = true;
   } else {
     error.value = list.error;
   }
   if (tpl.ok) templates.value = tpl.data ?? [];
-  if (firstLoad) {
+  if (firstLoad && list.ok) {
     // Templates lead the page until there is a rule of one's own to look at.
     showTemplates.value = rules.value.length === 0;
     firstLoad = false;
@@ -197,7 +205,9 @@ async function act(rule, request, success) {
   const res = await request();
   busy.value = 0;
   if (res.ok) {
-    if (success) showToast(success.title, success.message, 'success');
+    // The server says so when a change put a live rule back into dry-run.
+    if (res.data?.notice) showToast('Rule changed', res.data.notice, 'warning');
+    else if (success) showToast(success.title, success.message, 'success');
   } else {
     showToast('Could not do that', res.error, 'error');
   }
@@ -241,5 +251,8 @@ onMounted(() => {
     if (!document.hidden && !wizard.value && !confirm.value) load();
   }, 30000);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  loadSeq += 1;
+});
 </script>

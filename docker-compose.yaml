@@ -3,6 +3,8 @@ services:
     build: .
     container_name: lighthouse
     ports:
+      # Published on every interface. Prefix with 127.0.0.1: to keep LightHouse
+      # local, or put a TLS reverse proxy in front of it.
       - "8888:8000"
     environment:
       - DB_PATH=${DB_PATH:-/app/data/lighthouse.db}
@@ -21,8 +23,16 @@ services:
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - CLIENT_ACCESS=${CLIENT_ACCESS:-strict}
       - TRUST_PROXY=${TRUST_PROXY:-false}
+      # Image scans export the image into this directory and mount it into the
+      # scanner container through the Docker daemon, so the path must be the
+      # same inside this container and on the Docker host (see the volume below).
+      - TRIVY_SCAN_DIR=/var/lib/lighthouse/scan
     volumes:
+      # SECURITY: access to the Docker socket is equivalent to root on the host.
+      # Only expose LightHouse to people you would trust with that, and keep it
+      # behind authentication and TLS.
       - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/lighthouse/scan:/var/lib/lighthouse/scan
       # Named volume ensures ALL data (DB, metrics, settings, audit logs, users)
       # persists across container restarts, image upgrades and docker-compose down/up.
       # DO NOT change this to a bind mount (./data) unless you understand the implications.

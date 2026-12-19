@@ -96,7 +96,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { api } from '../_shared/api.js';
 import { backtestSummary, decisionInfo, toneClass } from './forms.js';
 
@@ -113,6 +113,7 @@ const days = ref(7);
 const loading = ref(false);
 const error = ref('');
 const result = ref(null);
+let runSeq = 0;
 
 const canRun = computed(() => props.ready && (props.ruleId !== null || props.payload !== null));
 const summary = computed(() => backtestSummary(result.value));
@@ -120,13 +121,31 @@ const maxPerDay = computed(() => Math.max(1, ...(result.value?.per_day ?? []).ma
 const actualEntries = computed(() => Object.entries(result.value?.actual ?? {}).filter(([, n]) => n > 0));
 const when = (t) => new Date(t).toLocaleString();
 
+// A result describes the definition it replayed: once that changes it is
+// dropped, together with any request still in flight.
+watch(
+  () => JSON.stringify(props.payload),
+  () => {
+    runSeq += 1;
+    loading.value = false;
+    result.value = null;
+    error.value = '';
+  },
+);
+onBeforeUnmount(() => {
+  runSeq += 1;
+});
+
 async function run() {
+  if (loading.value) return;
+  const mine = ++runSeq;
   loading.value = true;
   error.value = '';
   const res =
     props.ruleId !== null
       ? await api(`/api/automation/rules/${props.ruleId}/backtest`, { method: 'POST', body: { days: days.value } })
       : await api('/api/automation/backtest', { method: 'POST', body: { ...props.payload, days: days.value } });
+  if (mine !== runSeq) return;
   loading.value = false;
   if (res.ok) {
     result.value = res.data;

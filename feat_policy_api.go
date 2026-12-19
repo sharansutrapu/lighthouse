@@ -105,8 +105,13 @@ func policyEnforceContainerCreate(ctx context.Context, cli *client.Client, claim
 func policyEnforceStackCompose(ctx context.Context, cli *client.Client, claims *UserClaims, stackName, composeYAML, envContent string, action string, isDeploy bool, approvalID uint) (PolicyEvalResult, uint, int, string) {
 	workloads, err := policyWorkloadsFromCompose(stackName, composeYAML, envContent)
 	if err != nil {
-		// On create/update, non-compose scalar drafts (e.g. "a1\n") are skipped
-		// here so syntax validation handles them without blocking draft saves.
+		// A deploy must never skip policy because the file could not be
+		// evaluated: the deploy tool may still accept what this parser refuses.
+		// Drafts (create/update) are let through so syntax validation reports
+		// the problem without blocking saves.
+		if isDeploy && !errors.Is(err, errEmptyCompose) {
+			return PolicyEvalResult{Decision: policyEffectDeny}, 0, http.StatusUnprocessableEntity, "Policy could not evaluate the compose file: " + err.Error()
+		}
 		return PolicyEvalResult{Allowed: true, Decision: "allow"}, 0, http.StatusOK, ""
 	}
 	for i := range workloads {
@@ -311,9 +316,9 @@ func handlePUTPolicyConfig() echo.HandlerFunc {
 			return nil
 		}
 		var in struct {
-			Profile           *string
-			AdminExempt       *bool
-			TeamApprovers     *bool
+			Profile       *string
+			AdminExempt   *bool
+			TeamApprovers *bool
 		}
 		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, policyMaxBodyBytes)
 		var rawMap map[string]json.RawMessage
@@ -570,6 +575,17 @@ func handleDELETEPolicyRule() echo.HandlerFunc {
 
 // ─── overrides ───────────────────────────────────────────────────────────────
 
+// policyRuleExists reports whether id names a built-in or stored custom rule.
+func policyRuleExists(id string) bool {
+	for _, bi := range policyBuiltInCatalog() {
+		if bi.Rule.ID == id {
+			return true
+		}
+	}
+	var n int64
+	return db.GormDB.Model(&PolicyRuleRecord{}).Where("rule_id = ?", id).Count(&n).Error == nil && n > 0
+}
+
 func handleGETPolicyOverrides() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
@@ -616,6 +632,9 @@ func handlePUTPolicyOverride() echo.HandlerFunc {
 		}
 		if in.ScopeType == "env" {
 			in.ScopeValue = NormalizeEnvironment(in.ScopeValue)
+		}
+		if !policyRuleExists(in.RuleID) {
+			return jsonError(c, http.StatusBadRequest, "rule_id does not match a policy rule")
 		}
 
 		ov := PolicyOverride{
@@ -890,7 +909,9 @@ func handlePOSTApprovalRequest() echo.HandlerFunc {
 		if in.Resource == "" {
 			in.Resource = in.OpID
 		}
-		if in.Resource == "" {
+		// create_request and stack payloads derive their own resource below.
+		derivesResource := in.CreateRequest != nil || (in.StackName != "" && in.ComposeContent != "")
+		if in.Resource == "" && !derivesResource {
 			return jsonError(c, http.StatusBadRequest, "resource or op_id is required")
 		}
 
@@ -945,7 +966,9 @@ func handlePOSTApprovalDecide(approve bool) echo.HandlerFunc {
 			Note string `json:"note"`
 		}
 		if c.Request().ContentLength != 0 {
-			_ = decodeStrictJSON(c, &in, 8<<10)
+			if !decodeStrictJSON(c, &in, 8<<10) {
+				return nil
+			}
 		}
 		req, code, err := policyDecideApproval(claims, id, approve, in.Note)
 		if err != nil {

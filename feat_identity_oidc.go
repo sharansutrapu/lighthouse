@@ -336,10 +336,18 @@ func parseJWK(k jwk) (crypto.PublicKey, bool) {
 		}
 		x, err1 := b64urlInt(k.X)
 		y, err2 := b64urlInt(k.Y)
-		if err1 != nil || err2 != nil || !elliptic.P256().IsOnCurve(x, y) {
+		if err1 != nil || err2 != nil || x.BitLen() > 256 || y.BitLen() > 256 {
 			return nil, false
 		}
-		return &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, true
+		point := make([]byte, 65)
+		point[0] = 4
+		x.FillBytes(point[1:33])
+		y.FillBytes(point[33:])
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), point)
+		if err != nil {
+			return nil, false
+		}
+		return pub, true
 	}
 	return nil, false
 }
@@ -443,13 +451,19 @@ func claimBool(claims map[string]interface{}, key string) bool {
 // ("realm_access.roles"), a list, or a single string.
 func extractGroups(claims map[string]interface{}, path string) []string {
 	var cur interface{} = claims
-	for _, part := range strings.Split(path, ".") {
-		m, ok := cur.(map[string]interface{})
-		if !ok {
-			return nil
-		}
-		if cur, ok = m[part]; !ok {
-			return nil
+	// A claim whose own name contains dots (a URL-style namespaced claim) wins
+	// over reading the same text as a nested path.
+	if v, ok := claims[path]; ok {
+		cur = v
+	} else {
+		for _, part := range strings.Split(path, ".") {
+			m, ok := cur.(map[string]interface{})
+			if !ok {
+				return nil
+			}
+			if cur, ok = m[part]; !ok {
+				return nil
+			}
 		}
 	}
 	var raw []string

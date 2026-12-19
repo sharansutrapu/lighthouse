@@ -24,6 +24,7 @@
 
           <button
             class="minimal-close-btn-glass"
+            aria-label="Close sidebar"
             @click="isSidebarHidden = true"
           >
             <svg
@@ -66,6 +67,7 @@
             class="mini-icon-btn"
             @click="toggleTheme"
             data-tooltip="Toggle Theme"
+            aria-label="Toggle theme"
           >
             <svg
               v-if="sharedState.theme === 'dark'"
@@ -104,6 +106,7 @@
             class="mini-icon-btn"
             @click="isSidebarHidden = true"
             data-tooltip="Collapse Sidebar"
+            aria-label="Collapse sidebar"
           >
             <svg
               viewBox="0 0 24 24"
@@ -122,6 +125,8 @@
             class="mini-icon-btn hide-mobile"
             :class="{ 'active-toggle': splitView }"
             @click="toggleSplitView"
+            :aria-pressed="splitView"
+            aria-label="Toggle split view"
             :data-tooltip="
               splitView ? 'Disable Split View' : 'Enable Split View'
             "
@@ -149,6 +154,7 @@
           <input
             v-model="searchQuery"
             type="text"
+            aria-label="Search containers"
             placeholder="Search containers..."
             style="background: transparent; border: none; outline: none; width: 100%; color: var(--text-main); font-size: 0.8rem;"
           />
@@ -161,9 +167,17 @@
           :key="`${c.node_id || sharedState.localNodeId || 'local'}:${c.id}`"
           class="resource-card group"
           :class="{ active: isVisible(c.id), unavailable: c.capabilities?.logs === false }"
+          role="button"
+          tabindex="0"
+          :aria-pressed="isVisible(c.id)"
+          :aria-label="`Stream logs for ${c.name}`"
           @click="toggleStream(c)"
+          @keydown.enter.self.prevent="toggleStream(c)"
+          @keydown.space.self.prevent="toggleStream(c)"
           @mouseenter="startLiveStats(c)"
           @mouseleave="stopLiveStats"
+          @focus="startLiveStats(c)"
+          @blur="stopLiveStats"
         >
           <!-- Status dot indicator -->
           <div class="card-status-dot" :class="c.state"></div>
@@ -222,6 +236,7 @@
     <button
       v-if="isSidebarHidden"
       class="fixed-open-trigger glass shadow-xl"
+      aria-label="Open resources sidebar"
       @click="isSidebarHidden = false"
     >
       <svg
@@ -314,8 +329,7 @@
 // string (?c=id1,id2&split=true) so a log view can be bookmarked/shared.
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { sharedState, showToast, fetchCurrentUser, toggleTheme } from "../utils/sharedState";
-import { secureStorage } from "../utils/storage";
+import { sharedState, showToast, toggleTheme } from "../utils/sharedState";
 import { apiFetch } from "../utils/apiFetch";
 import LogViewer from "../components/LogViewer.vue";
 
@@ -325,8 +339,8 @@ const router = useRouter();
 const formatBytes = (bytes) => {
   if (!bytes || bytes <= 0 || isNaN(bytes)) return "0B";
   const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const sizes = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(Math.max(Math.floor(Math.log(bytes) / Math.log(k)), 0), sizes.length - 1);
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + sizes[i];
 };
 
@@ -366,16 +380,14 @@ const stopLiveStats = () => {
 
 const fetchStatsNow = async (id) => {
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch(`/api/containers/${id}/stats-now`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await apiFetch(`/api/containers/${encodeURIComponent(id)}/stats-now`);
     if (res.ok) {
       const data = await res.json();
-      liveStats.value = { cpu: data.cpu, memory: data.memory };
+      // Ignore a late answer for a container that is no longer hovered.
+      if (activeLiveId.value === id) liveStats.value = { cpu: data.cpu, memory: data.memory };
     }
   } catch (err) {
-    console.error("Live stats fetch failed", err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    // The sidebar preview is best-effort; the next poll retries.
   }
 };
 
@@ -384,13 +396,13 @@ const filteredContainers = computed(() => {
   if (searchQuery.value) {
     const q = searchQuery.value.toLowerCase();
     list = list.filter(
-      (c) => c.name.toLowerCase().includes(q) || c.image.toLowerCase().includes(q),
+      (c) => (c.name || "").toLowerCase().includes(q) || (c.image || "").toLowerCase().includes(q),
     );
   }
   return [...list].sort((a, b) => {
     if (a.is_platform && !b.is_platform) return -1;
     if (!a.is_platform && b.is_platform) return 1;
-    return a.name.localeCompare(b.name);
+    return (a.name || "").localeCompare(b.name || "");
   });
 });
 const selectedIds = ref([]);
@@ -400,7 +412,7 @@ const splitView = ref(route.query.split === "true");
 // syncStateFromUrl reads the `c` (container ids) and `split` query params
 // into local state — called on mount and whenever the URL changes externally.
 const syncStateFromUrl = () => {
-  const urlParam = route.query.c;
+  const urlParam = Array.isArray(route.query.c) ? route.query.c.join(",") : route.query.c;
   if (!urlParam) {
     selectedIds.value = [];
     return;
@@ -414,7 +426,6 @@ const syncStateFromUrl = () => {
     return matches.length === 1 && matches[0].capabilities?.logs !== false;
   });
   splitView.value = route.query.split === "true";
-  console.log("[Logs] Synced IDs from URL:", selectedIds.value);
 };
 
 // Ensure we match containers even if short IDs are provided in the URL
@@ -441,16 +452,6 @@ const displayContainers = computed(() => {
     : [ordered[ordered.length - 1]].filter(Boolean);
 });
 
-watch(
-  () => containers.value,
-  () => {
-    if (selectedIds.value.length > 0) {
-      console.log("[Logs] Containers loaded, applying selection from URL");
-    }
-  },
-  { immediate: true },
-);
-
 const isVisible = (id) => displayContainers.value.some((c) => c.id === id);
 const gridClass = computed(() =>
   displayContainers.value.length > 1 ? "grid-dual" : "grid-single",
@@ -458,18 +459,19 @@ const gridClass = computed(() =>
 
 // fetchContainers loads the container list for the sidebar, then re-applies
 // any pending URL-based selection now that containers are available.
+let fetchSeq = 0;
 const fetchContainers = async () => {
+  const seq = ++fetchSeq;
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch("/api/containers", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await apiFetch("/api/containers");
     if (res.ok) {
-      containers.value = await res.json();
+      const data = await res.json();
+      if (seq !== fetchSeq) return;
+      containers.value = Array.isArray(data) ? data : [];
       syncStateFromUrl();
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    // Keep the last known list; the next heartbeat retries.
   }
 };
 
@@ -542,10 +544,14 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  fetchSeq += 1;
   if (statusInterval) clearInterval(statusInterval);
+  stopLiveStats();
 });
 
-watch(() => route.query, syncStateFromUrl);
+watch(() => route.query, () => {
+  if (route.path === "/logs") syncStateFromUrl();
+});
 </script>
 
 <style scoped>

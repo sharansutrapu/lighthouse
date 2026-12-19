@@ -250,3 +250,18 @@ func TestRegisterVolumeRoutes_Coverage(t *testing.T) {
 	RegisterVolumeRoutes(g, cli)
 	assert.NotNil(t, g)
 }
+
+func TestVolumePrune_OnlyAdministratorsMayPruneHostWide(t *testing.T) {
+	prevDelete := CanDelete
+	CanDelete = true
+	t.Cleanup(func() { CanDelete = prevDelete })
+	cli := mockDockerClientWithRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+		t.Errorf("docker must not be reached: %s %s", req.Method, req.URL.Path)
+		return nil, errors.New("unexpected request")
+	})
+	_, _, c, rec := setupEchoWithClaimsHelper(&UserClaims{ID: 2, Username: "user", CanDelete: true})
+	c.SetRequest(httptest.NewRequest(http.MethodPost, "/volumes/prune", strings.NewReader(`{}`)))
+
+	assert.NoError(t, handlePOSTVolumesPrune(cli)(c))
+	assert.Equal(t, http.StatusForbidden, rec.Code, "unused volumes belong to no visible container, so a restricted account cannot prune them")
+}

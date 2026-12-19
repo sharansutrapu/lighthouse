@@ -21,10 +21,11 @@
           <input
             type="text"
             v-model="searchQuery"
+            aria-label="Search networks"
             placeholder="Search networks..."
           />
         </div>
-        <button class="btn btn-warning" @click="pruneNetworks" :disabled="isLoading">
+        <button class="btn btn-warning" @click="pruneNetworks" :disabled="isLoading || confirmModal.show">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="18" height="18">
             <polyline points="3 6 5 6 21 6"></polyline>
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -35,7 +36,7 @@
     </div>
 
     <div class="content-wrapper">
-      <div v-if="isLoading" class="loading-state">
+      <div v-if="isLoading && networks.length === 0" class="loading-state" role="status" aria-label="Loading networks">
         <div class="spinner"></div>
       </div>
       
@@ -69,7 +70,14 @@
                 <span v-else class="text-mute">—</span>
               </td>
               <td data-label="Actions" class="text-right">
-                <button class="action-btn danger" @click="requestRemoveNetwork(net)" data-tooltip="Remove">
+                <button
+                  class="action-btn danger"
+                  :disabled="isBuiltinNetwork(net)"
+                  :title="isBuiltinNetwork(net) ? 'Built-in Docker networks cannot be removed' : undefined"
+                  :aria-label="`Remove network ${net.Name}`"
+                  @click="requestRemoveNetwork(net)"
+                  data-tooltip="Remove"
+                >
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="16" height="16">
                     <polyline points="3 6 5 6 21 6"></polyline>
                     <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -80,7 +88,7 @@
           </tbody>
           <tbody v-else>
             <tr>
-              <td :colspan="isHubMode ? 7 : 6" class="empty-state">No networks found.</td>
+              <td :colspan="isHubMode ? 7 : 6" class="empty-state">{{ loadError || 'No networks found.' }}</td>
             </tr>
           </tbody>
         </table>
@@ -88,8 +96,8 @@
     </div>
 
     <!-- Confirmation Modal -->
-    <div v-if="confirmModal.show" class="modal-overlay" @click.self="closeConfirm">
-      <div class="modal-content shadow-2xl">
+    <div v-if="confirmModal.show" class="modal-overlay" @click.self="!confirmModal.isProcessing && closeConfirm()">
+      <div ref="confirmRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="networks-confirm-title">
         <div :class="['modal-icon', confirmModal.type]">
           <svg v-if="confirmModal.type === 'error'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
             <polyline points="3 6 5 6 21 6"></polyline>
@@ -102,7 +110,7 @@
           </svg>
         </div>
         <div class="modal-text-center">
-          <h3>{{ confirmModal.title }}</h3>
+          <h3 id="networks-confirm-title">{{ confirmModal.title }}</h3>
           <p>{{ confirmModal.message }}</p>
           <div v-if="confirmModal.showRemoveContainers" class="modal-checkbox-wrapper" style="margin-top: 1rem; text-align: left;">
             <label class="checkbox-label" style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
@@ -113,8 +121,11 @@
           </div>
         </div>
         <div class="modal-actions">
-          <button class="modal-btn cancel" @click="closeConfirm">Cancel</button>
-          <button :class="['modal-btn confirm', confirmModal.type]" @click="executeConfirm">Confirm</button>
+          <button class="modal-btn cancel" :disabled="confirmModal.isProcessing" @click="closeConfirm">Cancel</button>
+          <button :class="['modal-btn confirm', confirmModal.type]" :disabled="confirmModal.isProcessing" @click="executeConfirm">
+            <span v-if="confirmModal.isProcessing">Processing...</span>
+            <span v-else>Confirm</span>
+          </button>
         </div>
       </div>
     </div>
@@ -124,14 +135,20 @@
 <script setup>
 // Docker network management page: list/search networks, remove one, or prune
 // all unused ones. Mirrors Images.vue/Volumes.vue's confirm-modal pattern.
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { apiFetch } from '../utils/apiFetch';
+import { apiFetch, getAPIError } from '../utils/apiFetch';
 import { sharedState, showToast } from '../utils/sharedState';
 import { useContainers } from '../composables/useContainers';
+import { useModalA11y } from '../composables/useModalA11y';
 
 const networks = ref([]);
 const isLoading = ref(true);
+const loadError = ref('');
+const confirmRef = ref(null);
+let disposed = false;
+let fetchSeq = 0;
+const isBuiltinNetwork = (net) => ['bridge', 'host', 'none'].includes(net.Name);
 const searchQuery = ref('');
 const route = useRoute();
 const router = useRouter();
@@ -186,17 +203,26 @@ watch(() => route.query.node, (node) => {
 
 // fetchNetworks loads the full network list from the backend.
 const fetchNetworks = async () => {
+  const seq = ++fetchSeq;
   isLoading.value = true;
   try {
     const res = await apiFetch('/api/networks');
+    if (seq !== fetchSeq || disposed) return;
     if (res.ok) {
       const data = await res.json();
+      if (seq !== fetchSeq || disposed) return;
       networks.value = Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []);
+      loadError.value = '';
+    } else {
+      loadError.value = await getAPIError(res, 'Failed to fetch networks.');
+      showToast('Error', loadError.value, 'error');
     }
   } catch (err) {
+    if (seq !== fetchSeq || disposed) return;
+    loadError.value = 'Failed to fetch networks. The server could not be reached.';
     showToast('Error', 'Failed to fetch networks', 'error');
   } finally {
-    isLoading.value = false;
+    if (seq === fetchSeq) isLoading.value = false;
   }
 };
 
@@ -209,7 +235,8 @@ const confirmModal = ref({
   type: 'warning',
   action: null,
   showRemoveContainers: false,
-  removeContainers: false
+  removeContainers: false,
+  isProcessing: false
 });
 
 // openConfirm configures and shows the confirmation modal for a destructive action.
@@ -221,7 +248,8 @@ const openConfirm = (title, message, type, action, showRemoveContainers = false)
     type, 
     action,
     showRemoveContainers,
-    removeContainers: false
+    removeContainers: false,
+    isProcessing: false
   };
 };
 
@@ -229,14 +257,21 @@ const openConfirm = (title, message, type, action, showRemoveContainers = false)
 const closeConfirm = () => {
   confirmModal.value.show = false;
   confirmModal.value.action = null;
+  confirmModal.value.isProcessing = false;
 };
 
 // executeConfirm runs the modal's pending action then closes it.
 const executeConfirm = async () => {
+  if (confirmModal.value.isProcessing) return;
   if (confirmModal.value.action) {
-    await confirmModal.value.action({
-      removeContainers: confirmModal.value.removeContainers
-    });
+    confirmModal.value.isProcessing = true;
+    try {
+      await confirmModal.value.action({
+        removeContainers: confirmModal.value.removeContainers
+      });
+    } finally {
+      confirmModal.value.isProcessing = false;
+    }
   }
   closeConfirm();
 };
@@ -251,8 +286,7 @@ const requestRemoveNetwork = (network) => {
         showToast('Success', 'Network removed', 'success');
         fetchNetworks();
       } else {
-        const err = await res.json();
-        showToast('Error', err.error || 'Failed to remove', 'error');
+        showToast('Error', await getAPIError(res, 'Failed to remove'), 'error');
       }
     } catch (err) {
       showToast('Error', 'Connection error', 'error');
@@ -288,9 +322,10 @@ const pruneNetworks = () => {
       if (failures.length > 0) {
         showToast('Prune incomplete', failures.join(' · '), 'error');
       } else {
-        showToast('Success', `Pruned networks on ${targets.length} node${targets.length === 1 ? '' : 's'}`, 'success');
+        const summary = `Pruned networks on ${targets.length} node${targets.length === 1 ? '' : 's'}`;
+        if (warnings.length > 0) showToast('Pruned with warnings', `${summary}. ${warnings.join(' · ')}`, 'warning');
+        else showToast('Success', summary, 'success');
       }
-      if (warnings.length > 0) showToast('Warning', warnings.join(' · '), 'warning');
       fetchNetworks();
     } catch (err) {
       showToast('Error', 'Connection error', 'error');
@@ -300,6 +335,14 @@ const pruneNetworks = () => {
 
 onMounted(() => {
   fetchNetworks();
+});
+
+useModalA11y(() => confirmModal.value.show, confirmRef, () => {
+  if (!confirmModal.value.isProcessing) closeConfirm();
+});
+
+onUnmounted(() => {
+  disposed = true;
 });
 </script>
 

@@ -260,7 +260,7 @@ func truncateText(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return clip(s, n) + "…"
 }
 
 // ScanImageFunc scans the image and returns Trivy's JSON report. The image is

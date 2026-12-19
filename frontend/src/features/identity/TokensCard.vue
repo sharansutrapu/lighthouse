@@ -125,6 +125,7 @@ const error = ref('');
 const busy = ref(false);
 const confirming = ref(null);
 const created = ref(null);
+let loadSeq = 0;
 
 const name = ref('');
 const days = ref(90);
@@ -145,15 +146,18 @@ const copy = async (text) => {
 };
 
 const load = async () => {
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
   const res = await api('/api/tokens');
+  if (seq !== loadSeq) return;
   loading.value = false;
   if (res.ok) tokens.value = res.data || [];
   else error.value = res.status === 403 ? 'Finish setting up two-factor authentication to manage tokens.' : res.error;
 };
 
 const create = async () => {
+  if (busy.value) return;
   formError.value = '';
   const trimmedName = name.value.trim();
   if (!trimmedName) {
@@ -185,6 +189,7 @@ const create = async () => {
 };
 
 const revoke = async (token) => {
+  if (busy.value) return;
   busy.value = true;
   const res = await api(`/api/tokens/${encodeURIComponent(token.id)}`, { method: 'DELETE' });
   busy.value = false;

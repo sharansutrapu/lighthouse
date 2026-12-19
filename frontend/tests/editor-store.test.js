@@ -307,3 +307,40 @@ test('changing a plan-relevant option re-plans', async () => {
   assert.equal(api.calls.plan[1].options.acceptAnonymousLoss, true);
   editor.stop();
 });
+
+test('reloading the same container keeps the form on screen', async () => {
+  const { editor, form } = await open();
+  const pending = editor.load();
+  assert.equal(editor.state.loading, false, 'no skeleton for a background reload');
+  assert.equal(editor.state.form, form);
+  assert.equal(await pending, true);
+  assert.notEqual(editor.state.form, form, 'the reloaded form replaces the old one');
+  editor.stop();
+});
+
+test('another container starts from a clean slate and an older answer is dropped', async () => {
+  let id = 'abc';
+  const releases = [];
+  const base = fakeApi();
+  const api = {
+    ...base,
+    getSpec: (requested) => new Promise((resolve) => {
+      releases.push(() => base.getSpec().then((res) => resolve({ ...res, data: { ...res.data, name: requested } })));
+    }),
+  };
+  const editor = useContainerEditor(() => id, { api, debounceMs: 5 });
+  const first = editor.load();
+  releases[0]();
+  assert.equal(await first, true);
+  id = 'def';
+  const second = editor.load();
+  assert.equal(editor.state.form, null);
+  assert.equal(editor.state.loading, true);
+  const third = editor.load();
+  releases[2]();
+  assert.equal(await third, true);
+  releases[1]();
+  assert.equal(await second, false, 'the superseded load reports nothing');
+  assert.equal(editor.state.info.name, 'def');
+  editor.stop();
+});

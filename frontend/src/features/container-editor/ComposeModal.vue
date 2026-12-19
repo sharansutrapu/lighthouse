@@ -2,12 +2,13 @@
   <EditorModal :title="`Compose service for ${container.name}`" size="lg" @close="$emit('close')">
     <div v-if="loading" class="ce-skeleton" role="status" aria-label="Preparing the compose file"></div>
 
-    <div v-else-if="error" class="ce-banner ce-banner-error">
+    <div v-else-if="error" class="ce-banner ce-banner-error" role="alert">
       <strong>The compose file could not be created</strong>
       {{ error }}
     </div>
 
     <template v-else>
+      <p v-if="copyError" class="ce-error" role="alert">{{ copyError }}</p>
       <ul v-if="warnings.length" class="ce-findings" aria-label="Notes about the export">
         <li v-for="warning in warnings" :key="warning" class="ce-finding">
           <span class="badge badge-warning">note</span>
@@ -29,7 +30,7 @@
 <script setup>
 // The container as a Compose service. Secrets are replaced by ${NAME}
 // placeholders on the server, so the file is safe to keep in version control.
-import { onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { editorApi } from './editorApi.js';
 import EditorModal from './EditorModal.vue';
 import './editor.css';
@@ -42,10 +43,12 @@ defineEmits(['close']);
 
 const loading = ref(true);
 const error = ref('');
+const copyError = ref('');
 const yaml = ref('');
 const service = ref('');
 const warnings = ref([]);
 const copied = ref(false);
+let copiedTimer = null;
 
 onMounted(async () => {
   const res = await props.api.compose(props.container.id);
@@ -59,13 +62,17 @@ onMounted(async () => {
   warnings.value = Array.isArray(res.data?.warnings) ? res.data.warnings : [];
 });
 
+onBeforeUnmount(() => clearTimeout(copiedTimer));
+
 async function copy() {
+  copyError.value = '';
   try {
     await navigator.clipboard.writeText(yaml.value);
     copied.value = true;
-    setTimeout(() => { copied.value = false; }, 2500);
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => { copied.value = false; }, 2500);
   } catch {
-    error.value = 'The clipboard is not available here. Select the text and copy it by hand.';
+    copyError.value = 'The clipboard is not available here. Select the text and copy it by hand.';
   }
 }
 
@@ -74,7 +81,10 @@ function download() {
   const link = document.createElement('a');
   link.href = url;
   link.download = `${service.value || 'service'}.compose.yaml`;
+  document.body.appendChild(link);
   link.click();
-  URL.revokeObjectURL(url);
+  link.remove();
+  // Some browsers start the download after the click returns.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 </script>

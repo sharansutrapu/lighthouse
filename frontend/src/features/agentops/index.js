@@ -18,7 +18,8 @@ export default {
     },
   ],
   nav: [
-    { label: 'Agents', to: '/admin/agents', icon: 'bot', visible: (u) => !!u?.is_admin, order: 80 },
+    { label: 'Agents', to: '/admin/agents', icon: 'shield', section: 'admin', visible: (u) => !!u?.is_admin, order: 80 },
+    { label: 'AI Assists', to: '/admin/ai', icon: 'bot', section: 'admin', visible: (u) => !!u?.is_admin, order: 81 },
   ],
   slots: [],
 }

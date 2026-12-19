@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -358,7 +359,9 @@ func RunOperation(ctx context.Context, cli *client.Client, actor Actor, opID str
 			report.Run.Findings = string(b)
 		}
 		if db.GormDB != nil {
-			_ = db.GormDB.Create(&report.Run).Error
+			if err := db.GormDB.Create(&report.Run).Error; err != nil {
+				log.Printf("[ops] could not record run of %s: %v", op.ID, err)
+			}
 		}
 		return report
 	}

@@ -17,3 +17,8 @@ test('groupToolsByScope groups tools by scope', () => {
   assert.equal(g['mcp:admin'].length, 1)
   assert.equal(g['mcp:write'].length, 0)
 })
+
+test('groupToolsByScope orders tools by name', () => {
+  const g = groupToolsByScope([{ name: 'b', scope: 'mcp:read' }, { name: 'a', scope: 'mcp:read' }])
+  assert.deepEqual(g['mcp:read'].map((t) => t.name), ['a', 'b'])
+})

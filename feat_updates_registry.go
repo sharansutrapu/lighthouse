@@ -396,7 +396,7 @@ func (rc *updatesRegistryClient) CheckDigest(ctx context.Context, imageRef strin
 		if resp.StatusCode == http.StatusUnauthorized && authHeader == "" {
 			challenge := resp.Header.Get("Www-Authenticate")
 			_ = resp.Body.Close()
-			tokHeader, authErr := rc.authenticate(ctx, challenge, reg)
+			tokHeader, authErr := rc.authenticate(ctx, challenge, reg, updatesHostOnly(apiHost))
 			if authErr != nil {
 				return updatesRegistryResult{}, authErr
 			}
@@ -547,7 +547,34 @@ func (rc *updatesRegistryClient) resolvePlatformDigest(ctx context.Context, mani
 
 var updatesAuthParamRE = regexp.MustCompile(`([a-zA-Z0-9_]+)="([^"]*)"`)
 
-func (rc *updatesRegistryClient) authenticate(ctx context.Context, challenge string, reg *db.Registry) (string, error) {
+func updatesHostOnly(hostPort string) string {
+	if h, _, err := net.SplitHostPort(hostPort); err == nil {
+		return h
+	}
+	return strings.Trim(hostPort, "[]")
+}
+
+// updatesSameSite reports whether two hostnames belong to the same site: equal,
+// one a subdomain of the other, or sharing their last two labels
+// (registry-1.docker.io and auth.docker.io). Registry credentials are only
+// sent to a token endpoint that passes this check.
+func updatesSameSite(a, b string) bool {
+	a, b = strings.ToLower(strings.TrimSuffix(a, ".")), strings.ToLower(strings.TrimSuffix(b, "."))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b || strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a) {
+		return true
+	}
+	if net.ParseIP(a) != nil || net.ParseIP(b) != nil {
+		return false
+	}
+	la, lb := strings.Split(a, "."), strings.Split(b, ".")
+	return len(la) >= 2 && len(lb) >= 2 &&
+		la[len(la)-1] == lb[len(lb)-1] && la[len(la)-2] == lb[len(lb)-2]
+}
+
+func (rc *updatesRegistryClient) authenticate(ctx context.Context, challenge string, reg *db.Registry, registryHost string) (string, error) {
 	challenge = strings.TrimSpace(challenge)
 	if challenge == "" {
 		return "", errors.New("registry authentication required")
@@ -592,8 +619,9 @@ func (rc *updatesRegistryClient) authenticate(ctx context.Context, challenge str
 	if err != nil {
 		return "", err
 	}
-	// Attach credentials ONLY when the stored registry matches the image host.
-	if reg != nil && reg.Username != "" {
+	// Attach credentials ONLY when the stored registry matches the image host
+	// and the token endpoint belongs to the same site as the registry.
+	if reg != nil && reg.Username != "" && updatesSameSite(u.Hostname(), registryHost) {
 		req.SetBasicAuth(reg.Username, reg.Password)
 	}
 	resp, err := rc.httpClient.Do(req)

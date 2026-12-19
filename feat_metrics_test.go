@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,9 +32,8 @@ func TestMetrics_RatesAndCounterReset(t *testing.T) {
 	assert.InDelta(t, 10.0, rates[2].NetRxRate, 0.01)
 	assert.InDelta(t, 150.0, rates[2].NetTxRate, 0.01)
 	assert.InDelta(t, 120.0, rates[2].DiskWriteRate, 0.01)
-	// Cumulative counter reset helper clamps negative deltas to 0.
-	assert.Equal(t, 0.0, metricsCounterDeltaRate(2000, 300, 10))
-	assert.InDelta(t, 50.0, metricsCounterDeltaRate(1000, 1500, 10), 0.01)
+	// Negative (reset) deltas clamp to 0.
+	assert.Equal(t, 0.0, metricsNonNegRate(-300, 10))
 }
 
 func TestMetrics_RollupResolutionAndAggregation(t *testing.T) {
@@ -74,6 +74,8 @@ func TestMetrics_PrometheusFormatAndEscaping(t *testing.T) {
 }
 
 func TestMetrics_CheckSSRFAndUptimeMath(t *testing.T) {
+	setupMCPAuthzDB(t)
+	require.NoError(t, db.GormDB.AutoMigrate(&MetricsCheckResult{}))
 	containerHosts := map[string]bool{"web": true}
 	assert.NoError(t, metricsValidateCheckTarget(context.Background(), "http", "http://web:8080/health", containerHosts))
 	assert.Error(t, metricsValidateCheckTarget(context.Background(), "http", "http://127.0.0.1:8080/health", containerHosts))
@@ -81,14 +83,17 @@ func TestMetrics_CheckSSRFAndUptimeMath(t *testing.T) {
 	assert.Error(t, metricsValidateCheckTarget(context.Background(), "tcp", "localhost:6379", containerHosts))
 
 	now := time.Now().UTC()
-	results := []MetricsCheckResult{
-		{CheckedAt: now.Add(-1 * time.Hour), Success: true},
-		{CheckedAt: now.Add(-2 * time.Hour), Success: true},
-		{CheckedAt: now.Add(-3 * time.Hour), Success: false},
-		{CheckedAt: now.Add(-4 * time.Hour), Success: true},
-	}
-	u24, _, _ := metricsComputeUptimePct(results, now)
+	require.NoError(t, db.GormDB.Create(&MetricsCheckResult{CheckID: 7, CheckedAt: now.Add(-1 * time.Hour), Success: true}).Error)
+	require.NoError(t, db.GormDB.Create(&MetricsCheckResult{CheckID: 7, CheckedAt: now.Add(-2 * time.Hour), Success: true}).Error)
+	require.NoError(t, db.GormDB.Create(&MetricsCheckResult{CheckID: 7, CheckedAt: now.Add(-3 * time.Hour), Success: false}).Error)
+	require.NoError(t, db.GormDB.Create(&MetricsCheckResult{CheckID: 7, CheckedAt: now.Add(-4 * time.Hour), Success: true}).Error)
+	require.NoError(t, db.GormDB.Create(&MetricsCheckResult{CheckID: 7, CheckedAt: now.Add(-48 * time.Hour), Success: false}).Error)
+	u24, u7, u30 := metricsCheckUptime(7, now)
 	assert.InDelta(t, 75.0, u24, 0.01)
+	assert.InDelta(t, 60.0, u7, 0.01)
+	assert.InDelta(t, 60.0, u30, 0.01)
+	u24, _, _ = metricsCheckUptime(999, now)
+	assert.Equal(t, -1.0, u24)
 }
 
 func TestMetrics_CapacityAdviceForecastAndAuthz(t *testing.T) {
@@ -143,4 +148,57 @@ func TestMetrics_TimelineVisibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	assert.Equal(t, "web", events[0].Subject)
+}
+
+func TestMetrics_RecentHostSamplesKeepsNewestAndForecastThins(t *testing.T) {
+	setupMCPAuthzDB(t)
+	base := time.Now().UTC().Add(-10 * time.Hour)
+	for i := 0; i < 10; i++ {
+		require.NoError(t, db.GormDB.Create(&HostSample{Time: base.Add(time.Duration(i) * time.Hour), FsUsedBytes: int64(i), FsTotalBytes: 100}).Error)
+	}
+	got, err := metricsRecentHostSamples(base.Add(-time.Hour), 4)
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	assert.Equal(t, int64(6), got[0].FsUsedBytes, "the cap trims the oldest samples, not the newest")
+	assert.Equal(t, int64(9), got[3].FsUsedBytes)
+
+	var many []HostSample
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 2000; i++ {
+		many = append(many, HostSample{Time: start.Add(time.Duration(i) * 5 * time.Minute), FsUsedBytes: int64(i) * (10 << 20), FsTotalBytes: 100 << 30})
+	}
+	fc := metricsComputeDiskForecast(many)
+	require.NotNil(t, fc.DaysUntilFull)
+	assert.InDelta(t, 2880.0, fc.DailyGrowthBytes/(1<<20), 1.0, "growth is 10 MiB per 5 minutes")
+}
+
+func TestMetrics_GuardedDialBlocksRebindingAndZeroNet(t *testing.T) {
+	orig := metricsLookupIP
+	t.Cleanup(func() { metricsLookupIP = orig })
+	metricsLookupIP = func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP("127.0.0.1")}, nil
+	}
+	_, err := metricsGuardedDial(context.Background(), &net.Dialer{Timeout: time.Second}, "tcp", "rebind.example:80", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blocked IP 127.0.0.1", "every resolved address must pass the policy")
+	assert.True(t, metricsIsDisallowedIP(net.ParseIP("0.1.2.3")))
+	assert.False(t, metricsIsDisallowedIP(net.ParseIP("93.184.216.34")))
+}
+
+func TestMetrics_RollupCycleDoesNotOverwriteHourWithPartialData(t *testing.T) {
+	setupMCPAuthzDB(t)
+	now := time.Date(2026, 3, 1, 10, 30, 0, 0, time.UTC)
+	hour8 := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	require.NoError(t, db.GormDB.Create(&StatRollup{Scope: "container", Subject: "c1", Bucket: metricsRollupBucket1h, BucketStart: hour8, Samples: 99}).Error)
+	for _, ts := range []time.Time{hour8.Add(10 * time.Minute), hour8.Add(40 * time.Minute), now.Add(-20 * time.Minute)} {
+		require.NoError(t, db.GormDB.Create(&db.Stat{ContainerID: "c1", CPU: 5, Memory: 100, Timestamp: ts}).Error)
+	}
+	metricsRunRollupsCycle(now)
+
+	var old StatRollup
+	require.NoError(t, db.GormDB.Where("subject = ? AND bucket = ? AND bucket_start = ?", "c1", metricsRollupBucket1h, hour8).First(&old).Error)
+	assert.Equal(t, 99, old.Samples, "a bucket only partly covered by the window is left alone")
+	var cur StatRollup
+	require.NoError(t, db.GormDB.Where("subject = ? AND bucket = ? AND bucket_start = ?", "c1", metricsRollupBucket1h, now.Truncate(time.Hour)).First(&cur).Error)
+	assert.Equal(t, 1, cur.Samples)
 }

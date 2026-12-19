@@ -71,6 +71,18 @@ export function formatEpss(value) {
 
 // ─── findings ────────────────────────────────────────────────────────────────
 
+// safeHttpUrl keeps only http(s) links: advisory URLs come from the scanner's
+// vulnerability data and end up in an href, where a javascript: URL would run.
+export function safeHttpUrl(value) {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const u = new URL(value);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
 // flattenFindings lists every vulnerability of a parsed Trivy report with the
 // fields the UI shows. Enrichment fields are optional: a report fetched without
 // ?enrich=1 simply has no priority.
@@ -89,7 +101,7 @@ export function flattenFindings(data) {
         fixed: v.FixedVersion ?? '',
         severity: normalizeSeverity(v.Severity),
         title: v.Title ?? '',
-        url: v.PrimaryURL ?? '',
+        url: safeHttpUrl(v.PrimaryURL),
         fix,
         epss: v.epss ?? null,
         percentile: v.epss_percentile ?? null,
@@ -208,7 +220,7 @@ export function diffRows(diff, { showUnchanged = false } = {}) {
         fixed: f.fixed_version ?? '',
         severity: normalizeSeverity(f.severity),
         title: f.title ?? '',
-        url: f.primary_url ?? '',
+        url: safeHttpUrl(f.primary_url),
         priority: Number.isFinite(f.priority) ? f.priority : null,
         kev: f.kev === true,
         epss: f.epss ?? null,

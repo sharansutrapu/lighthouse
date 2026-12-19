@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"fmt"
 	"html"
@@ -92,11 +93,11 @@ func init() {
 		Collect: func(ctx context.Context, cli *client.Client, scope ReportScope) ReportSectionData {
 			var count int64
 			if db.GormDB != nil {
-				_ = db.GormDB.Model(&db.AlertHistory{}).Where("created_at >= ?", scope.Since).Count(&count).Error
+				_ = db.GormDB.Model(&db.AlertHistory{}).Where("timestamp >= ?", scope.Since).Count(&count).Error
 			}
 			return ReportSectionData{
 				ID: "incidents", Title: "Alerts & Incidents",
-				Summary: fmt.Sprintf("%d alert events since %s", count, scope.Since.Format("2006-01-02")),
+				Summary: fmt.Sprintf("%d alert events since %s", count, scope.Since.UTC().Format("2006-01-02 15:04 UTC")),
 				Metrics: map[string]interface{}{"alert_events": count},
 			}
 		},
@@ -107,7 +108,7 @@ func init() {
 		Collect: func(ctx context.Context, cli *client.Client, scope ReportScope) ReportSectionData {
 			var count int64
 			if db.GormDB != nil {
-				_ = db.GormDB.Model(&db.AuditLog{}).Where("created_at >= ?", scope.Since).Count(&count).Error
+				_ = db.GormDB.Model(&db.AuditLog{}).Where("timestamp >= ?", scope.Since).Count(&count).Error
 			}
 			return ReportSectionData{
 				ID: "changes", Title: "Audit Changes",
@@ -122,7 +123,7 @@ func init() {
 		Collect: func(ctx context.Context, cli *client.Client, scope ReportScope) ReportSectionData {
 			var scans int64
 			if db.GormDB != nil {
-				_ = db.GormDB.Model(&db.ImageScanResult{}).Count(&scans).Error
+				_ = db.GormDB.Model(&db.ImageScanResult{}).Select("COUNT(DISTINCT image)").Scan(&scans).Error
 			}
 			return ReportSectionData{
 				ID: "security", Title: "Image Vulnerability Scans",
@@ -155,14 +156,31 @@ func init() {
 	RegisterReportSection(ReportSection{
 		ID: "capacity", Title: "Host Capacity", Order: 60,
 		Collect: func(ctx context.Context, cli *client.Client, scope ReportScope) ReportSectionData {
-			var stat db.SystemStat
+			var agg struct {
+				Samples int64
+				AvgCPU  sql.NullFloat64
+				MaxCPU  sql.NullFloat64
+				MaxMem  sql.NullInt64
+			}
 			if db.GormDB != nil {
-				_ = db.GormDB.Order("timestamp DESC").First(&stat).Error
+				_ = db.GormDB.Model(&db.SystemStat{}).
+					Select("COUNT(*) AS samples, AVG(cpu) AS avg_cpu, MAX(cpu) AS max_cpu, MAX(memory) AS max_mem").
+					Where("node_id = ? AND timestamp >= ?", NodeID, scope.Since).
+					Scan(&agg).Error
+			}
+			summary := "No host samples recorded in this window"
+			if agg.Samples > 0 {
+				summary = fmt.Sprintf("CPU avg %.1f%% / peak %.1f%%, peak memory %d MiB", agg.AvgCPU.Float64, agg.MaxCPU.Float64, agg.MaxMem.Int64/(1024*1024))
 			}
 			return ReportSectionData{
 				ID: "capacity", Title: "Host Capacity",
-				Summary: fmt.Sprintf("Latest CPU %.1f%%, Mem %d MB", stat.CPU, stat.Memory/(1024*1024)),
-				Metrics: map[string]interface{}{"cpu_percent": stat.CPU, "memory_bytes": stat.Memory},
+				Summary: summary,
+				Metrics: map[string]interface{}{
+					"samples":           agg.Samples,
+					"cpu_avg_percent":   agg.AvgCPU.Float64,
+					"cpu_peak_percent":  agg.MaxCPU.Float64,
+					"memory_peak_bytes": agg.MaxMem.Int64,
+				},
 			}
 		},
 	})
@@ -194,16 +212,27 @@ func init() {
 			if db.GormDB != nil {
 				_ = db.GormDB.Model(&db.AlertHistory{}).
 					Select("rule_name, count(*) as cnt").
-					Where("created_at >= ?", scope.Since).
+					Where("timestamp >= ?", scope.Since).
 					Group("rule_name").
-					Order("cnt DESC").
+					Order("cnt DESC, rule_name ASC").
 					Limit(5).
 					Scan(&top).Error
 			}
+			summary := "No alerts fired in this window"
+			rules := make([]map[string]interface{}, 0, len(top))
+			if len(top) > 0 {
+				parts := make([]string, 0, len(top))
+				for _, r := range top {
+					name := defaultString(r.RuleName, "(unnamed)")
+					parts = append(parts, fmt.Sprintf("%s (%d)", name, r.Cnt))
+					rules = append(rules, map[string]interface{}{"rule": name, "alerts": r.Cnt})
+				}
+				summary = "Top rules: " + strings.Join(parts, ", ")
+			}
 			return ReportSectionData{
 				ID: "noisy_alerts", Title: "Noisy Alert Rules",
-				Summary: fmt.Sprintf("%d active alert rules in window", len(top)),
-				Metrics: map[string]interface{}{"top_rules_count": len(top)},
+				Summary: summary,
+				Metrics: map[string]interface{}{"top_rules": rules},
 			}
 		},
 	})
@@ -222,9 +251,10 @@ func parseReportWindow(w string) (string, time.Duration) {
 
 func buildOpsReport(ctx context.Context, cli *client.Client, window string, tenantLabel string) OpsReport {
 	win, dur := parseReportWindow(window)
+	// Rows are stored with local timestamps, so the cutoff stays local too.
 	scope := ReportScope{
 		Window:      win,
-		Since:       time.Now().UTC().Add(-dur),
+		Since:       time.Now().Add(-dur),
 		TenantLabel: tenantLabel,
 	}
 

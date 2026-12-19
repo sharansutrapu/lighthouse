@@ -12,8 +12,8 @@ import (
 
 	"lighthouse/db"
 
-	"github.com/moby/moby/client"
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
 )
 
 const onboardingRetainSnapshots = 5
@@ -70,6 +70,9 @@ func createUpgradeSnapshot() (SnapshotInfo, error) {
 	if err != nil {
 		return SnapshotInfo{}, err
 	}
+	// VACUUM INTO creates the file with the process umask; a snapshot holds the
+	// same secrets as the live database.
+	_ = os.Chmod(dest, 0o600)
 	pruneUpgradeSnapshots(dir, onboardingRetainSnapshots)
 	return SnapshotInfo{
 		Filename:  name,
@@ -80,19 +83,21 @@ func createUpgradeSnapshot() (SnapshotInfo, error) {
 }
 
 func copyFileAtomic(src, dst string) error {
-	in, err := os.Open(src)
+	// src and dst come from the operator (DB_PATH, the CLI arguments or the data
+	// directory), never from a request.
+	in, err := os.Open(src) // #nosec G304 G703
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
 	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		_ = out.Close()
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -149,7 +154,7 @@ func pruneUpgradeSnapshots(dir string, keep int) {
 func handleGETUpgradeSnapshots() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		list, err := listUpgradeSnapshots(onboardingSnapshotDir())
 		if err != nil {
@@ -166,7 +171,7 @@ func handlePOSTUpgradeSnapshot() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		snap, err := createUpgradeSnapshot()
 		if err != nil {
@@ -198,13 +203,13 @@ func runRollbackDBCLI(args []string) error {
 		return fmt.Errorf("usage: lighthouse rollback-db <snapshot-file>")
 	}
 	snapPath := filepath.Clean(args[0])
-	f, err := os.Open(snapPath)
+	f, err := os.Open(snapPath) // #nosec G304 G703 -- the snapshot path is the operator's CLI argument
 	if err != nil {
 		return fmt.Errorf("open snapshot: %w", err)
 	}
 	hdr := make([]byte, 16)
 	_, err = io.ReadFull(f, hdr)
-	f.Close()
+	_ = f.Close()
 	if err != nil || string(hdr) != "SQLite format 3\x00" {
 		return fmt.Errorf("%s is not a valid SQLite 3 database file", snapPath)
 	}

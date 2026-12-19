@@ -10,8 +10,8 @@
       </div>
     </div>
 
-    <p v-if="loading && !schedules.length" class="au-dim" role="status">Loading schedules…</p>
-    <div v-else-if="error" class="au-callout bad" role="alert">
+    <p v-if="loading && !loaded" class="au-dim" role="status">Loading schedules…</p>
+    <div v-else-if="error && !loaded" class="au-callout bad" role="alert">
       <p>Could not load the schedules: {{ error }}</p>
       <button type="button" class="au-btn au-btn-sm" style="margin-top: 0.5rem" @click="load">Try again</button>
     </div>
@@ -21,7 +21,11 @@
       <button type="button" class="au-btn au-btn-primary" @click="editor = { schedule: null }">Create a schedule</button>
     </div>
 
-    <div v-else class="au-stack" role="list" aria-label="Schedules">
+    <div v-else class="au-stack">
+      <div v-if="error" class="au-callout warn" role="alert">
+        <p>Could not refresh the schedules ({{ error }}). What you see may be out of date.</p>
+      </div>
+      <div class="au-stack" role="list" aria-label="Schedules">
       <article v-for="s in schedules" :key="s.id" class="au-card au-stack" role="listitem">
         <div class="au-row between">
           <div class="au-row">
@@ -74,6 +78,7 @@
           <button type="button" class="au-btn au-btn-sm au-btn-danger" :disabled="busy === s.id" @click="confirmDelete = s">Delete</button>
         </div>
       </article>
+      </div>
     </div>
 
     <ScheduleEditor v-if="editor" :schedule="editor.schedule" :operations="operations" @close="editor = null" @saved="onSaved" />
@@ -107,6 +112,7 @@ defineProps({
 
 const schedules = ref([]);
 const loading = ref(true);
+const loaded = ref(false);
 const error = ref('');
 const editor = ref(null);
 const confirmRun = ref(null);
@@ -115,6 +121,7 @@ const confirmBusy = ref(false);
 const busy = ref(0);
 const results = reactive({});
 let timer = null;
+let loadSeq = 0;
 
 const paramText = (s) =>
   Object.entries(s.params ?? {})
@@ -122,12 +129,15 @@ const paramText = (s) =>
     .join(', ');
 
 async function load() {
+  const mine = ++loadSeq;
   loading.value = true;
   const res = await api('/api/schedules');
+  if (mine !== loadSeq) return;
   loading.value = false;
   if (res.ok) {
     schedules.value = res.data ?? [];
     error.value = '';
+    loaded.value = true;
   } else {
     error.value = res.error;
   }
@@ -194,5 +204,8 @@ onMounted(() => {
     if (!document.hidden && !editor.value && !confirmRun.value && !confirmDelete.value) load();
   }, 30000);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  loadSeq += 1;
+});
 </script>

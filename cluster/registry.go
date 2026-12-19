@@ -147,12 +147,6 @@ func (r *nodeRegistry) load() {
 	r.mu.Unlock()
 }
 
-func (r *nodeRegistry) reset() {
-	r.mu.Lock()
-	r.nodes, r.persisted, r.conns, r.loadedFor = map[string]*NodeInfo{}, map[string]time.Time{}, map[string]connInfo{}, nil
-	r.mu.Unlock()
-}
-
 // registryAdmit reports whether a node may be added to the registry.
 func registryAdmit(nodeID string) bool {
 	registry := reg()
@@ -175,7 +169,7 @@ func registryNoteConnect(nodeID, ip string, auth spokeAuth) {
 		registry.nodes[nodeID] = info
 	}
 	info.LastSeenAt, info.LastIP, info.AuthMethod = now, ip, auth.method
-	registry.conns[nodeID] = connInfo{method: auth.method, tokenID: auth.tokenID}
+	registry.conns[nodeID] = connInfo(auth)
 	registry.persisted[nodeID] = now
 	registry.mu.Unlock()
 	persistNode(nodeID, map[string]interface{}{"status": "online", "last_ip": ip, "last_seen_at": now, "auth_method": auth.method})

@@ -113,7 +113,8 @@ export function buildMcpConfig(origin, token = '<YOUR_TOKEN>') {
     mcpServers: {
       'lighthouse-mcp': {
         command: 'npx',
-        args: ['-y', '@cloudmcp/connect', '--url', `${origin}/api/mcp/sse`, '--header', `Authorization: Bearer ${token}`],
+        args: ['-y', 'mcp-remote', `${origin}/api/mcp/sse`, '--transport', 'sse-only', '--header', 'Authorization:${AUTH_HEADER}'],
+        env: { AUTH_HEADER: `Bearer ${token}` },
       },
     },
   }, null, 2);

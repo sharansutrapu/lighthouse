@@ -473,6 +473,10 @@ func newEventCursor(in backtestInput, sim *backtestSim, target autoTarget, event
 				}
 				*considered++
 				deaths = append(deaths, ev.Time)
+				window := time.Duration(p.WindowMinutes) * time.Minute
+				for len(deaths) > 0 && ev.Time.Sub(deaths[0]) > window {
+					deaths = deaths[1:]
+				}
 				if ok, _, reason := evalRestartLoop(p, deaths, ev.Time); ok {
 					if decision, _ := sim.consider(target, ev.Time, reason); decision == backtestWouldFire {
 						deaths = nil // after acting, a new loop needs fresh deaths

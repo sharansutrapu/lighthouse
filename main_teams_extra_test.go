@@ -116,6 +116,27 @@ func TestHandlePUTTeamsId_RoleTemplateBranches(t *testing.T) {
 	})
 }
 
+func TestHandlePUTTeamsId_RejectsBlankNameUnknownTeamAndBadPattern(t *testing.T) {
+	assert.NoError(t, db.InitDB(":memory:"))
+	assert.NoError(t, db.GormDB.Create(&db.Team{Name: "team-x"}).Error)
+
+	put := func(id string, f url.Values) int {
+		req := httptest.NewRequest(http.MethodPut, "/teams/"+id, strings.NewReader(f.Encode()))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
+		rec := httptest.NewRecorder()
+		c := echo.New().NewContext(req, rec)
+		c.SetParamNames("id")
+		c.SetParamValues(id)
+		assert.NoError(t, handlePUTTeamsId()(c))
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusBadRequest, put("1", url.Values{"name": {"  "}}))
+	assert.Equal(t, http.StatusBadRequest, put("1", url.Values{"name": {"team-x"}, "allowed_containers": {"(unclosed"}}))
+	assert.Equal(t, http.StatusNotFound, put("4242", url.Values{"name": {"ghost"}}))
+	assert.Equal(t, http.StatusOK, put("1", url.Values{"name": {"team-x"}, "allowed_containers": {"web-*"}}))
+}
+
 func TestHandleGETTeams_NeverReturnsWebhookURLs(t *testing.T) {
 	assert.NoError(t, db.InitDB(":memory:"))
 	db.GormDB.Create(&db.Team{

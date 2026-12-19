@@ -210,7 +210,11 @@ func handlePOSTApplyUpdateWithRollback(cli *client.Client) echo.HandlerFunc {
 			Force:  req.Force,
 		})
 		if report == nil {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": opErr.Error()})
+			msg := "Update could not be started"
+			if opErr != nil {
+				msg = opErr.Error()
+			}
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": msg})
 		}
 		if req.DryRun {
 			return c.JSON(statusForReport(report, opErr), report)

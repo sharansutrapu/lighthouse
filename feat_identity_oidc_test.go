@@ -387,6 +387,7 @@ func TestOIDCLoginRedirectsWithPKCEStateAndNonce(t *testing.T) {
 	c := fx.start("198.18.0.1")
 	assert.Equal(t, "https://lighthouse.example.com"+oidcCallbackPath, c.loc.Query().Get("redirect_uri"))
 	assert.Equal(t, "openid groups offline_access", c.loc.Query().Get("scope"))
+	assert.True(t, c.cookie.Secure, "an https public URL makes the flow cookie Secure even when the proxy hides the scheme")
 }
 
 func TestOIDCHappyPathLinksByVerifiedEmail(t *testing.T) {
@@ -839,6 +840,16 @@ func TestOIDCLoginAttemptsAreRateLimited(t *testing.T) {
 	assert.True(t, strings.HasPrefix(rec.Header().Get("Location"), "/login?error="))
 	assert.Contains(t, rec.Header().Get("Location"), "Too+many")
 	assert.Equal(t, "/authorize", mustLocation(t, fx.request(oidcLoginPath, "198.18.8.2", nil)).Path, "another address is unaffected")
+}
+
+func TestExtractGroupsNestedAndNamespacedClaims(t *testing.T) {
+	claims := map[string]interface{}{
+		"realm_access":              map[string]interface{}{"roles": []interface{}{"ops", "dev"}},
+		"https://example.test/team": []interface{}{"blue"},
+	}
+	assert.Equal(t, []string{"ops", "dev"}, extractGroups(claims, "realm_access.roles"))
+	assert.Equal(t, []string{"blue"}, extractGroups(claims, "https://example.test/team"), "a claim name that contains dots is read as one name")
+	assert.Nil(t, extractGroups(claims, "missing.path"))
 }
 
 func mustLocation(t *testing.T, rec *httptest.ResponseRecorder) *url.URL {

@@ -21,7 +21,7 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 ### 3. Pull Requests
 1. **Fork the repo** and create your branch from `main`.
 2. **If you've added code** that should be tested, add tests.
-3. **Ensure the test suite passes**. Run `go test ./...` in the backend directory.
+3. **Ensure the test suite passes**. Run `go test ./...` in the repository root (and `pnpm test` in `frontend/` for frontend changes). `make cover` runs both suites and enforces the coverage minimums in `.github/coverage-thresholds.json`; CI fails if coverage drops below them, so add tests with your change. Raise the minimums when coverage improves, never lower them to make a build pass.
 4. **Update documentation** if you are modifying user-facing features (check `README.md` and `docs/`).
 5. **Issue that PR!** We will review it as soon as we can.
 
@@ -33,15 +33,18 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 * Docker
 
 ### Backend (Go)
-1. Navigate to the root directory.
-2. Install dependencies: `go mod tidy`
-3. Run the development server: `go run .`
+1. Stay in the repository root (the Go module lives there).
+2. Download dependencies: `go mod download`
+3. Run the development server with a local database: `DB_PATH=./lighthouse.db go run .` (the default path, `/app/data/lighthouse.db`, only exists in the container image). Set `ADMIN_PASSWORD` to choose the initial `admin` password, otherwise a one-time password is printed to the log.
 
 ### Frontend (Vue 3)
 1. Navigate to the `frontend` directory.
 2. Install dependencies: `pnpm install --frozen-lockfile`
-3. Run transport tests: `pnpm test`
+3. Run the tests: `pnpm test` (unit and component tests; Vue components are compiled by a small Node loader in `tests/helpers`, no browser or Vite needed)
 4. Run the dev server: `pnpm run dev`
+
+### Adding or changing API routes
+`TestRouteMatrix_GoldenFile` compares the registered routes with `frontend/tests/fixtures/backend-routes.json`, and the frontend contract test checks every API call in `frontend/src` against that file. After adding or removing a route, classify it in the route policy matrix (`feat_apicli_routes.go`), regenerate the file with `UPDATE_ROUTES=1 go test -run TestRouteMatrix_GoldenFile .`, and add handler tests covering success, unauthenticated, forbidden and invalid-input cases.
 
 By default, the backend runs on `http://localhost:8000`. Vite proxies `/api`,
 `/auth`, and `/ws` to `http://127.0.0.1:8000`; set `LIGHTHOUSE_API_TARGET` when

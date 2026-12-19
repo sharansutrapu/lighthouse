@@ -408,6 +408,75 @@ func TestSpokeAudit_UnsentEventsSurviveAFailedWrite(t *testing.T) {
 	assert.Len(t, eventsIn(wire), 1)
 }
 
+func TestHubCommandResult_IsBoundedAndSanitised(t *testing.T) {
+	hubWithSpoke(t, "edge-1")
+
+	send := func(containerID string) {
+		raw, _ := json.Marshal(map[string]interface{}{"type": "command_result", "data": map[string]string{"action": "start", "container_id": containerID, "status": "success"}})
+		handleSpokeMessage("edge-1", raw)
+	}
+	send("not a valid id/../x")
+	send("")
+	assert.Empty(t, GlobalHub.CommandResults, "ids that cannot be real container ids are ignored")
+
+	for i := 0; i < maxCommandResults+50; i++ {
+		send(fmt.Sprintf("c%d", i))
+	}
+	assert.LessOrEqual(t, len(GlobalHub.CommandResults), maxCommandResults, "a spoke cannot grow hub memory without limit")
+}
+
+func TestWriteAuditEvent_GoesThroughTheAuditChainHook(t *testing.T) {
+	newFleetDB(t)
+	original := db.AuditWriterHook
+	t.Cleanup(func() { db.AuditWriterHook = original })
+
+	var hooked []string
+	db.AuditWriterHook = func(entry *db.AuditLog) error {
+		hooked = append(hooked, entry.Action)
+		entry.Hash = "chained"
+		return db.GormDB.Create(entry).Error
+	}
+	writeAuditEvent("edge-1", "hub", "SPOKE_AUTH", "Node:edge-1", "Failed", "refused", time.Now())
+
+	assert.Equal(t, []string{"SPOKE_AUTH"}, hooked)
+	rows := auditRows(t)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "chained", rows[0].Hash, "hub-written rows must enter the tamper-evident chain, not bypass it")
+}
+
+func TestExecInputBufferedBeforeAttachIsBounded(t *testing.T) {
+	cancelAllExecSessions()
+	t.Cleanup(cancelAllExecSessions)
+
+	chunk := make([]byte, 16<<10)
+	for i := 0; i < 10; i++ {
+		writeExecInput("pending-1", chunk)
+	}
+	activeExecSessions.Lock()
+	assert.LessOrEqual(t, pendingExecInputBytes("pending-1"), maxPendingExecInput)
+	activeExecSessions.Unlock()
+
+	for i := 0; i < maxPendingExecSessions+20; i++ {
+		writeExecInput(fmt.Sprintf("pending-id-%d", i), []byte("x"))
+	}
+	activeExecSessions.Lock()
+	assert.LessOrEqual(t, len(activeExecSessions.pending), maxPendingExecSessions)
+	activeExecSessions.Unlock()
+}
+
+func TestHandleCommand_RejectsAnInvalidContainerID(t *testing.T) {
+	original := spokeWs
+	t.Cleanup(func() { spokeWs = original })
+	wire := &wireWSConn{}
+	spokeWriteMu.Lock()
+	spokeWs = wire
+	spokeWriteMu.Unlock()
+
+	handleCommand("start", "../../etc")
+	require.Len(t, wire.sent, 1)
+	assert.Contains(t, string(wire.sent[0]), "invalid container id")
+}
+
 func hubWithSpoke(t *testing.T, nodeID string) *mockWSConn {
 	t.Helper()
 	newFleetDB(t)

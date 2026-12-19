@@ -162,13 +162,13 @@
         </article>
         <article class="stat-card">
           <span class="stat-label">Network (Rx / Tx)</span>
-          <span class="stat-value sm">{{ formatBytes(liveStats.net_rx) }}/s ↓</span>
-          <span class="stat-sub">{{ formatBytes(liveStats.net_tx) }}/s ↑</span>
+          <span class="stat-value sm">{{ rateLabel(liveRates.net_rx) }} ↓</span>
+          <span class="stat-sub">{{ rateLabel(liveRates.net_tx) }} ↑ · {{ formatBytes(liveStats.net_rx) }} / {{ formatBytes(liveStats.net_tx) }} total</span>
         </article>
         <article class="stat-card">
           <span class="stat-label">Disk I/O (R / W)</span>
-          <span class="stat-value sm">{{ formatBytes(liveStats.disk_read) }}/s R</span>
-          <span class="stat-sub">{{ formatBytes(liveStats.disk_write) }}/s W</span>
+          <span class="stat-value sm">{{ rateLabel(liveRates.disk_read) }} R</span>
+          <span class="stat-sub">{{ rateLabel(liveRates.disk_write) }} W · {{ formatBytes(liveStats.disk_read) }} / {{ formatBytes(liveStats.disk_write) }} total</span>
         </article>
         <article class="stat-card">
           <span class="stat-label">Created</span>
@@ -176,7 +176,7 @@
         </article>
         <article class="stat-card">
           <span class="stat-label">Processes</span>
-          <span class="stat-value">{{ liveStats.pids }}</span>
+          <span class="stat-value">{{ liveStats.pids > 0 ? liveStats.pids : "—" }}</span>
         </article>
         <article class="stat-card">
           <span class="stat-label">Restarts</span>
@@ -192,25 +192,26 @@
               <AppIcon name="cpu" :size="20" />
               <h2 style="margin: 0; font-size: 1.05rem;">Live Resource Tuning (docker update)</h2>
             </div>
-            <button class="btn btn-primary btn-sm" @click="applyResourceTuning" :disabled="isTuning">
+            <button class="btn btn-primary btn-sm" @click="applyResourceTuning" :disabled="isTuning || !tuningValid">
               <AppIcon name="refresh" :size="14" :class="{ spinning: isTuning }" />
               {{ isTuning ? 'Applying...' : 'Apply Live Changes' }}
             </button>
           </div>
           <div class="tuning-inputs" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; padding: 1rem 0;">
             <div class="form-group" style="margin: 0;">
-              <label style="display: block; font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.35rem;">
-                Memory Limit (MB) <small>(0 = Unlimited)</small>
+              <label for="tune-mem" style="display: block; font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.35rem;">
+                Memory Limit (MB) <small>(0 = leave unchanged)</small>
               </label>
-              <input type="number" v-model.number="tuningMemMB" class="form-input" placeholder="e.g. 512" style="width: 100%; padding: 0.5rem 0.75rem; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; color: white;" />
+              <input id="tune-mem" type="number" min="0" step="1" v-model.number="tuningMemMB" class="form-input" placeholder="e.g. 512" style="width: 100%; padding: 0.5rem 0.75rem; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; color: white;" />
             </div>
             <div class="form-group" style="margin: 0;">
-              <label style="display: block; font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.35rem;">
-                CPU Shares <small>(1024 = Normal weight)</small>
+              <label for="tune-shares" style="display: block; font-size: 0.8rem; color: #94a3b8; margin-bottom: 0.35rem;">
+                CPU Shares <small>(1024 = Normal weight; 0 = leave unchanged)</small>
               </label>
-              <input type="number" v-model.number="tuningCPUShares" class="form-input" placeholder="e.g. 1024" style="width: 100%; padding: 0.5rem 0.75rem; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; color: white;" />
+              <input id="tune-shares" type="number" min="0" step="1" v-model.number="tuningCPUShares" class="form-input" placeholder="e.g. 1024" style="width: 100%; padding: 0.5rem 0.75rem; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; color: white;" />
             </div>
           </div>
+          <p v-if="tuningError" role="alert" style="margin: 0; font-size: 0.8rem; color: var(--error);">{{ tuningError }}</p>
         </article>
       </section>
 
@@ -279,11 +280,14 @@
                         </tr>
                       </thead>
                       <tbody>
-                        <tr v-for="v in res.Vulnerabilities" :key="v.VulnerabilityID" style="border-bottom: 1px solid var(--border);">
-                          <td style="padding: 0.5rem;"><a :href="v.PrimaryURL" target="_blank" style="color: var(--accent);">{{ v.VulnerabilityID }}</a></td>
+                        <tr v-for="(v, vIdx) in res.Vulnerabilities" :key="`${v.VulnerabilityID}-${v.PkgName}-${vIdx}`" style="border-bottom: 1px solid var(--border);">
+                          <td style="padding: 0.5rem;">
+                            <a v-if="safeHref(v.PrimaryURL)" :href="safeHref(v.PrimaryURL)" target="_blank" rel="noopener noreferrer" style="color: var(--accent);">{{ v.VulnerabilityID }}</a>
+                            <span v-else>{{ v.VulnerabilityID }}</span>
+                          </td>
                           <td style="padding: 0.5rem;">{{ v.PkgName }} ({{ v.InstalledVersion }})</td>
                           <td style="padding: 0.5rem;">
-                            <span :class="['vuln-badge', v.Severity.toLowerCase()]" style="padding: 0.2rem 0.5rem; border-radius: 4px; font-weight: bold; font-size: 0.7rem;">{{ v.Severity }}</span>
+                            <span :class="['vuln-badge', String(v.Severity || 'unknown').toLowerCase()]" style="padding: 0.2rem 0.5rem; border-radius: 4px; font-weight: bold; font-size: 0.7rem;">{{ v.Severity || 'UNKNOWN' }}</span>
                           </td>
                           <td style="padding: 0.5rem; max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" :title="v.Title">{{ v.Title }}</td>
                         </tr>
@@ -333,6 +337,7 @@
               <input
                 v-model="envQuery"
                 type="text"
+                aria-label="Filter environment variables"
                 placeholder="Filter variables..."
               />
             </div>
@@ -341,7 +346,7 @@
             <div v-for="item in filteredEnv" :key="item.key" class="env-row">
               <span class="env-key mono">{{ item.key }}</span>
               <span class="env-val mono">{{ revealedEnvs.includes(item.key) ? item.value : '••••••••' }}</span>
-              <button type="button" class="env-toggle" @click="toggleEnv(item.key)" :title="revealedEnvs.includes(item.key) ? 'Hide' : 'Reveal'">
+              <button type="button" class="env-toggle" @click="toggleEnv(item.key)" :title="revealedEnvs.includes(item.key) ? 'Hide' : 'Reveal'" :aria-label="`${revealedEnvs.includes(item.key) ? 'Hide' : 'Reveal'} value of ${item.key}`" :aria-pressed="revealedEnvs.includes(item.key)">
                 <svg v-if="revealedEnvs.includes(item.key)" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
                   <line x1="1" y1="1" x2="23" y2="23"></line>
@@ -367,6 +372,7 @@
                 v-for="f in historyFilters"
                 :key="f.label"
                 @click="activeHistoryFilter = f.value"
+                :aria-pressed="activeHistoryFilter === f.value"
                 :class="[
                   'page-filter-pill',
                   { active: activeHistoryFilter === f.value }
@@ -430,9 +436,9 @@
         <div
           v-if="showConfirm"
           class="modal-overlay"
-          @click.self="showConfirm = false"
+          @click.self="!isActionLoading && (showConfirm = false)"
         >
-          <div class="modal-content shadow-2xl">
+          <div ref="confirmRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="detail-confirm-title">
             <div :class="['modal-icon', actionClass]">
               <AppIcon
                 v-if="pendingAction === 'start'"
@@ -449,7 +455,7 @@
               <AppIcon v-else name="alert" :size="28" />
             </div>
             <div class="modal-text-center">
-              <h3>Confirm operation</h3>
+              <h3 id="detail-confirm-title">Confirm operation</h3>
               <p>
                 Are you sure you want to <strong>{{ pendingAction }}</strong>
                 <strong>{{ container?.name }}</strong
@@ -468,7 +474,7 @@
               <button
                 type="button"
                 :class="['modal-btn confirm', actionClass]"
-                @click="executeConfirmAction"
+                @click="confirmAction"
                 :disabled="isActionLoading"
               >
                 <span v-if="isActionLoading">Processing...</span>
@@ -505,10 +511,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AppIcon from "../components/AppIcon.vue";
 import { useContainers } from "../composables/useContainers";
-import { apiFetch } from "../utils/apiFetch";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
 import { sharedState, showToast, formatBytes } from "../utils/sharedState";
-import { createAuthenticatedWebSocket } from "../utils/wsAuth";
-import { secureStorage } from "../utils/storage";
+import { createAuthenticatedWebSocket, reconnectDelay } from "../utils/wsAuth";
+import { useModalA11y } from "../composables/useModalA11y";
 import { Line } from "vue-chartjs";
 import {
   Chart as ChartJS,
@@ -544,33 +550,46 @@ import FeatureSlot from "../features/FeatureSlot.vue";
 
 const route = useRoute();
 const router = useRouter();
-const containerId = computed(() => route.params.id);
+const containerId = computed(() => String(route.params.id || ""));
+const confirmRef = ref(null);
+let disposed = false;
 
 const tuningMemMB = ref(0);
 const tuningCPUShares = ref(0);
 const isTuning = ref(false);
 
+// The API treats 0 as "leave unchanged" and rejects an update that changes nothing.
+const tuningError = computed(() => {
+  const mem = tuningMemMB.value;
+  const shares = tuningCPUShares.value;
+  const isCount = (v) => v === "" || v === null || v === undefined || (Number.isInteger(v) && v >= 0);
+  if (!isCount(mem) || !isCount(shares)) return "Enter whole numbers of zero or more.";
+  if (!(Number(mem) > 0) && !(Number(shares) > 0)) return "Enter a memory limit or CPU shares to apply.";
+  return "";
+});
+const tuningValid = computed(() => !tuningError.value);
+
 const applyResourceTuning = async () => {
-  if (!container.value) return;
+  if (!container.value || isTuning.value || !tuningValid.value) return;
   isTuning.value = true;
   try {
-    const res = await apiFetch(`/api/containers/${container.value.id}/update`, {
+    const res = await apiFetch(`/api/containers/${encodeURIComponent(container.value.id)}/update`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        memory_mb: tuningMemMB.value || 0,
-        cpu_shares: tuningCPUShares.value || 0
+        memory_mb: Number(tuningMemMB.value) || 0,
+        cpu_shares: Number(tuningCPUShares.value) || 0
       })
     });
-    const data = await res.json();
     if (res.ok) {
-      showToast("Container resources updated live successfully!");
-      if (fetchContainers) fetchContainers();
+      showToast("Success", "Container resources updated live.", "success");
+      fetchContainers();
+      fetchInspect();
     } else {
-      alert("Update failed: " + (data.error || res.statusText));
+      showToast("Update failed", await getAPIError(res, res.statusText || "Update failed"), "error");
     }
   } catch (err) {
-    alert("Request error: " + err.message);
+    showToast("Update failed", "The server could not be reached.", "error");
   } finally {
     isTuning.value = false;
   }
@@ -593,62 +612,78 @@ const {
 
 const scanResults = ref({
   loading: false,
-  data: null
+  data: null,
+  createdAt: ""
 });
 const containerEvents = ref([]);
 let eventsWs = null;
+let eventsReconnectTimer = null;
+let eventsFailures = 0;
+let scanTimer = null;
+
+// Vulnerability references come from scanner data; only web URLs are linked.
+const safeHref = (url) => (typeof url === "string" && /^https?:\/\//i.test(url) ? url : "");
 
 // fetchScanResults loads the most recent stored Trivy scan for this
 // container's image, if one exists. The API wraps the raw Trivy JSON as a
 // string in `.result`, so it needs a second parse to get to `.Results`.
-const fetchScanResults = async () => {
-  if (!container.value || !container.value.image || container.value.capabilities?.scan === false) return;
+// When `newerThan` is given, an older stored scan is ignored (resolves false).
+const fetchScanResults = async (newerThan = "") => {
+  if (!container.value || !container.value.image || container.value.capabilities?.scan === false) return false;
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch(`/api/images/scans?image=${encodeURIComponent(container.value.image)}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    if (res.ok) {
-      const wrapper = await res.json();
-      scanResults.value.data = JSON.parse(wrapper.result);
-    }
-  } catch(e) {}
+    const res = await apiFetch(`/api/images/scans?image=${encodeURIComponent(container.value.image)}`);
+    if (disposed || !res.ok) return false;
+    const text = await res.text();
+    if (!text.trim()) return false;
+    const wrapper = JSON.parse(text);
+    if (newerThan && !(new Date(wrapper.created_at).getTime() > new Date(newerThan).getTime())) return false;
+    scanResults.value.data = JSON.parse(wrapper.result);
+    scanResults.value.createdAt = wrapper.created_at || "";
+    return true;
+  } catch (e) {
+    return false;
+  }
 };
 
 // triggerScan starts a background vulnerability scan and polls (every 3s, up
-// to 90s) until a result appears, since scans run asynchronously server-side.
+// to 90s) until a newer result appears, since scans run asynchronously server-side.
 const triggerScan = async () => {
   if (container.value?.capabilities?.scan === false) {
     showToast("Remote workload", "Remote scanning is not available yet.", "info");
     return;
   }
+  if (scanResults.value.loading || !container.value) return;
+  const previous = scanResults.value.createdAt;
   scanResults.value.loading = true;
-  scanResults.value.data = null;
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch(`/api/containers/${container.value.id}/scan`, {
+    const res = await apiFetch(`/api/containers/${encodeURIComponent(container.value.id)}/scan`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` }
     });
-    if (res.ok) {
-      showToast("Success", "Scan started", "success");
-      // Poll for results
-      let retries = 0;
-      const poll = setInterval(async () => {
-        await fetchScanResults();
-        if (scanResults.value.data) {
-          scanResults.value.loading = false;
-          clearInterval(poll);
-        } else {
-          retries++;
-          if (retries > 30) {
-            clearInterval(poll);
-            scanResults.value.loading = false;
-            showToast("Timeout", "Scan is taking too long.", "warning");
-          }
-        }
-      }, 3000);
+    if (!res.ok) {
+      scanResults.value.loading = false;
+      showToast("Scan failed", await getAPIError(res, "Failed to start scan"), "error");
+      return;
     }
+    scanResults.value.data = null;
+    showToast("Success", "Scan started", "success");
+    let retries = 0;
+    const poll = async () => {
+      scanTimer = null;
+      const loaded = await fetchScanResults(previous);
+      if (disposed) return;
+      if (loaded) {
+        scanResults.value.loading = false;
+        return;
+      }
+      retries++;
+      if (retries > 30) {
+        scanResults.value.loading = false;
+        showToast("Timeout", "Scan is taking too long.", "warning");
+        return;
+      }
+      scanTimer = setTimeout(poll, 3000);
+    };
+    scanTimer = setTimeout(poll, 3000);
   } catch(e) {
     scanResults.value.loading = false;
     showToast("Error", "Failed to start scan", "error");
@@ -659,6 +694,11 @@ const inspectData = ref(null);
 const inspectLoading = ref(true);
 const isActionLoading = ref(false);
 const liveStats = ref({ cpu: 0, memory: 0, net_rx: 0, net_tx: 0, disk_read: 0, disk_write: 0, pids: 0 });
+// stats-now reports cumulative byte counters; per-second rates are derived
+// from two consecutive samples.
+const liveRates = ref({ net_rx: null, net_tx: null, disk_read: null, disk_write: null });
+let lastSample = null;
+const rateLabel = (value) => (value == null ? "—" : `${formatBytes(value)}/s`);
 const envQuery = ref("");
 const revealedEnvs = ref([]);
 
@@ -675,9 +715,13 @@ let statsTimer = null;
 
 const container = computed(() => {
   const id = containerId.value;
-  return containers.value.find(
-    (c) => c.id === id || c.id.startsWith(id) || id.startsWith(c.id),
-  );
+  if (!id) return undefined;
+  const exact = containers.value.find((c) => c.id === id);
+  if (exact) return exact;
+  // Accept a Docker ID prefix only when it identifies exactly one container.
+  if (id.length < 12) return undefined;
+  const matches = containers.value.filter((c) => c.id.startsWith(id) || id.startsWith(c.id));
+  return matches.length === 1 ? matches[0] : undefined;
 });
 
 // resolvedInspect flattens the backend's { Container: {...} } inspect
@@ -693,14 +737,15 @@ const resolvedInspect = computed(() => {
 
 const memLimit = computed(
   () =>
-    container.value?.memLimit || resolvedInspect.value?.HostConfig?.Memory || 0,
+    container.value?.mem_limit || resolvedInspect.value?.HostConfig?.Memory || 0,
 );
 
 const cpuLimitLabel = computed(() => {
-  const limit =
-    container.value?.cpuLimit || resolvedInspect.value?.HostConfig?.NanoCpus;
-  if (!limit) return "No Limit";
-  const cpus = typeof limit === "number" && limit > 100 ? limit / 1e9 : limit;
+  const cores =
+    container.value?.cpu_limit ||
+    (resolvedInspect.value?.HostConfig?.NanoCpus || 0) / 1e9;
+  if (!cores || cores <= 0) return "No Limit";
+  const cpus = Math.round(cores * 100) / 100;
   return `${cpus} CPU${cpus === 1 ? "" : "s"}`;
 });
 
@@ -921,18 +966,17 @@ watch(activeHistoryFilter, () => {
 // fetchHistoryData loads historical stats for the active time-range filter
 // and re-renders the charts.
 async function fetchHistoryData() {
+  const id = containerId.value;
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch(`/api/containers/${containerId.value}/history?duration=${activeHistoryFilter.value}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await apiFetch(`/api/containers/${encodeURIComponent(id)}/history?duration=${activeHistoryFilter.value}`);
+    if (disposed || id !== containerId.value) return;
     if (res.ok) {
       const data = await res.json();
-      history.value = (data || []).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+      history.value = (Array.isArray(data) ? data : []).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
       updateCharts();
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    // Charts keep their last data; the panel is supplementary.
   }
 }
 
@@ -940,15 +984,12 @@ async function fetchHistoryData() {
 async function fetchInspect() {
   inspectLoading.value = true;
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch(`/api/containers/${containerId.value}/inspect`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await apiFetch(`/api/containers/${encodeURIComponent(containerId.value)}/inspect`);
     if (res.ok) {
       inspectData.value = await res.json();
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    // The overview falls back to the container list data.
   } finally {
     inspectLoading.value = false;
   }
@@ -959,16 +1000,14 @@ async function fetchInspect() {
 async function fetchLiveStats() {
   if (!container.value || container.value.state !== "running") return;
   try {
-    const token = secureStorage.getItem("token");
     const res = await apiFetch(
-      `/api/containers/${containerId.value}/stats-now`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      },
+      `/api/containers/${encodeURIComponent(containerId.value)}/stats-now`,
     );
+    if (disposed) return;
     if (res.ok) {
       const data = await res.json();
-      liveStats.value = {
+      const now = Date.now();
+      const next = {
         cpu: Number(data.cpu) || 0,
         memory: Number(data.memory) || 0,
         net_rx: Number(data.net_rx) || 0,
@@ -977,9 +1016,20 @@ async function fetchLiveStats() {
         disk_write: Number(data.disk_write) || 0,
         pids: Number(data.pids) || 0,
       };
+      if (lastSample && now > lastSample.at) {
+        const seconds = (now - lastSample.at) / 1000;
+        const rate = (key) => {
+          const delta = next[key] - lastSample.values[key];
+          // A counter reset (container restarted) shows as a negative delta.
+          return delta >= 0 ? delta / seconds : null;
+        };
+        liveRates.value = { net_rx: rate("net_rx"), net_tx: rate("net_tx"), disk_read: rate("disk_read"), disk_write: rate("disk_write") };
+      }
+      lastSample = { at: now, values: next };
+      liveStats.value = next;
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    // Keep the last sample; the next tick retries.
   }
 }
 
@@ -987,6 +1037,8 @@ async function fetchLiveStats() {
 // loop, active only while the container is running.
 function startStatsPolling() {
   stopStatsPolling();
+  lastSample = null;
+  liveRates.value = { net_rx: null, net_tx: null, disk_read: null, disk_write: null };
   fetchLiveStats();
   statsTimer = setInterval(fetchLiveStats, 5000);
 }
@@ -1000,95 +1052,133 @@ function stopStatsPolling() {
 
 // connectEventsWS opens the shared Docker-events WebSocket and appends any
 // event whose actor ID matches this container to the live feed (max 50 kept).
+// A dropped connection is retried with backoff until the page is left.
+let eventSeq = 0;
+const closeEventsWS = () => {
+  if (eventsReconnectTimer) {
+    clearTimeout(eventsReconnectTimer);
+    eventsReconnectTimer = null;
+  }
+  if (eventsWs) {
+    eventsWs.onopen = eventsWs.onmessage = eventsWs.onclose = eventsWs.onerror = null;
+    eventsWs.close();
+    eventsWs = null;
+  }
+};
+
 const connectEventsWS = () => {
-  if (eventsWs) eventsWs.close();
-  eventsWs = createAuthenticatedWebSocket("/ws/events");
-  eventsWs.onmessage = (event) => {
+  closeEventsWS();
+  if (disposed) return;
+  const socket = createAuthenticatedWebSocket("/ws/events");
+  eventsWs = socket;
+  socket.onopen = () => {
+    eventsFailures = 0;
+  };
+  socket.onmessage = (event) => {
+    let data;
     try {
-      const data = JSON.parse(event.data);
-      if (data.Type === 'container' && data.Actor && data.Actor.ID && data.Actor.ID.startsWith(containerId.value)) {
-        containerEvents.value.unshift({
-          id: data.timeNano || Date.now() + Math.random(),
-          action: data.Action,
-          time: new Date((data.timeNano / 1000000) || (data.time * 1000) || Date.now()).toLocaleTimeString()
-        });
-        if (containerEvents.value.length > 50) containerEvents.value.pop();
-      }
+      data = JSON.parse(event.data);
     } catch (e) {
-      console.error("Failed to parse event:", e); showToast('Error', 'An error occurred. Check console for details.', 'error');
+      return;
     }
+    const fullId = container.value?.id;
+    const actorId = data?.Actor?.ID;
+    if (data?.Type !== "container" || !actorId || !fullId || !(actorId === fullId || actorId.startsWith(fullId) || fullId.startsWith(actorId))) return;
+    const when = data.timeNano ? data.timeNano / 1e6 : data.time ? data.time * 1000 : Date.now();
+    containerEvents.value.unshift({
+      id: `${data.timeNano || when}-${eventSeq++}`,
+      action: String(data.Action || "").split(":")[0],
+      time: new Date(when).toLocaleTimeString(),
+    });
+    if (containerEvents.value.length > 50) containerEvents.value.pop();
+  };
+  socket.onclose = () => {
+    if (disposed || eventsWs !== socket) return;
+    eventsWs = null;
+    eventsReconnectTimer = setTimeout(connectEventsWS, reconnectDelay(eventsFailures++));
   };
 };
 
 // confirmAction runs the action the user just confirmed in the modal;
 // removing the container navigates back to the fleet list afterward.
 async function confirmAction() {
+  if (isActionLoading.value) return;
   const action = pendingAction.value;
   isActionLoading.value = true;
   try {
-    await executeConfirmAction();
-    if (action === "remove") {
+    const ok = await executeConfirmAction();
+    if (disposed) return;
+    if (ok && action === "remove") {
       router.push("/containers");
       return;
     }
-    await fetchInspect();
+    if (ok) await fetchInspect();
   } finally {
     isActionLoading.value = false;
   }
 }
 
-// executeAction posts a start/stop/restart action directly (used for actions
-// that don't need the confirmation modal, e.g. quick restart).
-const executeAction = async (action) => {
-  try {
-    const token = secureStorage.getItem("token");
-    const formData = new FormData();
-    formData.append("action", action);
-    const res = await apiFetch(`/api/containers/${containerId.value}/action`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: formData,
-    });
-    if (res.ok) {
-      showToast("Success", `Action ${action} executed.`, "success");
-      await fetchContainers();
-      await fetchInspect();
-    } else {
-      showToast("Error", "Action failed.", "error");
-    }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
-    showToast("Error", "Action failed.", "error");
-  }
-};
-
 // copyText copies a value to the clipboard with a confirmation toast.
 function copyText(text, label) {
-  navigator.clipboard.writeText(text).then(() => {
-    showToast("Copied", `${label} copied to clipboard.`, "success");
-  });
+  if (!navigator.clipboard?.writeText) {
+    showToast("Copy failed", "Select and copy the text manually.", "warning");
+    return;
+  }
+  navigator.clipboard.writeText(text).then(
+    () => showToast("Copied", `${label} copied to clipboard.`, "success"),
+    () => showToast("Copy failed", "Select and copy the text manually.", "warning"),
+  );
 }
 
 watch(container, (value) => {
-  if (value?.state === "running" && value.capabilities?.stats !== false) startStatsPolling();
-  else stopStatsPolling();
+  if (value?.state === "running" && value.capabilities?.stats !== false) {
+    if (!statsTimer) startStatsPolling();
+  } else stopStatsPolling();
 });
 
-onMounted(async () => {
+// Switching between container pages reuses this component.
+watch(containerId, () => {
+  if (route.name !== "ContainerDetail" || !containerId.value) return;
+  stopStatsPolling();
+  containerEvents.value = [];
+  inspectData.value = null;
+  history.value = [];
+  scanResults.value = { loading: false, data: null, createdAt: "" };
+  if (scanTimer) {
+    clearTimeout(scanTimer);
+    scanTimer = null;
+  }
+  loadAll();
+});
+
+async function loadAll() {
   await fetchContainers();
+  if (disposed) return;
   if (container.value?.capabilities?.inspect === false) {
     inspectLoading.value = false;
     return;
   }
+  connectEventsWS();
   await fetchInspect();
+  if (disposed) return;
+  fetchScanResults();
   if (container.value?.capabilities?.stats !== false) {
     await fetchHistoryData();
-    if (container.value?.state === "running") startStatsPolling();
+    if (!disposed && container.value?.state === "running" && !statsTimer) startStatsPolling();
   }
+}
+
+useModalA11y(showConfirm, confirmRef, () => {
+  if (!isActionLoading.value) showConfirm.value = false;
 });
 
+onMounted(loadAll);
+
 onUnmounted(() => {
+  disposed = true;
   stopStatsPolling();
+  closeEventsWS();
+  if (scanTimer) clearTimeout(scanTimer);
 });
 </script>
 

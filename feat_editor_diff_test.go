@@ -189,6 +189,8 @@ func TestDangerousSettings(t *testing.T) {
 		{"socket reached through its directory", ContainerSpec{Mounts: []MountSpec{{Type: "bind", Source: "/var/run", Target: "/r"}}}, []string{"mount:/var/run:/r"}},
 		{"socket spelled with dots", ContainerSpec{Mounts: []MountSpec{{Type: "bind", Source: "/var/run/../run/docker.sock", Target: "/d"}}}, []string{"mount:/var/run/docker.sock:/d"}},
 		{"host root", ContainerSpec{Mounts: []MountSpec{{Type: "bind", Source: "/", Target: "/host"}}}, []string{"mount:/:/host"}},
+		{"system directories of the host", ContainerSpec{Mounts: []MountSpec{{Type: "bind", Source: "/etc/ssh", Target: "/e"}, {Type: "bind", Source: "/var/lib/docker", Target: "/d"}, {Type: "bind", Source: "/etcetera", Target: "/x"}}}, []string{"mount:/etc/ssh:/e", "mount:/var/lib/docker:/d"}},
+		{"another container's namespaces", ContainerSpec{NetworkMode: "container:db", PidMode: "container:db"}, []string{"network_mode:container:db", "pid_mode:container:db"}},
 		{"an ordinary bind and a volume named like a socket", ContainerSpec{Mounts: []MountSpec{{Type: "bind", Source: "/srv/app", Target: "/a"}, {Type: "volume", Source: "docker.sock", Target: "/v"}}}, nil},
 		{"devices", ContainerSpec{Devices: []DeviceSpec{{HostPath: "/dev/sda", ContainerPath: "/dev/sda", Permissions: "rwm"}}}, []string{"device:/dev/sda:/dev/sda:rwm"}},
 		{"unconfined security options", ContainerSpec{SecurityOpt: []string{"seccomp=unconfined", "apparmor=unconfined", "no-new-privileges", "label=disable"}}, []string{"security_opt:apparmor=unconfined", "security_opt:label=disable", "security_opt:seccomp=unconfined"}},

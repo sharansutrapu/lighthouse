@@ -109,8 +109,13 @@ func loadOrCreateSecretKey(path string) ([]byte, error) {
 		}
 		return nil, err
 	}
-	defer f.Close()
 	if _, err := f.WriteString(generated + "\n"); err != nil {
+		f.Close()
+		_ = os.Remove(path) // never leave a truncated key that would block the next start
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
 		return nil, err
 	}
 	return []byte(generated), nil

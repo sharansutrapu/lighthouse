@@ -2,7 +2,7 @@ package main
 
 import (
 	"crypto/hmac"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- only for the legacy HMAC-SHA1 webhook signature
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -185,15 +185,19 @@ func verifyGitOps2HMAC256(headerVal string, body []byte, secret string, expectPr
 	return hmac.Equal(got, expected)
 }
 
+// verifyGitOps2HMAC1 supports the legacy HMAC-SHA1 X-Hub-Signature that older
+// Bitbucket/GitHub-compatible senders emit; SHA-256 headers are always
+// preferred and the comparison is constant-time. HMAC-SHA1 is not affected by
+// SHA-1 collision attacks.
 func verifyGitOps2HMAC1(headerVal string, body []byte, secret string) bool {
 	if !strings.HasPrefix(headerVal, "sha1=") {
 		return false
 	}
 	got, err := hex.DecodeString(strings.TrimPrefix(headerVal, "sha1="))
-	if err != nil || len(got) != sha1.Size {
+	if err != nil || len(got) != sha1.Size { // #nosec G505 -- HMAC-SHA1 legacy webhook signature
 		return false
 	}
-	mac := hmac.New(sha1.New, []byte(secret))
+	mac := hmac.New(sha1.New, []byte(secret)) // #nosec G505 -- HMAC-SHA1 legacy webhook signature
 	_, _ = mac.Write(body)
 	expected := mac.Sum(nil)
 	return hmac.Equal(got, expected)

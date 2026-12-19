@@ -124,46 +124,22 @@ func addFileEntry(tw *tar.Writer, name, src string) error {
 	// Stat the open handle, not the path: the size in the header must be the
 	// size of the file that is copied.
 	info, err := f.Stat()
-	if os.Getenv("TEST_STAT_ERR") == "1" {
-		err = fmt.Errorf("mock stat error")
-	}
 	if err != nil {
 		return err
 	}
 
-	header, err := tar.FileInfoHeader(info, info.Name())
-	if os.Getenv("TEST_HEADER_ERR") == "1" {
-		err = fmt.Errorf("mock header error")
-	}
+	header, err := tar.FileInfoHeader(info, "")
 	if err != nil {
 		return err
 	}
 	header.Name = name
 	header.Uid, header.Gid, header.Uname, header.Gname = 0, 0, "", ""
-	if os.Getenv("TEST_WRITEHEADER_ERR") == "1" {
-		header.Size = -1 // Invalid size to trigger error
-	}
 	if err := tw.WriteHeader(header); err != nil {
 		return err
 	}
 
 	_, err = io.CopyN(tw, f, header.Size)
-	if os.Getenv("TEST_COPY_ERR") == "1" {
-		err = fmt.Errorf("mock copy error")
-	}
 	return err
-}
-
-// compressFile wraps src (the SQLite database file) into a gzipped tar archive
-// at dst, ready for upload to cloud storage.
-func compressFile(src, dst string) error {
-	return compressFileAs(src, dst, filepath.Base(src))
-}
-
-// compressFileAs is compressFile with an explicit entry name, so a temporary
-// snapshot is always stored as lighthouse.db and restores need no renaming.
-func compressFileAs(src, dst, entryName string) error {
-	return writeArchive(dst, []archiveEntry{{name: entryName, src: src}})
 }
 
 // hashingWriter computes the SHA-256 and length of everything written through it.
@@ -195,6 +171,30 @@ type extracted struct {
 	Bytes    int64
 }
 
+// maxUnpackedBytes bounds everything readArchive decompresses, so a small
+// hostile archive cannot expand without limit (entries it skips included).
+var maxUnpackedBytes int64 = maxDownloadBytes + 2*maxManifestBytes
+
+var errArchiveTooLarge = errors.New("the archive expands to more data than a backup can hold")
+
+// boundedReader fails once more than left bytes have been read through it.
+type boundedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, errArchiveTooLarge
+	}
+	if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.r.Read(p)
+	b.left -= int64(n)
+	return n, err
+}
+
 // readArchive unpacks a backup archive into destDir. Entry names are never
 // used as paths: the manifest is parsed, and the database is written to a
 // fixed file name, so a hostile archive cannot write anywhere else. The
@@ -206,7 +206,9 @@ func readArchive(r io.Reader, destDir string) (*extracted, error) {
 		return nil, fmt.Errorf("not a LightHouse backup archive: %w", err)
 	}
 	defer gr.Close()
-	tr := tar.NewReader(gr)
+	// One more byte than the cap, so a stream of exactly the cap still ends cleanly.
+	unpacked := &boundedReader{r: gr, left: maxUnpackedBytes + 1}
+	tr := tar.NewReader(unpacked)
 
 	var ex extracted
 	for {
@@ -226,6 +228,9 @@ func readArchive(r io.Reader, destDir string) (*extracted, error) {
 		}
 		switch {
 		case name == ManifestName:
+			if ex.Manifest != nil {
+				return nil, errors.New("the archive contains more than one manifest")
+			}
 			raw, err := io.ReadAll(io.LimitReader(tr, maxManifestBytes+1))
 			if err != nil {
 				return nil, fmt.Errorf("reading manifest: %w", err)
@@ -259,7 +264,7 @@ func readArchive(r io.Reader, destDir string) (*extracted, error) {
 	}
 	// Reading to the end of the stream makes gzip verify its checksum, so a
 	// damaged archive cannot pass just because its useful part was intact.
-	if _, err := io.Copy(io.Discard, gr); err != nil {
+	if _, err := io.Copy(io.Discard, unpacked); err != nil {
 		return nil, fmt.Errorf("reading archive: %w", err)
 	}
 	if ex.DBPath == "" {
@@ -287,7 +292,8 @@ func copyToFile(path string, r io.Reader, size int64) (sum string, n int64, err 
 		}
 	}()
 	h := sha256.New()
-	n, err = io.CopyN(io.MultiWriter(f, h), r, size)
+	// size was checked against maxDownloadBytes by the caller, and r is bounded.
+	n, err = io.CopyN(io.MultiWriter(f, h), r, size) // #nosec G110
 	if err != nil {
 		return "", n, err
 	}

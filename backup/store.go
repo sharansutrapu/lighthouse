@@ -198,6 +198,12 @@ func (l *LocalProvider) Download(ctx context.Context, _ string, key, dst string)
 	if err != nil {
 		return err
 	}
+	// A symlink planted in the backup directory must not lead out of it.
+	if st, err := os.Lstat(path); err != nil {
+		return err
+	} else if !st.Mode().IsRegular() {
+		return fmt.Errorf("object %q is not a regular file", key)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err

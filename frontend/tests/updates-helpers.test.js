@@ -13,7 +13,19 @@ import {
   canApproveUpdate,
   indexUpdateCheckItems,
   summarizeGate,
+  validatePolicyForm,
 } from '../src/features/updates/updates.js';
+
+test('validatePolicyForm explains cleared or out-of-range fields before sending', () => {
+  const ok = { subject: 'web', cooldown_hours: 24, health_timeout_seconds: 60 };
+  assert.equal(validatePolicyForm(ok), '');
+  assert.notEqual(validatePolicyForm({ ...ok, subject: '  ' }), '');
+  assert.notEqual(validatePolicyForm({ ...ok, cooldown_hours: '' }), '');
+  assert.notEqual(validatePolicyForm({ ...ok, cooldown_hours: 721 }), '');
+  assert.notEqual(validatePolicyForm({ ...ok, health_timeout_seconds: 4 }), '');
+  assert.notEqual(validatePolicyForm({ ...ok, health_timeout_seconds: 1.5 }), '');
+  assert.equal(validatePolicyForm({ ...ok, cooldown_hours: 0 }), '');
+});
 
 test('parseSemver parses standard and prefixed tags and rejects non-versions', () => {
   assert.deepEqual(parseSemver('1.25.3'), { major: 1, minor: 25, patch: 3 });

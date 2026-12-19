@@ -396,3 +396,22 @@ func TestFleetRollingRestart_FailureHandlingAndMidRolloutMaintenance(t *testing.
 		assert.Contains(t, skipped[0], "edge-2: the node entered maintenance mode during the rollout")
 	})
 }
+
+func TestParseFleetParams_RejectsMalformedNumbersAndDedupesTheHubNode(t *testing.T) {
+	oldNode := NodeID
+	NodeID = "hub-1"
+	t.Cleanup(func() { NodeID = oldNode })
+
+	params, findings := parseFleetParams(map[string]string{"nodes": "local, hub-1, edge-1", "container": "*", "batch_size": "2x", "health_timeout": "30s"})
+	assert.Equal(t, []string{"hub-1", "edge-1"}, params.nodes, "the hub named twice (as local and by id) is one node")
+	var codes []string
+	for _, f := range findings {
+		codes = append(codes, f.Code)
+	}
+	assert.ElementsMatch(t, []string{"invalid_batch", "invalid_timeout"}, codes, "trailing garbage must not be read as a number")
+
+	params, findings = parseFleetParams(map[string]string{"nodes": "edge-1", "container": "*", "batch_size": " 3 ", "health_timeout": "45"})
+	assert.Empty(t, findings)
+	assert.Equal(t, 3, params.batchSize)
+	assert.Equal(t, 45*time.Second, params.healthTimeout)
+}

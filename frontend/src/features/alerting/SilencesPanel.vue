@@ -77,8 +77,8 @@
     </div>
 
     <Teleport to="body">
-      <div v-if="showForm" class="al-overlay" @mousedown.self="showForm = false" @keydown.esc="showForm = false">
-        <form class="al-dialog" role="dialog" aria-modal="true" aria-labelledby="al-silence-title" @submit.prevent="submit">
+      <div v-if="showForm" class="al-overlay" @mousedown.self="closeForm">
+        <form ref="formDialog" class="al-dialog" role="dialog" aria-modal="true" aria-labelledby="al-silence-title" tabindex="-1" @submit.prevent="submit">
           <div class="al-dialog-head">
             <div>
               <h3 id="al-silence-title">New silence</h3>
@@ -136,14 +136,14 @@
           </div>
 
           <div class="al-dialog-foot">
-            <button type="button" class="al-btn" @click="showForm = false">Cancel</button>
+            <button type="button" class="al-btn" :disabled="saving" @click="closeForm">Cancel</button>
             <button type="submit" class="al-btn primary" :disabled="saving">{{ saving ? 'Creating…' : 'Create silence' }}</button>
           </div>
         </form>
       </div>
 
-      <div v-if="pendingDelete" class="al-overlay" @mousedown.self="pendingDelete = null" @keydown.esc="pendingDelete = null">
-        <div class="al-dialog narrow" role="alertdialog" aria-modal="true" aria-labelledby="al-silence-del-title">
+      <div v-if="pendingDelete" class="al-overlay" @mousedown.self="closeDelete">
+        <div ref="deleteDialog" class="al-dialog narrow" role="alertdialog" aria-modal="true" aria-labelledby="al-silence-del-title" tabindex="-1">
           <div class="al-dialog-head">
             <h3 id="al-silence-del-title">{{ silenceState(pendingDelete, now) === 'expired' ? 'Remove' : 'End' }} “{{ pendingDelete.name }}”?</h3>
           </div>
@@ -153,7 +153,7 @@
               : 'Alerts it matches will be delivered again from now on.' }}
           </p>
           <div class="al-dialog-foot">
-            <button ref="cancelDelete" type="button" class="al-btn" @click="pendingDelete = null">Cancel</button>
+            <button ref="cancelDelete" type="button" class="al-btn" :disabled="saving" @click="closeDelete">Cancel</button>
             <button type="button" class="al-btn danger" :disabled="saving" @click="remove">
               {{ saving ? 'Working…' : 'Confirm' }}
             </button>
@@ -179,6 +179,7 @@ import {
   silenceSummary,
   silenceTiming,
 } from './helpers.js';
+import { useDialogKeys } from './dialogFocus.js';
 
 const FILTERS = [
   { id: 'active', label: 'Active' },
@@ -202,10 +203,24 @@ const saving = ref(false);
 const pendingDelete = ref(null);
 const nameInput = ref(null);
 const cancelDelete = ref(null);
+const formDialog = ref(null);
+const deleteDialog = ref(null);
 let sequence = 0;
 let timer = null;
 
 const ruleNames = computed(() => Object.fromEntries(rules.value.map((r) => [r.id, r.name])));
+
+// A dialog stays open while its request runs, so the answer has somewhere to show.
+function closeForm() {
+  if (!saving.value) showForm.value = false;
+}
+
+function closeDelete() {
+  if (!saving.value) pendingDelete.value = null;
+}
+
+useDialogKeys(showForm, formDialog, closeForm);
+useDialogKeys(computed(() => !!pendingDelete.value), deleteDialog, closeDelete);
 
 function emptyForm() {
   return { name: '', rule_ids: [], rule_name: '', container: '', node_id: '', labels: '', duration_minutes: 60, reason: '' };
@@ -214,7 +229,7 @@ function emptyForm() {
 async function load() {
   const mine = ++sequence;
   loading.value = true;
-  const res = await api(`/api/admin/alerts/silences?state=${filter.value}&limit=200`);
+  const res = await api(`/api/admin/alerts/silences?state=${encodeURIComponent(filter.value)}&limit=200`);
   if (mine !== sequence) return;
   loading.value = false;
   now.value = Date.now();
@@ -251,6 +266,7 @@ function openForm() {
 }
 
 async function submit() {
+  if (saving.value) return;
   const { body, error: invalid } = buildSilenceRequest(form.value);
   if (invalid) {
     formError.value = invalid;
@@ -271,9 +287,9 @@ async function submit() {
 
 async function remove() {
   const target = pendingDelete.value;
-  if (!target) return;
+  if (!target || saving.value) return;
   saving.value = true;
-  const res = await api(`/api/admin/alerts/silences/${target.id}`, { method: 'DELETE' });
+  const res = await api(`/api/admin/alerts/silences/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
   saving.value = false;
   pendingDelete.value = null;
   if (!res.ok) {

@@ -48,7 +48,11 @@ func TestRunBackup_ArchivesSnapshotAsLighthouseDB(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(livePath), 0o755))
 	require.NoError(t, db.InitDB(livePath))
 	t.Cleanup(func() { _ = db.DB.Close() })
-	t.Setenv("TEST_UPLOAD_SKIP", "1")
+
+	backupDir := t.TempDir()
+	prevSource := ConfigSource
+	ConfigSource = func() Config { cfg := DefaultConfig(); cfg.LocalDir = backupDir; return cfg }
+	t.Cleanup(func() { ConfigSource = prevSource })
 
 	// Whatever the working directory holds must be irrelevant.
 	cwd := t.TempDir()
@@ -56,7 +60,20 @@ func TestRunBackup_ArchivesSnapshotAsLighthouseDB(t *testing.T) {
 	require.NoError(t, os.Chdir(cwd))
 	t.Cleanup(func() { _ = os.Chdir(prev) })
 
-	require.NoError(t, RunBackup(db.Setting{BackupProvider: "s3", BackupEndpoint: "http://localhost:9000", BackupAuth1: "a", BackupAuth2: "b"}))
+	require.NoError(t, RunBackup(db.Setting{BackupProvider: "local"}))
+
+	entries, err := os.ReadDir(backupDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	f, err := os.Open(filepath.Join(backupDir, entries[0].Name()))
+	require.NoError(t, err)
+	defer f.Close()
+	ex, err := readArchive(f, t.TempDir())
+	require.NoError(t, err)
+	assert.Equal(t, "sqlite", ex.DBType)
+	require.NotNil(t, ex.Manifest)
+	assert.Equal(t, DatabaseEntry, ex.Manifest.DBFile)
+	assert.True(t, ex.Manifest.Consistent)
 }
 
 func TestCompressFileAs_UsesTheGivenEntryName(t *testing.T) {
@@ -64,7 +81,7 @@ func TestCompressFileAs_UsesTheGivenEntryName(t *testing.T) {
 	src := filepath.Join(dir, "lighthouse_snapshot_123.db")
 	require.NoError(t, os.WriteFile(src, []byte("content"), 0o644))
 	dst := filepath.Join(dir, "out.tar.gz")
-	require.NoError(t, compressFileAs(src, dst, "lighthouse.db"))
+	require.NoError(t, writeArchive(dst, []archiveEntry{{name: "lighthouse.db", src: src}}))
 
 	f, err := os.Open(dst)
 	require.NoError(t, err)

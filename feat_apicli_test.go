@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +101,113 @@ func TestApicli_RouteAnnotationsAndMCPCoverage(t *testing.T) {
 		if rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
 			t.Fatalf("non-admin %s %s expected 403, got %d", rt.Method, rt.Path, rec.Code)
 		}
+	}
+}
+
+func TestApicli_NoStaleAnnotationsAndAdminClassEnforced(t *testing.T) {
+	setupTestDB()
+	e := buildRouter(nil, nil, false)
+	routed := map[string]bool{}
+	for _, rt := range e.Routes() {
+		routed[routeAnnKey(rt.Method, rt.Path)] = true
+	}
+	var stale []string
+	for k := range AllRouteAnnotations() {
+		if !routed[k] {
+			stale = append(stale, k)
+		}
+	}
+	sort.Strings(stale)
+	if len(stale) > 0 {
+		t.Fatalf("annotations for routes that are not registered (%d):\n%s", len(stale), strings.Join(stale, "\n"))
+	}
+
+	viewer := db.User{Username: "apiviewer2", IsAdmin: false, IsActive: true, PasswordChanged: true, PasswordVersion: 1}
+	if err := db.GormDB.Create(&viewer).Error; err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	claims := &UserClaims{
+		ID: int(viewer.ID), Username: viewer.Username, IsActive: true, PasswordChanged: true, PasswordVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
+	}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(SECRET_KEY)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	i := 0
+	for k, ann := range AllRouteAnnotations() {
+		if ann.Class != RouteAdmin && ann.Permission != "admin" {
+			continue
+		}
+		parts := strings.SplitN(k, " ", 2)
+		p := strings.NewReplacer(":id", "1", ":name", "test", ":slug", "nginx", ":token", "tok", ":teamId", "1", ":channel", "slack", ":rev", "1").Replace(parts[1])
+		req := httptest.NewRequest(parts[0], p, nil)
+		req.RemoteAddr = fmt.Sprintf("10.3.%d.%d:1234", i/250, (i%250)+1)
+		i++
+		req.Header.Set(headerLightHouseClient, "web")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
+			t.Errorf("non-admin %s expected 403, got %d", k, rec.Code)
+		}
+	}
+}
+
+func TestApicli_EventWebhookClientRefusesNonPublicAddresses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer srv.Close()
+	if err := postSignedWebhook(t.Context(), newPublicHTTPClient(2*time.Second), srv.URL, "", []byte(`{}`)); err == nil {
+		t.Fatalf("expected the loopback test server to be refused")
+	}
+	for _, ip := range []string{"127.0.0.1", "10.0.0.5", "169.254.169.254", "100.64.0.1", "::1"} {
+		if eventWebhookPublicIP(net.ParseIP(ip)) {
+			t.Fatalf("%s must not be a public address", ip)
+		}
+	}
+	if !eventWebhookPublicIP(net.ParseIP("8.8.8.8")) {
+		t.Fatalf("8.8.8.8 should be public")
+	}
+	if err := validateEventWebhookEvents("attention.opened, *"); err != nil {
+		t.Fatalf("known events rejected: %v", err)
+	}
+	if err := validateEventWebhookEvents("nope"); err == nil {
+		t.Fatalf("unknown event accepted")
+	}
+}
+
+func TestApicli_AttentionChangesBecomeWebhookEvents(t *testing.T) {
+	setupTestDB()
+	for len(eventWebhookQueue) > 0 {
+		<-eventWebhookQueue
+	}
+	since := time.Now().Add(-time.Second)
+	if _, err := RaiseAttention(AttentionInput{Key: "apicli:test", Title: "Disk full", Severity: AttentionHigh}); err != nil {
+		t.Fatalf("raise: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	cursor := emitAttentionEvents(since)
+	if !cursor.After(since) || len(eventWebhookQueue) != 1 {
+		t.Fatalf("expected one attention.opened event, queue=%d", len(eventWebhookQueue))
+	}
+	if job := <-eventWebhookQueue; job.EventKind != eventAttentionOpened || job.EntityID != "apicli:test" {
+		t.Fatalf("unexpected job %+v", job)
+	}
+	if _, err := ResolveAttention("apicli:test", "fixed"); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	emitAttentionEvents(cursor)
+	select {
+	case job := <-eventWebhookQueue:
+		if job.EventKind != eventAttentionResolved {
+			t.Fatalf("unexpected job %+v", job)
+		}
+	default:
+		t.Fatalf("expected an attention.resolved event")
+	}
+	if len(eventWebhookQueue) != 0 {
+		t.Fatalf("the opened event must not be repeated")
 	}
 }
 

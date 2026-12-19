@@ -22,7 +22,7 @@ func TestProcessProjects_AFailedProjectRaisesDeploymentFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	alerts.Global.ReloadRules()
-	// Deploying to a spoke is not implemented, so this project always fails.
+	// Deploying to a spoke needs a compose runner, so this project always fails.
 	if err := db.GormDB.Create(&db.GitProject{Name: "shop-gitops", SourceType: "inline", TargetNode: "spoke-1"}).Error; err != nil {
 		t.Fatal(err)
 	}

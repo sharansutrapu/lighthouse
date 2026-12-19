@@ -387,6 +387,13 @@ func TestEngine_HourlyAttemptLimitOpensTheBreakerAndEscalates(t *testing.T) {
 	assert.Equal(t, "automation", item.Source)
 	assert.Contains(t, item.Title, "heal web")
 	assert.Contains(t, item.Detail, "reset the circuit breaker")
+	assert.Equal(t, "automation", item.SubjectKind)
+	assert.Equal(t, "heal web", item.Subject)
+	owned := item
+	owned.Owner = "alice"
+	assert.True(t, attentionVisibleTo(&UserClaims{ID: 7, Username: "alice"}, owned), "the owner sees the stopped rule without any system permission")
+	assert.False(t, attentionVisibleTo(&UserClaims{ID: 8, Username: "bob"}, owned))
+	assert.True(t, attentionVisibleTo(&UserClaims{ID: 9, Username: "carol", CanViewSystemHealth: true}, owned))
 	assert.NotEmpty(t, rig.escalated())
 	assert.Contains(t, rig.escalated()[0], "automation_breaker_open")
 

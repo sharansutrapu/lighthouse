@@ -346,8 +346,11 @@ func metricsTimelineEventVisible(claims *UserClaims, ev TimelineEvent, forMCP bo
 }
 
 func metricsQueryTimeline(claims *UserClaims, subject string, kinds []string, since, until time.Time, limit int, forMCP bool) ([]TimelineEvent, error) {
-	if limit <= 0 || limit > metricsTimelineMaxLimit {
+	if limit <= 0 {
 		limit = metricsTimelineDefaultLimit
+	}
+	if limit > metricsTimelineMaxLimit {
+		limit = metricsTimelineMaxLimit
 	}
 	q := db.GormDB.Model(&TimelineEvent{})
 	if subject != "" {

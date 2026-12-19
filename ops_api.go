@@ -42,7 +42,7 @@ type opView struct {
 func toOpView(op Operation, claims *UserClaims) opView {
 	v := opView{ID: op.ID, Title: op.Title, Description: op.Description, Category: op.Category, Risk: op.Risk, Params: []opParamView{}}
 	for _, p := range op.Params {
-		v.Params = append(v.Params, opParamView{Name: p.Name, Label: p.Label, Type: p.Type, Required: p.Required, Enum: p.Enum, Help: p.Help})
+		v.Params = append(v.Params, opParamView(p))
 	}
 	v.CanRun = op.Allowed == nil || op.Allowed(claims)
 	return v
@@ -203,12 +203,19 @@ func mcpRunOperationHandler(cli *client.Client) server.ToolHandlerFunc {
 		params := map[string]string{}
 		if raw, ok := request.GetArguments()["params"].(map[string]interface{}); ok {
 			for k, v := range raw {
-				if sv, ok := v.(string); ok {
+				switch sv := v.(type) {
+				case string:
 					params[k] = sv
+				case bool:
+					params[k] = strconv.FormatBool(sv)
+				case float64:
+					params[k] = strconv.FormatFloat(sv, 'f', -1, 64)
 				}
 			}
 		}
-		dry, _ := request.GetArguments()["dry_run"].(bool)
+		// getMCPBoolParam also accepts "true": a dry run must never be missed
+		// because an agent sent the flag as a string.
+		dry := getMCPBoolParam(request, "dry_run")
 		approvalID := uint(getMCPIntParam(request, "approval_id", 0))
 
 		report, err := RunOperation(ctx, cli, Actor{Kind: ActorMCP, UserID: caller.ID, Username: caller.Username}, opID, params, RunOptions{DryRun: dry, ApprovalID: approvalID})

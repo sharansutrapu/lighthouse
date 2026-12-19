@@ -503,6 +503,16 @@ func TestExplain_RejectsBadRequests(t *testing.T) {
 	}
 }
 
+func TestExplain_WarningsIsAnEmptyListNotNull(t *testing.T) {
+	cli := matrixSetup(t, [5]bool{true, true, true, true, true})
+	e := newAccessEcho(cli, registerAccessRoutes)
+	rec := accessCall(e, accAdmin, http.MethodGet, fmt.Sprintf("/api/admin/access/explain?user_id=%d&container=web", accAdmin), "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+	assert.JSONEq(t, `[]`, string(raw["warnings"]))
+}
+
 func TestExplain_RemoteContainersUseNodeCapabilities(t *testing.T) {
 	cli := matrixSetup(t, [5]bool{true, true, true, true, true})
 	LighthouseMode = "hub"

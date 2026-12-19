@@ -1,8 +1,12 @@
 package gitops
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -82,6 +86,102 @@ func TestProcessProject_Git_ExistingRepo_FetchResetSuccess(t *testing.T) {
 
 	if err := processProject(p); err != nil {
 		t.Fatalf("processProject (existing repo, fetch+reset) = %v, want nil", err)
+	}
+}
+
+// A failed deployment must be retried once its back-off elapses: re-processing
+// the same commit with status "failed" used to be a silent no-op, so the
+// project stayed failed forever.
+func TestProcessProject_FailedProjectRetriesSameCommit(t *testing.T) {
+	setupTestDB(t)
+	origExec := execCommand
+	execCommand = mockExecCommand
+	defer func() { execCommand = origExec }()
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+
+	content := "services:\n  app:\n    image: alpine\n"
+	sum := sha256.Sum256([]byte(content))
+	p := db.GitProject{
+		Name:                "retry",
+		SourceType:          "inline",
+		ComposeContent:      content,
+		Status:              "failed",
+		LastCommit:          hex.EncodeToString(sum[:])[:12],
+		ConsecutiveFailures: 2,
+	}
+	if err := db.GormDB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := processProject(p); err != nil {
+		t.Fatalf("processProject = %v", err)
+	}
+	var got db.GitProject
+	if err := db.GormDB.First(&got, p.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "synced" || got.ConsecutiveFailures != 0 {
+		t.Fatalf("status=%q failures=%d, want synced/0", got.Status, got.ConsecutiveFailures)
+	}
+}
+
+// Switching a project from inline to git leaves docker-compose.yml in the
+// work dir; the clone must start from an empty directory, and a failed clone
+// must not leave a partial checkout behind.
+func TestProcessProject_CloneStartsFromEmptyDirAndCleansUpOnFailure(t *testing.T) {
+	setupTestDB(t)
+	origExec := execCommand
+	defer func() { execCommand = origExec }()
+	for _, v := range []string{"FAIL_CLONE", "FAIL_FETCH", "FAIL_RESET", "FAIL_REVPARSE", "FAIL_DOCKER"} {
+		os.Unsetenv(v)
+	}
+	t.Setenv("FAIL_CLONE", "1")
+
+	p := db.GitProject{ID: 9401, Name: "switch", RepoURL: "https://example.com/r.git", Branch: "main", Status: "pending"}
+	workDir := filepath.Join(os.TempDir(), "lighthouse-gitops", fmt.Sprintf("proj_%d", p.ID))
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(workDir)
+	if err := os.WriteFile(filepath.Join(workDir, "docker-compose.yml"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A partial checkout left by an interrupted clone.
+	if err := os.WriteFile(filepath.Join(workDir, "partial"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawEntries = -1
+	execCommand = func(name string, args ...string) *exec.Cmd {
+		if name == "git" && len(args) > 0 && args[0] == "clone" {
+			entries, _ := os.ReadDir(workDir)
+			sawEntries = len(entries)
+		}
+		return mockExecCommand(name, args...)
+	}
+
+	if err := processProject(p); err == nil {
+		t.Fatal("expected clone failure")
+	}
+	if sawEntries != 0 {
+		t.Errorf("clone target held %d stale entries, want 0", sawEntries)
+	}
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		t.Errorf("failed clone must remove the work dir, stat err = %v", err)
+	}
+}
+
+func TestScrubbedOutput_FallsBackToErrorWhenNoOutput(t *testing.T) {
+	got := scrubbedOutput(nil, errors.New("git timed out after 5m0s"), "tok")
+	if got != "git timed out after 5m0s" {
+		t.Errorf("scrubbedOutput = %q", got)
+	}
+	got = scrubbedOutput([]byte("fatal: https://u:tok@host/x failed\n"), errors.New("exit 1"), "tok")
+	if got != "fatal: https://***@host/x failed" {
+		t.Errorf("scrubbedOutput = %q", got)
 	}
 }
 

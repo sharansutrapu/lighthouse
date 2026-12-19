@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// attentionRankSQL orders severities the same way severityRank does, so the
+// attentionRankSQL orders severities most urgent first, so the
 // database can sort items most urgent first.
 const attentionRankSQL = "CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END"
 

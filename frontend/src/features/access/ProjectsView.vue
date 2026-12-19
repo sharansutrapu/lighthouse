@@ -107,7 +107,7 @@
             </div>
             <div v-if="isAdmin" class="acc-actions">
               <button class="acc-btn acc-btn-sm" :aria-label="`Edit project ${p.name}`" @click="openEdit(p)">Edit</button>
-              <button class="acc-btn acc-btn-sm acc-btn-danger" :aria-label="`Delete project ${p.name}`" @click="deleting = p">Delete</button>
+              <button class="acc-btn acc-btn-sm acc-btn-danger" :aria-label="`Delete project ${p.name}`" @click="askDelete(p)">Delete</button>
             </div>
           </header>
 
@@ -176,7 +176,7 @@
                     </thead>
                     <tbody>
                       <tr v-for="c in g.containers" :key="`${c.node_id}/${c.name}`">
-                        <td><router-link :to="`/containers/${c.id}`">{{ c.name }}</router-link></td>
+                        <td><router-link :to="`/containers/${encodeURIComponent(c.id)}`">{{ c.name }}</router-link></td>
                         <td class="acc-mono">{{ c.image }}</td>
                         <td><span class="badge" :class="stateClass(c.state)">{{ c.state }}</span></td>
                         <td v-if="isHub">{{ c.node_id }}</td>
@@ -202,7 +202,7 @@
     <ProjectFormDialog v-if="formOpen" :project="editing" @close="formOpen = false" @saved="onSaved" />
     <AssignmentDialog v-if="assigning" :name="assigning.name" :node-id="assigning.nodeId" @close="assigning = null" @saved="onAssigned" />
 
-    <AccessModal v-if="deleting" :title="`Delete ${deleting.name}?`" @close="deleting = null">
+    <AccessModal v-if="deleting" :title="`Delete ${deleting.name}?`" :busy="deleteBusy" @close="deleting = null">
       <p class="acc-dim">
         The project record and its manual assignments are removed. Containers are not touched, and the project will not be
         re-created automatically while it stays deleted.
@@ -311,18 +311,34 @@ const load = async () => {
   // Details that were open are refreshed so they match the new counts.
   await Promise.all(projects.value.filter((p) => open[p.id]).map((p) => loadDetail(p)));
   for (const id of Object.keys(open)) {
-    if (!projects.value.some((p) => String(p.id) === id)) delete open[id];
+    if (!projects.value.some((p) => String(p.id) === id)) {
+      bumpDetail(Number(id));
+      delete open[id];
+    }
   }
 };
 
+// Each detail request gets a number, so a response that arrives after the card
+// was closed (or refreshed again) is dropped instead of reopening it.
+const detailSeq = new Map();
+const bumpDetail = (id) => {
+  const seq = (detailSeq.get(id) || 0) + 1;
+  detailSeq.set(id, seq);
+  return seq;
+};
+
 const loadDetail = async (p) => {
-  open[p.id] = { loading: true, error: '', data: null };
-  const res = await api(`/api/projects/${p.id}`);
+  const seq = bumpDetail(p.id);
+  const previous = open[p.id]?.data ?? null;
+  open[p.id] = { loading: !previous, error: '', data: previous };
+  const res = await api(`/api/projects/${encodeURIComponent(p.id)}`);
+  if (detailSeq.get(p.id) !== seq) return;
   open[p.id] = res.ok ? { loading: false, error: '', data: { ...res.data, containers: res.data?.containers || [] } } : { loading: false, error: res.error, data: null };
 };
 
 const toggle = (p) => {
   if (open[p.id]) {
+    bumpDetail(p.id);
     delete open[p.id];
     return;
   }
@@ -350,17 +366,24 @@ const onAssigned = () => {
 };
 
 const confirmDelete = async () => {
+  const target = deleting.value;
+  if (!target || deleteBusy.value) return;
   deleteBusy.value = true;
   deleteError.value = '';
-  const res = await api(`/api/projects/${deleting.value.id}`, { method: 'DELETE' });
+  const res = await api(`/api/projects/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
   deleteBusy.value = false;
   if (!res.ok) {
     deleteError.value = res.error;
     return;
   }
-  showToast('Project deleted', deleting.value.name, 'success');
+  showToast('Project deleted', target.name, 'success');
   deleting.value = null;
   await load();
+};
+
+const askDelete = (p) => {
+  deleteError.value = '';
+  deleting.value = p;
 };
 
 // A link such as /projects?project=7 opens that project's containers.

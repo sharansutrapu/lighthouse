@@ -1,6 +1,10 @@
 <template>
   <div class="team-manager">
-    <div class="premium-table-container">
+    <div v-if="loadError" class="team-error" role="alert">
+      <span>{{ loadError }}</span>
+      <button type="button" class="btn-secondary" @click="fetchTeams">Retry</button>
+    </div>
+    <div class="premium-table-container" :aria-busy="loading ? 'true' : 'false'">
       <table class="premium-table admin-table">
         <thead>
           <tr>
@@ -11,29 +15,30 @@
           </tr>
         </thead>
         <tbody v-if="teams.length > 0">
-          <tr v-for="t in teams" :key="t.id">
+          <tr v-for="team in teams" :key="team.id">
             <td data-label="Team Name">
               <div class="user-cell">
                 <div class="user-info">
-                  <span class="user-name">{{ t.name }}</span>
+                  <span class="user-name">{{ team.name }}</span>
                 </div>
               </div>
             </td>
             <td data-label="Description">
-              {{ t.description || 'N/A' }}
+              {{ team.description || 'N/A' }}
             </td>
             <td data-label="Allowed Containers">
-              <code class="tag">{{ t.allowed_containers }}</code>
+              <code class="tag">{{ team.allowed_containers }}</code>
             </td>
             <td class="text-right" data-label="Actions">
               <div class="action-group justify-end">
-                <button @click="openEditModal(t)" class="icon-btn" data-tooltip="Edit Team">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <button type="button" @click="openEditModal(team)" class="icon-btn" data-tooltip="Edit Team" :aria-label="`Edit team ${team.name}`">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                    <path d="M12 20h9"></path>
+                    <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
                   </svg>
                 </button>
-                <button @click="openDeleteConfirm(t)" class="icon-btn stop" data-tooltip="Delete Team">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3">
+                <button type="button" @click="openDeleteConfirm(team)" class="icon-btn stop" data-tooltip="Delete Team" :aria-label="`Delete team ${team.name}`">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
                     <polyline points="3 6 5 6 21 6"></polyline>
                     <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
                   </svg>
@@ -46,7 +51,10 @@
           <tr>
             <td colspan="4">
               <div class="empty-state-wrapper">
-                <div class="empty-state-content">
+                <div v-if="loading" class="empty-state-content" role="status">
+                  <p class="empty-text">Loading teams...</p>
+                </div>
+                <div v-else class="empty-state-content">
                   <h4 class="empty-title">No Teams</h4>
                   <p class="empty-text">Create a team to manage container access for groups of users.</p>
                 </div>
@@ -60,17 +68,26 @@
     <!-- CREATE/EDIT MODAL -->
     <Teleport to="body">
       <Transition name="modal-bounce">
-        <div v-if="showModal" class="modal-overlay">
-          <div class="modal-card wide-modal glass shadow-2xl">
+        <div v-if="showModal" class="modal-overlay" role="presentation" @keydown="editModalA11y.onKeydown">
+          <form
+            ref="editDialogRef"
+            class="modal-card wide-modal glass shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="team-modal-title"
+            tabindex="-1"
+            novalidate
+            @submit.prevent="saveTeam"
+          >
             <div class="modal-card-header">
               <div class="header-content">
                 <div>
-                  <h3 class="modal-title">{{ isEditing ? "Edit Team" : "New Team" }}</h3>
+                  <h3 id="team-modal-title" class="modal-title">{{ isEditing ? "Edit Team" : "New Team" }}</h3>
                   <p class="modal-subtitle">Configure team details and container access patterns</p>
                 </div>
               </div>
-              <button class="close-btn" @click="closeModal" aria-label="Close">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <button type="button" class="close-btn" @click="closeModal" aria-label="Close">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
                   <line x1="18" y1="6" x2="6" y2="18"></line>
                   <line x1="6" y1="6" x2="18" y2="18"></line>
                 </svg>
@@ -79,18 +96,18 @@
             <div class="modal-card-body">
               <div class="form-grid">
                 <div class="input-group">
-                  <label class="label-caps">Team Name</label>
-                  <input type="text" v-model="activeTeam.name" class="premium-input" placeholder="e.g. Developers" />
+                  <label class="label-caps" for="team-name">Team Name</label>
+                  <input id="team-name" type="text" v-model="activeTeam.name" class="premium-input" placeholder="e.g. Developers" maxlength="100" required :aria-invalid="formError && !activeTeam.name.trim() ? 'true' : 'false'" />
                 </div>
                 <div class="input-group">
-                  <label class="label-caps">Description</label>
-                  <input type="text" v-model="activeTeam.description" class="premium-input" placeholder="Optional description" />
+                  <label class="label-caps" for="team-description">Description</label>
+                  <input id="team-description" type="text" v-model="activeTeam.description" class="premium-input" placeholder="Optional description" />
                 </div>
               </div>
 
                 <div class="input-group mt-4">
-                  <label class="label-caps">Assign Role Template</label>
-                  <select v-model="activeTeam.role_template_id" class="premium-input">
+                  <label class="label-caps" for="team-role">Assign Role Template</label>
+                  <select id="team-role" v-model="activeTeam.role_template_id" class="premium-input">
                     <option value="">No Role Template</option>
                     <option v-for="role in roleTemplates" :key="role.id" :value="role.id">
                       {{ role.name }}
@@ -99,9 +116,10 @@
                 </div>
 
                 <div class="perm-section mt-4">
-                  <label class="label-caps">Container Visibility</label>
+                  <label class="label-caps" for="team-containers">Container Visibility</label>
                   <div class="pattern-input-wrap mt-2">
                     <input
+                      id="team-containers"
                       type="text"
                       v-model="activeTeam.allowed_containers"
                       class="premium-input"
@@ -126,7 +144,7 @@
                 </div>
 
                 <div class="perm-section perm-section-compact">
-                  <label class="label-caps">Action Rights</label>
+                  <span class="label-caps">Action Rights</span>
                   
                   <div v-for="mod in permissionModules" :key="mod.name" class="perm-module mt-3">
                     <h4 class="module-title">{{ mod.name }}</h4>
@@ -143,7 +161,7 @@
                         />
                         <div class="right-card-content">
                           <div class="custom-check">
-                            <svg v-if="activeTeam[action.field]" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="3" fill="none"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                            <svg v-if="activeTeam[action.field]" viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="3" fill="none" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
                           </div>
                           <span class="right-label">{{ action.label }}</span>
                         </div>
@@ -153,40 +171,41 @@
                 </div>
 
                 <div class="perm-section mt-4">
-                  <label class="label-caps">Alert Destinations (Team specific)</label>
-                  <p class="hint-text mb-3">Alerts for containers matching the above visibility will be sent to these destinations in addition to the global admin alerts.</p>
+                  <span class="label-caps">Alert Destinations (Team specific)</span>
+                  <p class="hint-text mb-3">Alerts for containers matching the above visibility will be sent to these destinations in addition to the global admin alerts. Saved webhook URLs are never shown again; leave a field blank to keep the stored one.</p>
                   <div class="form-grid">
                     <div class="input-group">
-                      <label class="label-caps">Email Address</label>
-                      <input type="email" v-model="activeTeam.alerts_email_address" class="premium-input" placeholder="team@example.com" />
+                      <label class="label-caps" for="team-email">Email Address</label>
+                      <input id="team-email" type="email" v-model="activeTeam.alerts_email_address" class="premium-input" placeholder="team@example.com" />
                     </div>
-                    <div class="input-group">
-                      <label class="label-caps">Slack Webhook URL</label>
-                      <input type="url" v-model="activeTeam.slack_webhook_url" class="premium-input" placeholder="https://hooks.slack.com/services/..." />
-                    </div>
-                    <div class="input-group">
-                      <label class="label-caps">MS Teams Webhook URL</label>
-                      <input type="url" v-model="activeTeam.msteams_webhook_url" class="premium-input" placeholder="https://outlook.office.com/webhook/..." />
-                    </div>
-                    <div class="input-group">
-                      <label class="label-caps">Google Chat Webhook URL</label>
-                      <input type="url" v-model="activeTeam.gchat_webhook_url" class="premium-input" placeholder="https://chat.googleapis.com/v1/spaces/..." />
-                    </div>
-                    <div class="input-group">
-                      <label class="label-caps">Generic Webhook URL</label>
-                      <input type="url" v-model="activeTeam.generic_webhook_url" class="premium-input" placeholder="https://api.example.com/webhook" />
+                    <div v-for="hook in webhookFields" :key="hook.field" class="input-group">
+                      <label class="label-caps" :for="`team-${hook.field}`">{{ hook.label }}</label>
+                      <input
+                        :id="`team-${hook.field}`"
+                        type="url"
+                        v-model="activeTeam[hook.field]"
+                        class="premium-input"
+                        :placeholder="activeTeam[`has_${hook.field}`] && !activeTeam[`clear_${hook.field}`] ? 'Configured — leave blank to keep' : hook.placeholder"
+                        :disabled="!!activeTeam[`clear_${hook.field}`]"
+                        autocomplete="off"
+                      />
+                      <label v-if="activeTeam[`has_${hook.field}`]" class="clear-hook">
+                        <input type="checkbox" v-model="activeTeam[`clear_${hook.field}`]" />
+                        <span>Remove the saved URL</span>
+                      </label>
                     </div>
                   </div>
                 </div>
             </div>
 
             <div class="modal-card-footer">
-              <button @click="closeModal" class="btn-secondary">Cancel</button>
-              <button @click="saveTeam" class="btn-primary">
-                {{ isEditing ? "Save Changes" : "Create Team" }}
+              <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
+              <button type="button" @click="closeModal" class="btn-secondary" :disabled="saving">Cancel</button>
+              <button type="submit" class="btn-primary" :disabled="saving">
+                {{ saving ? "Saving..." : isEditing ? "Save Changes" : "Create Team" }}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       </Transition>
     </Teleport>
@@ -194,18 +213,20 @@
     <!-- DELETE CONFIRMATION -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showDeleteModal" class="modal-overlay" @click.self="closeModal">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showDeleteModal" class="modal-overlay" role="presentation" @click.self="closeDeleteModal" @keydown="deleteModalA11y.onKeydown">
+          <div ref="deleteDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="team-delete-title" aria-describedby="team-delete-desc" tabindex="-1">
             <div class="modal-icon error">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>
             </div>
-            <h3>Delete Team?</h3>
-            <p>Permanently remove <strong>{{ teamToDelete?.name }}</strong>? Users in this team will lose the team's inherited permissions.</p>
+            <h3 id="team-delete-title">Delete Team?</h3>
+            <p id="team-delete-desc">Permanently remove <strong>{{ teamToDelete?.name }}</strong>? Users in this team will lose the team's inherited permissions.</p>
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button @click="closeModal" class="modal-btn cancel">Cancel</button>
-              <button @click="confirmDelete" class="modal-btn confirm error">Delete Team</button>
+              <button type="button" @click="closeDeleteModal" class="modal-btn cancel" :disabled="deleting">Cancel</button>
+              <button type="button" @click="confirmDelete" class="modal-btn confirm error" :disabled="deleting">
+                {{ deleting ? "Deleting..." : "Delete Team" }}
+              </button>
             </div>
           </div>
         </div>
@@ -216,24 +237,42 @@
 
 <script setup>
 // Team CRUD panel: create/edit/delete teams, their permission grants,
-// container-visibility pattern, and alert routing (webhooks/email). Webhook
-// fields arrive from the API already masked as "********" when previously
-// set (see docs/SECURITY.md) — leaving them untouched on save preserves the
-// real stored value server-side.
-import { ref, computed, onMounted } from "vue";
+// container-visibility pattern, and alert routing (webhooks/email). The API
+// never returns saved webhook URLs, only has_<field> flags: a blank field
+// keeps the stored value, a new URL replaces it, and clear_<field> removes it.
+import { ref, onMounted, onUnmounted } from "vue";
 import { showToast } from "../utils/sharedState";
-import { apiFetch } from "../utils/apiFetch";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
+import { useModalA11y } from "./ui/useModalA11y.js";
 
-const props = defineProps({
+// The parent still passes the session token; requests authenticate through
+// apiFetch, which always uses the freshest one.
+defineProps({
   token: String,
 });
 
 const emit = defineEmits(["update-count"]);
 
 const teams = ref([]);
+const loading = ref(false);
+const loadError = ref("");
 const showModal = ref(false);
 const showDeleteModal = ref(false);
 const isEditing = ref(false);
+const saving = ref(false);
+const deleting = ref(false);
+const formError = ref("");
+const editDialogRef = ref(null);
+const deleteDialogRef = ref(null);
+let unmounted = false;
+let teamsSequence = 0;
+
+const webhookFields = [
+  { field: "slack_webhook_url", label: "Slack Webhook URL", placeholder: "https://hooks.slack.com/services/..." },
+  { field: "msteams_webhook_url", label: "MS Teams Webhook URL", placeholder: "https://outlook.office.com/webhook/..." },
+  { field: "gchat_webhook_url", label: "Google Chat Webhook URL", placeholder: "https://chat.googleapis.com/v1/spaces/..." },
+  { field: "generic_webhook_url", label: "Generic Webhook URL", placeholder: "https://api.example.com/webhook" },
+];
 
 const defaultTeam = { 
   name: "", 
@@ -259,18 +298,25 @@ const defaultTeam = {
 const activeTeam = ref({ ...defaultTeam });
 const teamToDelete = ref(null);
 
-// fetchTeams loads the team list.
+// fetchTeams loads the team list; a newer call supersedes an older one still in flight.
 const fetchTeams = async () => {
+  const seq = ++teamsSequence;
+  loading.value = true;
+  loadError.value = "";
   try {
-    const res = await apiFetch("/api/admin/teams", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
+    const res = await apiFetch("/api/admin/teams");
+    if (seq !== teamsSequence || unmounted) return;
     if (res.ok) {
-      teams.value = await res.json() || [];
+      const data = await res.json();
+      teams.value = Array.isArray(data) ? data : [];
       emit("update-count", teams.value.length);
+    } else {
+      loadError.value = await getAPIError(res, `Could not load teams (HTTP ${res.status}).`);
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    if (seq === teamsSequence && !unmounted) loadError.value = "Could not reach the server to load teams.";
+  } finally {
+    if (seq === teamsSequence) loading.value = false;
   }
 };
 
@@ -279,14 +325,13 @@ const fetchTeams = async () => {
 const roleTemplates = ref([]);
 const fetchRoleTemplates = async () => {
   try {
-    const res = await apiFetch("/api/admin/role_templates", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
-    if (res.ok) {
-      roleTemplates.value = await res.json();
+    const res = await apiFetch("/api/admin/role_templates");
+    if (res.ok && !unmounted) {
+      const data = await res.json();
+      roleTemplates.value = Array.isArray(data) ? data : [];
     }
-  } catch (err) {
-    console.error("Failed to fetch role templates", err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    // The dropdown simply stays empty; team editing still works.
   }
 };
 
@@ -295,15 +340,13 @@ const fetchRoleTemplates = async () => {
 const runningContainers = ref([]);
 const fetchContainers = async () => {
   try {
-    const res = await apiFetch("/api/containers", {
-      headers: { Authorization: `Bearer ${props.token}` },
-    });
-    if (res.ok) {
+    const res = await apiFetch("/api/containers");
+    if (res.ok && !unmounted) {
       const data = await res.json();
-      runningContainers.value = data.filter(c => c.state === 'running') || [];
+      runningContainers.value = Array.isArray(data) ? data.filter(c => c.state === 'running') : [];
     }
-  } catch (err) {
-    console.error("Failed to fetch containers", err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    // Suggestions are optional.
   }
 };
 
@@ -358,6 +401,7 @@ const permissionModules = [
 // openCreateModal opens the form pre-filled with defaults for a new team.
 const openCreateModal = () => {
   isEditing.value = false;
+  formError.value = "";
   activeTeam.value = { ...defaultTeam };
   showModal.value = true;
 };
@@ -365,7 +409,8 @@ const openCreateModal = () => {
 // openEditModal opens the form pre-filled with an existing team's data.
 const openEditModal = (team) => {
   isEditing.value = true;
-  activeTeam.value = { ...team };
+  formError.value = "";
+  activeTeam.value = { ...team, description: team.description || "", role_template_id: team.role_template_id ?? "" };
   showModal.value = true;
 };
 
@@ -375,80 +420,103 @@ const openDeleteConfirm = (team) => {
   showDeleteModal.value = true;
 };
 
-// closeModal hides both the edit and delete-confirmation modals and resets
-// their staged state.
+// closeModal hides the edit modal and resets its staged state.
 const closeModal = () => {
+  if (saving.value) return;
   showModal.value = false;
-  showDeleteModal.value = false;
   activeTeam.value = { ...defaultTeam };
+  formError.value = "";
+};
+
+const closeDeleteModal = () => {
+  if (deleting.value) return;
+  showDeleteModal.value = false;
   teamToDelete.value = null;
 };
+
+const editModalA11y = useModalA11y(showModal, editDialogRef, { onClose: closeModal });
+const deleteModalA11y = useModalA11y(showDeleteModal, deleteDialogRef, { onClose: closeDeleteModal, initialFocus: ".modal-btn.cancel" });
 
 // saveTeam creates or updates a team (POST vs PUT based on isEditing),
 // serializing all permission flags and alert-routing fields as form data.
 const saveTeam = async () => {
+  if (saving.value) return;
+  const team = activeTeam.value;
+  const name = (team.name || "").trim();
+  if (!name) {
+    formError.value = "Team name is required.";
+    return;
+  }
+  if (name.length > 100) {
+    formError.value = "Team name must not exceed 100 characters.";
+    return;
+  }
+  formError.value = "";
+
   const isUpdate = isEditing.value;
-  const url = isUpdate ? `/api/admin/teams/${activeTeam.value.id}` : "/api/admin/teams";
+  const url = isUpdate ? `/api/admin/teams/${encodeURIComponent(team.id)}` : "/api/admin/teams";
   const method = isUpdate ? "PUT" : "POST";
 
   const form = new URLSearchParams();
-  form.append("name", activeTeam.value.name);
-  form.append("description", activeTeam.value.description);
-  form.append("allowed_containers", activeTeam.value.allowed_containers);
-  if (activeTeam.value.role_template_id) {
-    form.append("role_template_id", activeTeam.value.role_template_id);
-  } else {
-    form.append("role_template_id", "null");
+  form.append("name", name);
+  form.append("description", team.description || "");
+  form.append("allowed_containers", (team.allowed_containers || "").trim() || ".*");
+  form.append("role_template_id", team.role_template_id ? String(team.role_template_id) : "null");
+  form.append("alerts_email_address", (team.alerts_email_address || "").trim());
+  for (const hook of webhookFields) {
+    form.append(hook.field, (team[hook.field] || "").trim());
+    if (isUpdate && team[`clear_${hook.field}`]) form.append(`clear_${hook.field}`, "true");
   }
-  
-  form.append("alerts_email_address", activeTeam.value.alerts_email_address || "");
-  form.append("slack_webhook_url", activeTeam.value.slack_webhook_url || "");
-  form.append("msteams_webhook_url", activeTeam.value.msteams_webhook_url || "");
-  form.append("gchat_webhook_url", activeTeam.value.gchat_webhook_url || "");
-  form.append("generic_webhook_url", activeTeam.value.generic_webhook_url || "");
-  
+
   // Append all permission fields
   permissionModules.forEach(mod => {
     mod.actions.forEach(action => {
-      form.append(action.field, activeTeam.value[action.field] ? "true" : "false");
+      form.append(action.field, team[action.field] ? "true" : "false");
     });
   });
 
+  saving.value = true;
   try {
     const res = await apiFetch(url, {
       method,
-      headers: { Authorization: `Bearer ${props.token}`, "Content-Type": "application/x-www-form-urlencoded" },
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form.toString(),
     });
     if (res.ok) {
-      showToast("Success", isEditing.value ? "Team updated" : "Team created", "success");
+      showToast("Success", isUpdate ? "Team updated" : "Team created", "success");
+      saving.value = false;
       closeModal();
       fetchTeams();
     } else {
-      const errorData = await res.json().catch(() => ({}));
-      showToast("Error", errorData.error || "Failed to save team", "error");
+      formError.value = await getAPIError(res, "Failed to save team");
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
-    showToast("Error", "Network error", "error");
+  } catch {
+    formError.value = "Network error. Please try again.";
+  } finally {
+    saving.value = false;
   }
 };
 
 // confirmDelete deletes the staged team.
 const confirmDelete = async () => {
-  if (!teamToDelete.value) return;
+  if (!teamToDelete.value || deleting.value) return;
+  deleting.value = true;
   try {
-    const res = await apiFetch(`/api/admin/teams/${teamToDelete.value.id}`, {
+    const res = await apiFetch(`/api/admin/teams/${encodeURIComponent(teamToDelete.value.id)}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${props.token}` },
     });
     if (res.ok) {
       showToast("Success", "Team deleted", "success");
-      closeModal();
+      deleting.value = false;
+      closeDeleteModal();
       fetchTeams();
+    } else {
+      showToast("Error", await getAPIError(res, "Failed to delete team"), "error");
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    showToast("Error", "Network error while deleting the team", "error");
+  } finally {
+    deleting.value = false;
   }
 };
 
@@ -458,9 +526,12 @@ onMounted(() => {
   fetchContainers();
 });
 
+onUnmounted(() => {
+  unmounted = true;
+});
+
 defineExpose({ openCreateModal });
 </script>
-
 <style scoped>
 .action-group {
   display: flex;
@@ -561,7 +632,7 @@ defineExpose({ openCreateModal });
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: 5000;
   padding: 1rem;
 }
 
@@ -690,5 +761,63 @@ defineExpose({ openCreateModal });
 .user-name {
   font-weight: 800;
   color: var(--text-main);
+}
+
+.team-error,
+.form-error {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--error);
+  font-size: 0.85rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.team-error {
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--error);
+  border-radius: 12px;
+  background: rgba(var(--error-rgb), 0.08);
+}
+
+.form-error {
+  margin-right: auto;
+}
+
+.clear-hook {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--text-mute);
+  cursor: pointer;
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.modal-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.tag {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .modal-card-header,
+  .modal-card-footer {
+    padding: 1rem;
+  }
+  .modal-card-body {
+    padding: 1rem;
+  }
+  .modal-card-footer {
+    flex-wrap: wrap;
+  }
 }
 </style>

@@ -271,7 +271,7 @@
           <div class="settings-grid">
             
             <!-- Data Retention Policy -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'retention'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'retention'" @click="activeSettingsModal = 'retention'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -287,7 +287,7 @@
             </div>
 
             <!-- SMTP Settings -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'smtp'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'smtp'" @click="activeSettingsModal = 'smtp'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -303,7 +303,7 @@
             </div>
 
             <!-- Webhook Settings -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'webhook'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'webhook'" @click="activeSettingsModal = 'webhook'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -319,7 +319,7 @@
             </div>
 
             <!-- Automated Cloud Backups -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'backup'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'backup'" @click="activeSettingsModal = 'backup'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -336,7 +336,7 @@
             </div>
 
             <!-- Long-Term Storage Archival -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'archival'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'archival'" @click="activeSettingsModal = 'archival'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon warning">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -353,7 +353,7 @@
             </div>
 
             <!-- Google OAuth Settings -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'oauth'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'oauth'" @click="activeSettingsModal = 'oauth'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -368,7 +368,7 @@
             </div>
 
             <!-- Profile -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'profile'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'profile'" @click="activeSettingsModal = 'profile'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -384,7 +384,7 @@
             </div>
 
             <!-- Security -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'security'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'security'" @click="activeSettingsModal = 'security'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -400,7 +400,7 @@
             </div>
 
             <!-- Scans -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'scans'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'scans'" @click="activeSettingsModal = 'scans'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -417,7 +417,7 @@
             </div>
 
             <!-- Appearance -->
-            <div class="settings-card shadow-lg interactive" @click="activeSettingsModal = 'appearance'">
+            <div class="settings-card shadow-lg interactive" role="button" tabindex="0" @keydown.enter.self.prevent="activeSettingsModal = 'appearance'" @click="activeSettingsModal = 'appearance'">
               <div class="settings-card-header card-header borderless">
                 <div class="card-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
@@ -440,13 +440,13 @@
 
     <!-- ── Settings Modals ───────────────────────────────────────────────────────── -->
     <div v-if="activeSettingsModal" class="modal-overlay" @click.self="closeModal">
-      <div class="modal-content animate-slide-up" style="max-width: 500px; width: 90%; max-height: 90vh; overflow-y: auto;">
+      <div ref="settingsModalRef" class="modal-content animate-slide-up" role="dialog" aria-modal="true" :aria-label="modalTitle" style="max-width: 500px; width: 90%; max-height: 90vh; overflow-y: auto;">
         
         <!-- Data Retention -->
         <template v-if="activeSettingsModal === 'retention'">
           <div class="modal-header">
             <h3 class="modal-title">Data Retention Policy</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem;">
             <label style="margin-bottom: 0.5rem; display: block; font-weight: 600; color: var(--text-main);">Metrics Retention (Days)</label>
@@ -474,7 +474,7 @@
         <template v-else-if="activeSettingsModal === 'smtp'">
           <div class="modal-header">
             <h3 class="modal-title">Email Delivery (SMTP)</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem; display: flex; flex-direction: column; gap: 1rem;">
             <div class="input-group">
@@ -507,7 +507,7 @@
         <template v-else-if="activeSettingsModal === 'webhook'">
           <div class="modal-header">
             <h3 class="modal-title">Alert Destinations</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem; display: flex; flex-direction: column; gap: 1rem;">
             <div class="input-group">
@@ -543,7 +543,7 @@
         <template v-else-if="activeSettingsModal === 'backup'">
           <div class="modal-header">
             <h3 class="modal-title">Automated Cloud Backups</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem; display: flex; flex-direction: column; gap: 1rem;">
             <div style="background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 1.25rem; display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
@@ -636,7 +636,7 @@
         <template v-else-if="activeSettingsModal === 'archival'">
           <div class="modal-header">
             <h3 class="modal-title">Long-Term Archival</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem; display: flex; flex-direction: column; gap: 1rem;">
             <div style="background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 1.25rem; display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
@@ -740,7 +740,7 @@
         <template v-else-if="activeSettingsModal === 'oauth'">
           <div class="modal-header">
             <h3 class="modal-title">Single Sign-On (Google OAuth)</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem; display: flex; flex-direction: column; gap: 1rem;">
             <div class="input-group">
@@ -764,7 +764,7 @@
         <template v-else-if="activeSettingsModal === 'profile'">
           <div class="modal-header">
             <h3 class="modal-title">Profile Info</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem; display: flex; flex-direction: column; gap: 1rem;">
             <div class="info-row">
@@ -789,7 +789,7 @@
         <template v-else-if="activeSettingsModal === 'security'">
           <div class="modal-header">
             <h3 class="modal-title">Update Password</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem;">
             <form @submit.prevent="handlePasswordUpdate" class="settings-form" style="display: flex; flex-direction: column; gap: 1rem;">
@@ -805,7 +805,7 @@
                 <label>Confirm password</label>
                 <input type="password" v-model="confirmPassword" placeholder="Confirm new password" class="premium-input" required />
               </div>
-              <p v-if="error" class="error-msg">{{ error }}</p>
+              <p v-if="error" class="error-msg" role="alert">{{ error }}</p>
               
               <div class="modal-footer" style="display: flex; gap: 0.5rem; justify-content: flex-end; padding-top: 1rem; border-top: none;">
                 <button type="button" @click="closeModal" class="modal-btn cancel">Cancel</button>
@@ -821,7 +821,7 @@
         <template v-else-if="activeSettingsModal === 'scans'">
           <div class="modal-header">
             <h3 class="modal-title">Vulnerability Scans</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem;">
             <div class="settings-form" style="display: flex; flex-direction: column; gap: 1rem;">
@@ -860,7 +860,7 @@
         <template v-else-if="activeSettingsModal === 'appearance'">
           <div class="modal-header">
             <h3 class="modal-title">Appearance Settings</h3>
-            <button class="modal-close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
+                        <button class="modal-close" aria-label="Close" @click="closeModal"><AppIcon name="close" :size="20"/></button>
           </div>
           <div class="modal-body" style="padding-top: 1rem;">
             <p class="card-desc" style="margin-bottom: 1rem;">{{ themeDescription }}</p>
@@ -893,8 +893,9 @@
 // OAuth, cloud backup/archival credentials, scan scheduling) and the current
 // admin's own password-change form. Route-guarded to admins only
 // (see router/index.js's requiresAdmin meta).
-import { ref, computed, onMounted } from 'vue';
-import { apiFetch } from '../utils/apiFetch';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { useRouter } from 'vue-router';
+import { apiFetch, getAPIError } from '../utils/apiFetch';
 import AppIcon        from '../components/AppIcon.vue';
 import UserManager from '../components/UserManager.vue';
 import TeamManager from '../components/TeamManager.vue';
@@ -902,23 +903,47 @@ import AuditManager from '../components/AuditManager.vue';
 import AlertsManager  from '../components/AlertsManager.vue';
 import { secureStorage } from '../utils/storage';
 import { sharedState, showToast, applyTheme }   from '../utils/sharedState';
+import { useModalA11y } from '../composables/useModalA11y';
+
+const router = useRouter();
 
 // ── Refs ──────────────────────────────────────────────────────────────────────
 const userManagerRef   = ref(null);
-const auditManagerRef  = ref(null);
 const alertsManagerRef = ref(null);
 const teamManagerRef   = ref(null);
+const settingsModalRef = ref(null);
 const loading          = ref(false);
 const settingsSaving   = ref(false);
 const archivalTesting  = ref(false);
+let disposed = false;
 
 const activeSettingsModal = ref(null);
+
+const modalTitles = {
+  retention: 'Data Retention Policy',
+  smtp: 'Email Delivery (SMTP)',
+  webhook: 'Alert Destinations',
+  backup: 'Automated Cloud Backups',
+  archival: 'Long-Term Archival',
+  oauth: 'Single Sign-On (Google OAuth)',
+  profile: 'Profile Info',
+  security: 'Update Password',
+  scans: 'Vulnerability Scans',
+  appearance: 'Appearance Settings',
+};
+const modalTitle = computed(() => modalTitles[activeSettingsModal.value] || 'Settings');
+
+// Cancelling discards edits: the form is reloaded from the server so a later
+// visit never shows values that were not saved.
 const closeModal = () => {
+  if (settingsSaving.value) return;
+  const hadSettingsEdits = ['retention', 'smtp', 'webhook', 'backup', 'archival', 'oauth', 'scans'].includes(activeSettingsModal.value);
   activeSettingsModal.value = null;
+  error.value = '';
+  if (hadSettingsEdits) fetchSettings();
 };
 const saveSettingsAndClose = async () => {
-  await saveSettings();
-  closeModal();
+  if (await saveSettings()) activeSettingsModal.value = null;
 };
 
 const activeSection   = ref('audit');
@@ -966,100 +991,102 @@ const settings = ref({
 });
 
 const backupTesting = ref(false);
+const settingsLoaded = ref(false);
 const token = secureStorage.getItem('token');
 
 // ── Permission guard ──────────────────────────────────────────────────────────
 const isAdmin = computed(() => sharedState.currentUser?.is_admin === true);
 
-onMounted(async () => {
-  // fetchAlertRulesCount loads the total alert-rule count for the metrics strip.
-  const fetchAlertRulesCount = async () => {
-    try {
-      const currentToken = secureStorage.getItem('token');
-      if (!currentToken) return;
-      const res = await apiFetch('/api/admin/alerts/rules', {
-        headers: { Authorization: `Bearer ${currentToken}` }
-      });
-      if (res.ok) {
-        const rules = await res.json();
-        alertRulesCount.value = rules ? rules.length : 0;
-      } else {
-        alertRulesCount.value = 0;
-      }
-    } catch (e) {
-      console.error('Failed to fetch alert rules count:', e); showToast('Error', 'An error occurred. Check console for details.', 'error');
+// fetchSettings loads the current global settings into the form. Saving is
+// blocked until this has succeeded so defaults can never overwrite real values.
+async function fetchSettings() {
+  try {
+    const res = await apiFetch('/api/admin/settings');
+    if (disposed) return;
+    if (res.ok) {
+      settings.value = { ...settings.value, ...(await res.json()) };
+      settingsLoaded.value = true;
+    } else {
+      showToast('Error', await getAPIError(res, 'Failed to load settings'), 'error');
     }
-  };
+  } catch (e) {
+    if (!disposed) showToast('Error', 'Failed to load settings. The server could not be reached.', 'error');
+  }
+}
+
+// fetchAlertRulesCount loads the total alert-rule count for the metrics strip.
+async function fetchAlertRulesCount() {
+  try {
+    const res = await apiFetch('/api/admin/alerts/rules');
+    if (disposed) return;
+    if (res.ok) {
+      const rules = await res.json();
+      alertRulesCount.value = Array.isArray(rules) ? rules.length : 0;
+    }
+  } catch (e) {
+    // The metric stays "—".
+  }
+}
+
+// fetchAlertsTriggeredCount loads a recent-alert-history count for the metrics strip.
+async function fetchAlertsTriggeredCount() {
+  try {
+    const res = await apiFetch('/api/admin/alerts/history?limit=200');
+    if (disposed) return;
+    if (res.ok) {
+      const history = await res.json();
+      alertsTriggeredCount.value = Array.isArray(history) ? history.length : 0;
+    }
+  } catch (e) {
+    // The metric stays "—".
+  }
+}
+
+onMounted(() => {
   fetchAlertRulesCount();
-
-  // fetchAlertsTriggeredCount loads a recent-alert-history count for the metrics strip.
-  const fetchAlertsTriggeredCount = async () => {
-    try {
-      const currentToken = secureStorage.getItem('token');
-      if (!currentToken) return;
-      const res = await apiFetch('/api/admin/alerts/history?limit=200', {
-        headers: { Authorization: `Bearer ${currentToken}` }
-      });
-      if (res.ok) {
-        const history = await res.json();
-        alertsTriggeredCount.value = history ? history.length : 0;
-      } else {
-        alertsTriggeredCount.value = 0;
-      }
-    } catch (e) {
-      console.error('Failed to fetch alerts triggered count:', e); showToast('Error', 'An error occurred. Check console for details.', 'error');
-    }
-  };
   fetchAlertsTriggeredCount();
-
-  // fetchSettings loads the current global settings into the form.
-  const fetchSettings = async () => {
-    try {
-      const token = secureStorage.getItem('token');
-      if (!token) return;
-      const res = await apiFetch('/api/admin/settings', {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        settings.value = data;
-      } else {
-        console.error('Failed to fetch settings'); showToast('Error', 'An error occurred. Check console for details.', 'error');
-      }
-    } catch (e) {
-      console.error('Failed to fetch settings:', e); showToast('Error', 'An error occurred. Check console for details.', 'error');
-    }
-  };
   fetchSettings();
 });
+
+onUnmounted(() => {
+  disposed = true;
+});
+
+useModalA11y(() => !!activeSettingsModal.value, settingsModalRef, closeModal);
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
 const handleStaffCountUpdate = (count) => { staffUsersCount.value = count; };
 
 // saveSettings PUTs the whole settings form back to the backend; any
 // untouched masked secret field ("********") is preserved server-side rather
-// than overwritten (see docs/SECURITY.md).
+// than overwritten (see docs/SECURITY.md). Resolves true when saved.
 const saveSettings = async () => {
-  if (settingsSaving.value) return;
+  if (settingsSaving.value) return false;
+  if (!settingsLoaded.value) {
+    showToast('Error', 'Settings have not loaded yet; reload the page and try again.', 'error');
+    return false;
+  }
   settingsSaving.value = true;
   try {
-    const token = secureStorage.getItem('token');
+    const payload = {
+      ...settings.value,
+      smtp_port: Number(settings.value.smtp_port) || 0,
+      metrics_retention_days: Number(settings.value.metrics_retention_days) || 30,
+    };
     const res = await apiFetch('/api/admin/settings', {
       method: 'PUT',
-      headers: { 
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(settings.value)
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
     });
     if (res.ok) {
       showToast('Settings saved', 'Configuration updated successfully', 'success');
-    } else {
-      showToast('Error', 'Failed to update settings', 'error');
+      return true;
     }
+    showToast('Error', await getAPIError(res, 'Failed to update settings'), 'error');
+    return false;
   } catch (e) {
-    console.error(e); showToast('Error', 'An error occurred. Check console for details.', 'error');
-    showToast('Error', 'Failed to update settings', 'error');
+    showToast('Error', 'Failed to update settings. The server could not be reached.', 'error');
+    return false;
   } finally {
     settingsSaving.value = false;
   }
@@ -1071,20 +1098,15 @@ const testBackup = async () => {
   if (backupTesting.value) return;
   
   // Save settings first before testing
-  await saveSettings();
+  if (!(await saveSettings())) return;
   
   backupTesting.value = true;
   try {
-    const token = secureStorage.getItem('token');
-    const res = await apiFetch('/api/admin/settings/backup/test', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}` }
-    });
+    const res = await apiFetch('/api/admin/settings/backup/test', { method: 'POST' });
     if (res.ok) {
       showToast('Success', 'Backup uploaded successfully!', 'success');
     } else {
-      const data = await res.json();
-      showToast('Error', data.error || 'Failed to upload backup', 'error');
+      showToast('Error', await getAPIError(res, 'Failed to upload backup'), 'error');
     }
   } catch (e) {
     showToast('Error', 'Failed to trigger backup', 'error');
@@ -1123,6 +1145,10 @@ const handlePasswordUpdate = async () => {
     error.value = "Password must be at least 8 characters";
     return;
   }
+  if (newPassword.value.length > 72) {
+    error.value = "Password must not exceed 72 characters";
+    return;
+  }
   if (!currentPassword.value) {
     error.value = "Current password is required";
     return;
@@ -1132,25 +1158,29 @@ const handlePasswordUpdate = async () => {
   error.value = "";
 
   try {
-    const tokenStr = secureStorage.getItem("token");
     const formData = new FormData();
     formData.append("password", newPassword.value);
     formData.append("current_password", currentPassword.value);
 
     const res = await apiFetch("/api/user/change-password", {
       method: "POST",
-      headers: { Authorization: `Bearer ${tokenStr}` },
       body: formData,
     });
 
     if (res.ok) {
-      showToast("Success", "Password updated successfully", "success");
       newPassword.value = "";
       confirmPassword.value = "";
       currentPassword.value = "";
+      // The server signs out every session when the password changes.
+      showToast("Password updated", "Sign in again with your new password.", "success");
+      secureStorage.removeItem("token");
+      secureStorage.removeItem("refresh_token");
+      secureStorage.removeItem("user");
+      sharedState.currentUser = null;
+      activeSettingsModal.value = null;
+      router.replace("/login");
     } else {
-      const data = await res.json();
-      error.value = data.error || "Failed to update password";
+      error.value = await getAPIError(res, "Failed to update password");
     }
   } catch (err) {
     error.value = "System connection failed";
@@ -1158,24 +1188,21 @@ const handlePasswordUpdate = async () => {
     loading.value = false;
   }
 };
-// testArchival triggers an immediate on-demand archival pass to validate the
-// configured cloud credentials.
+// testArchival saves the form, then triggers an immediate on-demand archival
+// pass to validate the configured cloud credentials.
 const testArchival = async () => {
+  if (archivalTesting.value) return;
+  if (!(await saveSettings())) return;
   archivalTesting.value = true;
   try {
-    const token = secureStorage.getItem("token");
-    const res = await apiFetch("/api/admin/settings/archival/test", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` }
-    });
+    const res = await apiFetch("/api/admin/settings/archival/test", { method: "POST" });
     if (res.ok) {
-      alert("Archival configuration is valid! Successfully triggered an archival job.");
+      showToast("Success", "Archival configuration is valid; an archival job was triggered.", "success");
     } else {
-      const err = await res.json();
-      alert(`Archival test failed: ${err.error}`);
+      showToast("Archival test failed", await getAPIError(res, "Archival test failed"), "error");
     }
   } catch (err) {
-    alert(`Archival test failed: ${err.message}`);
+    showToast("Archival test failed", "The server could not be reached.", "error");
   } finally {
     archivalTesting.value = false;
   }

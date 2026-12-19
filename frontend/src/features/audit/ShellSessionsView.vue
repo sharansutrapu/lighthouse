@@ -42,24 +42,27 @@
           class="filter-input"
           placeholder="Filter by username..."
           aria-label="Filter by username"
-          @keyup.enter="fetchSessions"
+          @change="fetchSessions"
         />
       </div>
 
-      <div v-if="errorMsg" class="error-box">{{ errorMsg }}</div>
+      <div v-if="errorMsg" class="error-box" role="alert">
+        {{ errorMsg }}
+        <button type="button" class="btn-secondary-sm" :disabled="loading" @click="fetchSessions">Try again</button>
+      </div>
 
       <div class="table-wrap">
         <table class="premium-table">
           <thead>
             <tr>
-              <th>Started</th>
-              <th>User</th>
-              <th>Container</th>
-              <th>Node</th>
-              <th>Shell</th>
-              <th>Duration / Output</th>
-              <th>Status</th>
-              <th>Actions</th>
+              <th scope="col">Started</th>
+              <th scope="col">User</th>
+              <th scope="col">Container</th>
+              <th scope="col">Node</th>
+              <th scope="col">Shell</th>
+              <th scope="col">Duration / Output</th>
+              <th scope="col">Status</th>
+              <th scope="col">Actions</th>
             </tr>
           </thead>
           <tbody v-if="sessions.length > 0">
@@ -84,15 +87,23 @@
               </td>
               <td>
                 <div class="row-actions">
-                  <button
-                    v-if="s.status === 'active'"
-                    type="button"
-                    class="btn-danger-sm"
-                    :disabled="terminatingId === s.id"
-                    @click="terminateSession(s)"
-                  >
-                    {{ terminatingId === s.id ? 'Stopping...' : 'Terminate' }}
-                  </button>
+                  <template v-if="s.status === 'active'">
+                    <button
+                      v-if="confirmId !== s.id"
+                      type="button"
+                      class="btn-danger-sm"
+                      :aria-label="`Terminate shell session ${s.id.slice(0, 12)}`"
+                      @click="confirmId = s.id"
+                    >
+                      Terminate
+                    </button>
+                    <template v-else>
+                      <button type="button" class="btn-danger-sm" :disabled="terminatingId === s.id" @click="terminateSession(s)">
+                        {{ terminatingId === s.id ? 'Stopping...' : 'Confirm' }}
+                      </button>
+                      <button type="button" class="btn-secondary-sm" :disabled="terminatingId === s.id" @click="confirmId = ''">Cancel</button>
+                    </template>
+                  </template>
                   <button
                     v-if="(s.recording_size || 0) > 0 || s.status !== 'active'"
                     type="button"
@@ -108,7 +119,7 @@
           <tbody v-else>
             <tr>
               <td colspan="8" class="empty-cell">
-                {{ loading ? 'Loading shell sessions...' : 'No shell sessions recorded yet.' }}
+                {{ loading ? 'Loading shell sessions...' : errorMsg ? 'Shell sessions could not be loaded.' : hasFilter ? 'No shell session matches these filters.' : 'No shell sessions recorded yet.' }}
               </td>
             </tr>
           </tbody>
@@ -118,8 +129,8 @@
 
     <!-- ASCIICAST REPLAY MODAL -->
     <Teleport to="body">
-      <div v-if="replaySession" class="replay-overlay">
-        <div class="replay-modal glass shadow-2xl" role="dialog" aria-modal="true" aria-label="Shell Session Replay">
+      <div v-if="replaySession" class="replay-overlay" @mousedown.self="closeReplay">
+        <div ref="replayDialog" class="replay-modal glass shadow-2xl" role="dialog" aria-modal="true" aria-label="Shell Session Replay" tabindex="-1">
           <div class="replay-header">
             <div>
               <h3>Replay: {{ replaySession.container_name }} ({{ replaySession.username }})</h3>
@@ -131,8 +142,8 @@
             <button type="button" class="close-btn" @click="closeReplay" aria-label="Close replay">×</button>
           </div>
 
-          <div v-if="replayError" class="error-box">{{ replayError }}</div>
-          <div v-else-if="loadingCast" class="loading-cast">Loading asciicast recording...</div>
+          <div v-if="replayError" class="error-box" role="alert">{{ replayError }}</div>
+          <div v-else-if="loadingCast" class="loading-cast" role="status">Loading asciicast recording...</div>
 
           <div ref="playerHost" class="player-host" />
 
@@ -175,13 +186,14 @@
 </template>
 
 <script setup>
-import { ref, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { api } from '../_shared/api.js';
 import { formatDuration } from '../_shared/format.js';
 import { apiFetch, getAPIError } from '../../utils/apiFetch.js';
 import { showToast } from '../../utils/sharedState.js';
+import { useDialogKeys } from '../alerting/dialogFocus.js';
 import { parseAsciicast, computeReplayFrameIndex, formatReplayTime } from './auditHelpers.js';
 
 const sessions = ref([]);
@@ -191,9 +203,12 @@ const statusFilter = ref('all');
 const userFilter = ref('');
 const recordInputEnabled = ref(false);
 const terminatingId = ref('');
+const confirmId = ref('');
+const hasFilter = computed(() => statusFilter.value !== 'all' || userFilter.value.trim() !== '');
 
 // Replay state
 const replaySession = ref(null);
+const replayDialog = ref(null);
 const loadingCast = ref(false);
 const replayError = ref('');
 const parsedCast = ref({ header: { width: 80, height: 24 }, events: [], duration: 0 });
@@ -206,10 +221,12 @@ let term = null;
 let rafId = null;
 let lastTickMs = 0;
 let appliedIndex = 0;
+let listSeq = 0;
+let replaySeq = 0;
 
 function formatDate(ts) {
-  if (!ts) return '—';
-  return new Date(ts).toLocaleString();
+  const date = ts ? new Date(ts) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : '—';
 }
 
 function formatBytes(n) {
@@ -220,12 +237,14 @@ function formatBytes(n) {
 }
 
 async function fetchSessions() {
+  const mine = ++listSeq;
   loading.value = true;
   errorMsg.value = '';
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ limit: '200' });
   if (statusFilter.value !== 'all') params.set('status', statusFilter.value);
   if (userFilter.value.trim()) params.set('user', userFilter.value.trim());
   const { ok, data, error } = await api(`/api/admin/shell-sessions?${params.toString()}`);
+  if (mine !== listSeq) return;
   loading.value = false;
   if (!ok) {
     errorMsg.value = error;
@@ -236,18 +255,22 @@ async function fetchSessions() {
 }
 
 function setStatus(st) {
+  if (statusFilter.value === st) return;
   statusFilter.value = st;
   fetchSessions();
 }
 
 async function terminateSession(session) {
+  if (terminatingId.value) return;
   terminatingId.value = session.id;
   const { ok, error } = await api(`/api/admin/shell-sessions/${encodeURIComponent(session.id)}/terminate`, {
     method: 'POST',
   });
   terminatingId.value = '';
+  confirmId.value = '';
   if (!ok) {
     showToast('Error', error, 'error');
+    fetchSessions();
     return;
   }
   showToast('Terminated', `Shell session ${session.id.slice(0, 12)} terminated.`, 'success');
@@ -338,6 +361,7 @@ function restartReplay() {
 
 async function openReplay(session) {
   disposePlayer();
+  const mine = ++replaySeq;
   replaySession.value = session;
   loadingCast.value = true;
   replayError.value = '';
@@ -345,16 +369,18 @@ async function openReplay(session) {
 
   try {
     const res = await apiFetch(`/api/admin/shell-sessions/${encodeURIComponent(session.id)}/cast`);
+    if (mine !== replaySeq) return;
     if (!res.ok) {
       replayError.value = await getAPIError(res, 'Failed to load shell recording.');
       loadingCast.value = false;
       return;
     }
     const text = await res.text();
+    if (mine !== replaySeq) return;
     parsedCast.value = parseAsciicast(text);
     loadingCast.value = false;
     await nextTick();
-    if (playerHost.value) {
+    if (mine === replaySeq && playerHost.value) {
       term = new Terminal({
         cols: parsedCast.value.header.width || 80,
         rows: parsedCast.value.header.height || 24,
@@ -371,6 +397,7 @@ async function openReplay(session) {
       startPlayback();
     }
   } catch (err) {
+    if (mine !== replaySeq) return;
     console.error(err);
     replayError.value = 'Failed to load shell recording.';
     loadingCast.value = false;
@@ -378,12 +405,19 @@ async function openReplay(session) {
 }
 
 function closeReplay() {
+  replaySeq += 1;
   disposePlayer();
   replaySession.value = null;
 }
 
+useDialogKeys(computed(() => !!replaySession.value), replayDialog, closeReplay);
+
 onMounted(fetchSessions);
-onUnmounted(disposePlayer);
+onUnmounted(() => {
+  listSeq += 1;
+  replaySeq += 1;
+  disposePlayer();
+});
 </script>
 
 <style scoped>
@@ -409,6 +443,7 @@ onUnmounted(disposePlayer);
 
 .filter-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.4rem;
 }
 
@@ -494,6 +529,7 @@ onUnmounted(disposePlayer);
 
 .row-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.4rem;
 }
 
@@ -526,6 +562,11 @@ onUnmounted(disposePlayer);
 }
 
 .error-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   margin-bottom: 1rem;
   padding: 0.75rem 1rem;
   border-radius: 10px;
@@ -549,6 +590,8 @@ onUnmounted(disposePlayer);
 .replay-modal {
   width: 100%;
   max-width: 960px;
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 18px;
@@ -594,6 +637,7 @@ onUnmounted(disposePlayer);
 .player-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.75rem;
   padding: 0.85rem 1.25rem;
   border-top: 1px solid var(--border);
@@ -609,8 +653,16 @@ onUnmounted(disposePlayer);
   cursor: pointer;
 }
 
+.btn-control:disabled,
+.btn-danger-sm:disabled,
+.btn-secondary-sm:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .scrubber {
   flex: 1;
+  min-width: 140px;
 }
 
 .time-readout {

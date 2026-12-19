@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"lighthouse/db"
@@ -29,22 +28,23 @@ func runResetPasswordCLI(args []string) error {
 		return fmt.Errorf("password must be at least %d characters", minPasswordLength)
 	}
 
-	dbPath := os.Getenv("DB_PATH")
-	if dbPath == "" {
-		dbPath = "lighthouse.db"
+	if len(password) > maxPasswordLength {
+		return fmt.Errorf("password must not exceed %d bytes", maxPasswordLength)
 	}
-	if dbPath == ":memory:" {
+	if cliDatabasePath() == ":memory:" {
 		return fmt.Errorf("cannot reset password on an in-memory database")
-	}
-
-	if err := db.InitDB(dbPath); err != nil {
-		return fmt.Errorf("open database: %w", err)
 	}
 
 	h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
+
+	_, closeDB, err := openCLIDatabase()
+	if err != nil {
+		return err
+	}
+	defer closeDB()
 
 	res, err := db.DB.Exec(
 		`UPDATE users SET password = ?, password_changed = 0, password_version = COALESCE(password_version, 1) + 1 WHERE username = ?`,

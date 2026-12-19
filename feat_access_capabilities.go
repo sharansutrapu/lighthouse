@@ -97,7 +97,7 @@ func (f *explainFacts) viewChain() []accessReason {
 }
 
 func (f *explainFacts) logsChain() []accessReason {
-	reasons := append(f.head(), f.excludedReason(false), f.platformReason(platformReadable), f.patternReason())
+	reasons := append(f.head(), f.excludedReason(false), f.platformReason(platformHidden), f.patternReason())
 	return f.withNodeSupport(reasons, "logs")
 }
 
@@ -147,7 +147,7 @@ func (f *explainFacts) scanChain() []accessReason {
 	reasons := append(f.head(),
 		f.flagReason("can_run_scans", true),
 		f.excludedReason(false),
-		f.platformReason(platformReadable),
+		f.platformReason(platformHidden),
 		f.patternReason(),
 	)
 	return f.withNodeSupport(reasons, "scan")
@@ -220,6 +220,7 @@ type platformRule int
 const (
 	platformReadable   platformRule = iota // reading is governed by patterns; the platform container is not special
 	platformAdminsOnly                     // only administrators may operate it
+	platformHidden                         // hidden from non-administrators for logs and scans, though patterns still show its details
 	platformProtected                      // nobody may stop or remove it
 )
 
@@ -324,8 +325,12 @@ func (f *explainFacts) platformReason(rule platformRule) accessReason {
 		return accessReason{Code: "platform_container", Status: reasonPass, Message: "This is the LightHouse platform container; administrators may operate it."}
 	case rule == platformAdminsOnly:
 		return accessReason{Code: "platform_container", Status: reasonFail, Message: "This is the LightHouse platform container: only administrators may operate it."}
+	case rule == platformHidden && f.user.IsAdmin:
+		return accessReason{Code: "platform_container", Status: reasonPass, Message: "This is the LightHouse platform container; administrators may use it."}
+	case rule == platformHidden:
+		return accessReason{Code: "platform_container", Status: reasonFail, Message: "This is the LightHouse platform container: it is hidden from non-administrators."}
 	default:
-		return accessReason{Code: "platform_container", Status: reasonInfo, Message: "This is the LightHouse platform container; reading it is governed by the visibility patterns."}
+		return accessReason{Code: "platform_container", Status: reasonInfo, Message: "This is the LightHouse platform container; reading its details is governed by the visibility patterns."}
 	}
 }
 

@@ -16,9 +16,9 @@
       <div class="login-form">
         <form v-if="mfaToken" @submit.prevent="verifyMfa" style="display: flex; flex-direction: column; gap: 1.25rem;">
           <div class="input-group">
-            <label>{{ useRecovery ? "Recovery code" : "Authentication code" }}</label>
+            <label for="login-mfa-code">{{ useRecovery ? "Recovery code" : "Authentication code" }}</label>
             <div class="premium-input-wrapper">
-              <input v-model="mfaCode" type="text" :placeholder="useRecovery ? 'Recovery code' : '123456'" autocomplete="one-time-code" required />
+              <input id="login-mfa-code" v-model="mfaCode" type="text" :placeholder="useRecovery ? 'Recovery code' : '123456'" :inputmode="useRecovery ? 'text' : 'numeric'" autocomplete="one-time-code" autofocus required />
             </div>
           </div>
           <button type="submit" :disabled="loading" class="premium-btn primary full-width login-btn">
@@ -33,23 +33,23 @@
         </form>
         <form v-else-if="localLogin" @submit.prevent="login" style="display: flex; flex-direction: column; gap: 1.25rem;">
           <div class="input-group">
-            <label>Username</label>
+            <label for="login-username">Username</label>
             <div class="premium-input-wrapper">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
                 <circle cx="12" cy="7" r="4"></circle>
               </svg>
-              <input v-model="username" type="text" placeholder="Enter username" required />
+              <input id="login-username" v-model="username" type="text" placeholder="Enter username" autocomplete="username" autofocus required />
             </div>
           </div>
           <div class="input-group">
-            <label>Password</label>
+            <label for="login-password">Password</label>
             <div class="premium-input-wrapper">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
                 <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
               </svg>
-              <input v-model="password" type="password" placeholder="••••••••" required />
+              <input id="login-password" v-model="password" type="password" placeholder="••••••••" autocomplete="current-password" required />
             </div>
           </div>
           <button type="submit" :disabled="loading" class="premium-btn primary full-width login-btn">
@@ -70,7 +70,7 @@
           Sign in with {{ oidc.name || "single sign-on" }}
         </a>
 
-        <button v-if="!mfaToken" @click="handleGoogleLogin" :disabled="loading" class="premium-btn primary full-width login-btn" style="background: white; color: black; margin-top: 0;">
+        <button v-if="!mfaToken" type="button" @click="handleGoogleLogin" :disabled="loading" class="premium-btn primary full-width login-btn" style="background: white; color: black; margin-top: 0;">
           <svg viewBox="0 0 24 24" width="18" height="18" xmlns="http://www.w3.org/2000/svg" style="margin-right: 8px;">
             <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
             <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
@@ -81,7 +81,7 @@
         </button>
 
         <Transition name="fade">
-          <p v-if="error" class="error-msg">{{ error }}</p>
+          <p v-if="error" class="error-msg" role="alert">{{ error }}</p>
         </Transition>
       </div>
     </div>
@@ -93,18 +93,15 @@
 // Both paths, and a pending invite token carried in the URL, ultimately land
 // the user on /dashboard with a fresh JWT stored via secureStorage.
 import { ref, computed, onMounted } from "vue";
-import { showToast } from "../utils/sharedState";
 import { useRouter } from "vue-router";
 import { secureStorage } from "../utils/storage";
 import { apiFetch } from "../utils/apiFetch";
 import { storeSessionTokens } from "../utils/authRefresh";
 import { sharedState } from "../utils/sharedState";
-import pkg from "../../package.json";
-
-const appVersion = pkg.version;
+import { safeRedirectTarget } from "../utils/redirect";
 
 const router = useRouter();
-const route = useRouter().currentRoute;
+const route = router.currentRoute;
 
 const loading = ref(false);
 const error = ref("");
@@ -128,22 +125,20 @@ const oidcHref = computed(() => {
 // (or the account page when the account must enrol in two-factor authentication).
 const finishLogin = async (data) => {
   storeSessionTokens(data);
-  sharedState.token = data.access_token;
 
-  const userRes = await apiFetch("/api/user/me", {
-    headers: { Authorization: `Bearer ${data.access_token}` }
-  });
+  const userRes = await apiFetch("/api/user/me");
   if (userRes.ok) {
     const userData = await userRes.json();
     sharedState.currentUser = userData;
     secureStorage.setItem("user", JSON.stringify(userData));
-    router.push(data.mfa_enrolment_required ? { path: "/account", query: { enrol: "mfa" } } : "/dashboard");
+    router.push(data.mfa_enrolment_required
+      ? { path: "/account", query: { enrol: "mfa" } }
+      : safeRedirectTarget(route.value.query.redirect));
   } else {
     const errData = await userRes.json().catch(() => ({}));
     secureStorage.removeItem("token");
     secureStorage.removeItem("refresh_token");
     secureStorage.removeItem("user");
-    sharedState.token = null;
     sharedState.currentUser = null;
     error.value = errData.error || "Could not load account profile.";
   }
@@ -226,24 +221,39 @@ const login = async () => {
     }
   } catch (err) {
     error.value = "A network error occurred.";
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    console.error(err);
   } finally {
     loading.value = false;
   }
 };
 
 // handleGoogleLogin redirects the browser into the backend's Google OAuth
-// flow, carrying along any pending invite_token.
-const handleGoogleLogin = () => {
+// flow, carrying along any pending invite_token. The backend answers with a
+// plain-text 500 when Google is not configured, so the start URL is probed
+// first and the user stays on this page with a readable message instead.
+const handleGoogleLogin = async () => {
+  if (loading.value) return;
   loading.value = true;
   error.value = "";
-  
+
   const inviteToken = route.value.query.invite_token;
   let url = "/auth/google";
   if (inviteToken) {
     url += "?invite_token=" + encodeURIComponent(inviteToken);
   }
-  
+
+  try {
+    const probe = await fetch(url, { redirect: "manual" });
+    if (probe.type !== "opaqueredirect" && !probe.ok) {
+      error.value = "Google sign-in is not available. Ask your administrator to configure it.";
+      loading.value = false;
+      return;
+    }
+  } catch {
+    error.value = "A network error occurred.";
+    loading.value = false;
+    return;
+  }
   window.location.href = url;
 };
 
@@ -279,6 +289,7 @@ onMounted(async () => {
   align-items: center;
   justify-content: center;
   padding: 2rem;
+  overflow-y: auto;
 }
 
 .login-overlay::before {
@@ -299,6 +310,7 @@ onMounted(async () => {
   z-index: 1;
   width: 100%;
   max-width: 440px;
+  margin: auto;
   padding: 2.75rem 2.5rem;
   border-radius: var(--radius-2xl);
   border: 1px solid var(--border);

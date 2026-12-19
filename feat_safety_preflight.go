@@ -1088,7 +1088,7 @@ func (r *preflightRun) reportPlan(plan *RecreatePlan) {
 
 // ─── container create preflight ──────────────────────────────────────────────
 
-var validRestartPolicies = map[string]bool{"": true, "no": true, "always": true, "unless-stopped": true, "on-failure": true}
+var preflightRestartPolicies = map[string]bool{"": true, "no": true, "always": true, "unless-stopped": true, "on-failure": true}
 
 func runContainerPreflight(ctx context.Context, cli *client.Client, viewer preflightViewer, req ContainerCreateRequest) []Finding {
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
@@ -1099,7 +1099,7 @@ func runContainerPreflight(ctx context.Context, cli *client.Client, viewer prefl
 	if req.Image == "" {
 		r.add(SeverityBlock, "image_required", "An image is required.")
 	}
-	if !validRestartPolicies[req.RestartPolicy] {
+	if !preflightRestartPolicies[req.RestartPolicy] {
 		r.add(SeverityBlock, "invalid_restart_policy", fmt.Sprintf("Restart policy %q is not one of no, always, unless-stopped, on-failure.", displayRef(req.RestartPolicy)))
 	}
 	if req.MemoryMB > 0 && req.MemoryMB < 6 {

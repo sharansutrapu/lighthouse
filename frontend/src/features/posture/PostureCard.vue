@@ -107,15 +107,17 @@ const linkAttrs = (url) => {
 
 let timer = null;
 let alive = true;
+let loadSeq = 0;
 
 const load = async () => {
   if (remote.value || !name.value) {
     loading.value = false;
     return;
   }
+  const seq = ++loadSeq;
   loading.value = !ready.value;
   const res = await api(`/api/posture/findings?category=container&status=open&limit=50&subject=${encodeURIComponent(name.value)}`);
-  if (!alive) return;
+  if (!alive || seq !== loadSeq) return;
   if (res.ok) {
     findings.value = res.data.findings || [];
     error.value = '';

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +18,26 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm/schema"
 	"lighthouse/db"
 )
+
+// The recording column must not pin a SQLite-only type: "blob" does not exist
+// on PostgreSQL and crashed the migration there.
+func TestShellRecordingDataColumnIsPortable(t *testing.T) {
+	setupAuditTestDB(t)
+	require.True(t, db.GormDB.Migrator().HasTable(&ShellRecording{}))
+	want := []byte{0x00, 0x01, 0xfe, 0xff}
+	require.NoError(t, db.GormDB.Create(&ShellRecording{SessionID: "bin", Encoding: "gzip", Data: want}).Error)
+	var got ShellRecording
+	require.NoError(t, db.GormDB.First(&got, "session_id = ?", "bin").Error)
+	assert.Equal(t, want, got.Data)
+
+	parsed, err := schema.Parse(&ShellRecording{}, &sync.Map{}, schema.NamingStrategy{})
+	require.NoError(t, err)
+	assert.Equal(t, "bytea", postgres.Dialector{}.DataTypeOf(parsed.LookUpField("Data")))
+}
 
 func TestAuditShellRecording_AsciicastInputCapAndUTF8(t *testing.T) {
 	t.Run("input is off by default and recorded only when enabled", func(t *testing.T) {
@@ -243,6 +262,24 @@ func TestAuditShell_ResizeControlFrameAndTerminateFakeWS(t *testing.T) {
 	var rem int64
 	db.GormDB.Model(&ShellSession{}).Where("id = ?", "old-ended").Count(&rem)
 	assert.Equal(t, int64(0), rem)
+
+	// An old "active" row that no live shell owns (left by a restart) is pruned;
+	// one backed by a live shell is not.
+	for _, id := range []string{"old-orphan", "old-live"} {
+		require.NoError(t, db.GormDB.Create(&ShellSession{
+			ID: id, UserID: staff.ID, Username: staff.Username, ContainerName: "web-1", NodeID: "local",
+			StartedAt: time.Now().UTC().AddDate(0, 0, -45), Status: shellStatusActive,
+		}).Error)
+	}
+	registerActiveShellSession(&activeShellHandle{id: "old-live"})
+	t.Cleanup(func() { unregisterActiveShellSession("old-live") })
+	pruned, err = pruneShellSessionsBefore(time.Now().UTC().AddDate(0, 0, -30))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), pruned)
+	db.GormDB.Model(&ShellSession{}).Where("id = ?", "old-orphan").Count(&rem)
+	assert.Equal(t, int64(0), rem)
+	db.GormDB.Model(&ShellSession{}).Where("id = ?", "old-live").Count(&rem)
+	assert.Equal(t, int64(1), rem)
 }
 
 func TestAuditAccessReview_MatrixDiffAndExport(t *testing.T) {

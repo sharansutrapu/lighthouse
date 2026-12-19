@@ -382,4 +382,7 @@ test('window state, effects and scope in words', () => {
   assert.equal(windowScopeText({ scope_kind: 'all' }), 'Everything');
   assert.equal(windowScopeText({ scope_kind: 'container_pattern', pattern: '^db$' }), 'Containers matching ^db$');
   assert.equal(windowScopeText({ scope_kind: 'label_env', pattern: 'prod' }), 'Environment prod');
+  // A window about containers the viewer cannot see comes without its pattern.
+  assert.equal(windowScopeText({ scope_kind: 'container_pattern', pattern: '' }), 'Some of your containers');
+  assert.equal(windowScopeText({ scope_kind: 'label_env' }), 'Some of your containers');
 });

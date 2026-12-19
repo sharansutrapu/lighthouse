@@ -44,6 +44,9 @@ func mcpListCrashReportsHandler() server.ToolHandlerFunc {
 			return mcp.NewToolResultError("Invalid container name"), nil
 		}
 		limit := min(getMCPIntParam(request, "limit", crashMCPDefaultLimit), crashMCPMaxLimit)
+		if limit < 1 {
+			limit = crashMCPDefaultLimit
+		}
 
 		rows, hasMore, err := listCrashReports(newCrashViewer(caller, false), crashListQuery{Container: container, Limit: limit})
 		if err != nil {

@@ -1,6 +1,14 @@
 <template>
-  <div v-if="modelValue" class="modal-overlay" @click.self="close">
-    <div class="modal-content large" :class="sharedState.theme">
+  <div v-if="modelValue" class="modal-overlay" role="presentation" @click.self="close" @keydown="handleKeydown">
+    <div
+      ref="dialogRef"
+      class="modal-content large"
+      :class="sharedState.theme"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="mcp-config-title"
+      tabindex="-1"
+    >
       <div class="modal-header">
         <div class="modal-title-group">
           <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -9,9 +17,9 @@
             <path d="M15 8V2"></path>
             <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"></path>
           </svg>
-          <h2>MCP Client Configuration</h2>
+          <h2 id="mcp-config-title">MCP Client Configuration</h2>
         </div>
-        <button class="close-btn" aria-label="Close" @click="close">&times;</button>
+        <button type="button" class="close-btn" aria-label="Close" @click="close">&times;</button>
       </div>
 
       <div class="modal-body">
@@ -23,7 +31,7 @@
           <h3>SSE Endpoint</h3>
           <div class="endpoint-display">
             <code>{{ sseEndpoint }}</code>
-            <button class="copy-btn" @click="copyText(sseEndpoint, 'Endpoint URL copied to clipboard!')" title="Copy Endpoint">
+            <button type="button" class="copy-btn" aria-label="Copy endpoint URL" @click="copyText(sseEndpoint, 'Endpoint URL copied to clipboard!')" title="Copy Endpoint">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -39,7 +47,7 @@
           </p>
           <div class="code-block-wrapper">
             <pre><code>{{ mcpConfigSnippet }}</code></pre>
-            <button class="copy-btn snippet-copy" @click="copyText(mcpConfigSnippet, 'MCP configuration copied to clipboard!')" title="Copy Config">
+            <button type="button" class="copy-btn snippet-copy" aria-label="Copy MCP configuration" @click="copyText(mcpConfigSnippet, 'MCP configuration copied to clipboard!')" title="Copy Config">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -67,12 +75,12 @@
 <script setup>
 // Modal showing the ready-to-paste MCP client configuration snippet and SSE
 // endpoint. Personal access token creation and revocation live on /account.
-import { computed } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { sharedState, showToast } from '../utils/sharedState';
 import { buildMcpConfig } from '../features/identity/helpers';
 
-defineProps({
+const props = defineProps({
   modelValue: Boolean
 });
 
@@ -83,9 +91,43 @@ const origin = computed(() => (typeof window !== 'undefined' ? window.location.o
 const sseEndpoint = computed(() => `${origin.value}/api/mcp/sse`);
 const mcpConfigSnippet = computed(() => buildMcpConfig(origin.value));
 
+const dialogRef = ref(null);
+let previousActiveElement = null;
+
 const close = () => {
   emit('update:modelValue', false);
 };
+
+const handleKeydown = (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    close();
+    return;
+  }
+  if (e.key !== 'Tab' || !dialogRef.value) return;
+  const focusables = Array.from(dialogRef.value.querySelectorAll('button:not([disabled])'));
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+};
+
+watch(() => props.modelValue, async (open) => {
+  if (open) {
+    previousActiveElement = document.activeElement;
+    await nextTick();
+    dialogRef.value?.querySelector('.close-btn')?.focus();
+  } else if (previousActiveElement && typeof previousActiveElement.focus === 'function') {
+    previousActiveElement.focus();
+    previousActiveElement = null;
+  }
+});
 
 const goToAccount = () => {
   close();
@@ -111,7 +153,7 @@ const copyText = async (text, successMessage) => {
   display: flex;
   justify-content: center;
   align-items: center;
-  z-index: 9999;
+  z-index: 5000;
 }
 
 .modal-content.large {

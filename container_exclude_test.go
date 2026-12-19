@@ -133,9 +133,12 @@ func TestInspectContainerExcluded(t *testing.T) {
 		t.Error("admin should not exclude")
 	}
 
-	// Non-admin lighthouse self
-	if inspectContainerExcluded(false, "lighthouse", "nginx") {
-		t.Error("non-admin should NOT exclude lighthouse self from inspect according to current logic")
+	// Non-admins never reach the platform container; admins still can.
+	if !inspectContainerExcluded(false, "lighthouse", "nginx") {
+		t.Error("non-admin should be blocked from the LightHouse platform container")
+	}
+	if inspectContainerExcluded(true, "lighthouse", "nginx") {
+		t.Error("admin should still reach the LightHouse platform container")
 	}
 
 	// Non-admin excluded list

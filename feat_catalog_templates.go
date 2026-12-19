@@ -80,6 +80,22 @@ func sanitizeTemplateParamValue(val string) error {
 	return nil
 }
 
+// validateTemplateParamType checks a value against its declared parameter
+// type; string and secret values are free text.
+func validateTemplateParamType(kind, val string) error {
+	switch kind {
+	case "port":
+		if n, err := strconv.Atoi(val); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("must be a port number between 1 and 65535")
+		}
+	case "number":
+		if n, err := strconv.Atoi(val); err != nil || n < 0 {
+			return fmt.Errorf("must be a non-negative whole number")
+		}
+	}
+	return nil
+}
+
 // renderCatalogTemplate strictly substitutes {{param}}, {{secret N}}, and {{port base}}
 // without any arbitrary code/loop evaluation, then validates the resulting YAML.
 func renderCatalogTemplate(tpl string, paramsDef []TemplateParam, provided map[string]string) (string, map[string]string, error) {
@@ -102,6 +118,15 @@ func renderCatalogTemplate(tpl string, paramsDef []TemplateParam, provided map[s
 				return "", nil, fmt.Errorf("param %s: %w", k, err)
 			}
 			resolved[k] = v
+		}
+	}
+	types := map[string]string{"port": "port"}
+	for _, p := range paramsDef {
+		types[p.Name] = p.Type
+	}
+	for name, v := range resolved {
+		if err := validateTemplateParamType(types[name], v); err != nil {
+			return "", nil, fmt.Errorf("param %s: %w", name, err)
 		}
 	}
 
@@ -171,74 +196,74 @@ func builtinCatalogTemplates() []AppTemplate {
 	return []AppTemplate{
 		{
 			Slug: "nginx", Name: "Nginx Web Server", Category: "Web", Icon: "globe", Builtin: true,
-			Description: "Lightweight static web server & reverse proxy.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "HTTP Port", Type: "port", Default: "8080"}}),
+			Description:     "Lightweight static web server & reverse proxy.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "HTTP Port", Type: "port", Default: "8080"}}),
 			ComposeTemplate: "services:\n  nginx:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - \"{{port 8080}}:80\"\n",
 		},
 		{
 			Slug: "postgres", Name: "PostgreSQL", Category: "Database", Icon: "database", Builtin: true,
-			Description: "Production-grade relational database with persistent volume.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "db_name", Label: "Database Name", Type: "string", Default: "app"}, {Name: "port", Label: "Port", Type: "port", Default: "5432"}}),
+			Description:     "Production-grade relational database with persistent volume.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "db_name", Label: "Database Name", Type: "string", Default: "app"}, {Name: "port", Label: "Port", Type: "port", Default: "5432"}}),
 			ComposeTemplate: "services:\n  postgres:\n    image: postgres:16-alpine\n    restart: unless-stopped\n    environment:\n      POSTGRES_DB: \"{{db_name}}\"\n      POSTGRES_USER: postgres\n      POSTGRES_PASSWORD: \"{{secret 24}}\"\n    ports:\n      - \"{{port 5432}}:5432\"\n    volumes:\n      - pgdata:/var/lib/postgresql/data\nvolumes:\n  pgdata:\n",
 		},
 		{
 			Slug: "redis", Name: "Redis Cache", Category: "Database", Icon: "zap", Builtin: true,
-			Description: "In-memory key-value store with AOF persistence.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Port", Type: "port", Default: "6379"}}),
+			Description:     "In-memory key-value store with AOF persistence.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Port", Type: "port", Default: "6379"}}),
 			ComposeTemplate: "services:\n  redis:\n    image: redis:7-alpine\n    restart: unless-stopped\n    command: redis-server --appendonly yes\n    ports:\n      - \"{{port 6379}}:6379\"\n    volumes:\n      - redisdata:/data\nvolumes:\n  redisdata:\n",
 		},
 		{
 			Slug: "uptime-kuma", Name: "Uptime Kuma", Category: "Monitoring", Icon: "activity", Builtin: true,
-			Description: "Self-hosted uptime monitoring dashboard.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "3001"}}),
+			Description:     "Self-hosted uptime monitoring dashboard.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "3001"}}),
 			ComposeTemplate: "services:\n  uptime-kuma:\n    image: louislam/uptime-kuma:1\n    restart: unless-stopped\n    ports:\n      - \"{{port 3001}}:3001\"\n    volumes:\n      - kuma_data:/app/data\nvolumes:\n  kuma_data:\n",
 		},
 		{
 			Slug: "grafana", Name: "Grafana", Category: "Monitoring", Icon: "bar-chart", Builtin: true,
-			Description: "Metrics visualization and observability dashboards.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "3000"}}),
+			Description:     "Metrics visualization and observability dashboards.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "3000"}}),
 			ComposeTemplate: "services:\n  grafana:\n    image: grafana/grafana-oss:latest\n    restart: unless-stopped\n    environment:\n      GF_SECURITY_ADMIN_PASSWORD: \"{{secret 20}}\"\n    ports:\n      - \"{{port 3000}}:3000\"\n    volumes:\n      - grafana_data:/var/lib/grafana\nvolumes:\n  grafana_data:\n",
 		},
 		{
 			Slug: "prometheus", Name: "Prometheus", Category: "Monitoring", Icon: "cpu", Builtin: true,
-			Description: "Time-series metrics collector for LightHouse & exporters.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "9090"}}),
+			Description:     "Time-series metrics collector for LightHouse & exporters.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "9090"}}),
 			ComposeTemplate: "services:\n  prometheus:\n    image: prom/prometheus:latest\n    restart: unless-stopped\n    ports:\n      - \"{{port 9090}}:9090\"\n    volumes:\n      - prom_data:/prometheus\nvolumes:\n  prom_data:\n",
 		},
 		{
 			Slug: "traefik", Name: "Traefik Proxy", Category: "Networking", Icon: "shuffle", Builtin: true,
-			Description: "Cloud-native reverse proxy with Docker label discovery.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "HTTP Port", Type: "port", Default: "80"}}),
+			Description:     "Cloud-native reverse proxy with Docker label discovery.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "HTTP Port", Type: "port", Default: "80"}}),
 			ComposeTemplate: "services:\n  traefik:\n    image: traefik:v3.1\n    restart: unless-stopped\n    command:\n      - --providers.docker=true\n      - --entrypoints.web.address=:80\n    ports:\n      - \"{{port 80}}:80\"\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock:ro\n",
 		},
 		{
 			Slug: "gitea", Name: "Gitea", Category: "DevTools", Icon: "git-branch", Builtin: true,
-			Description: "Lightweight self-hosted Git service.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "3000"}}),
+			Description:     "Lightweight self-hosted Git service.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "3000"}}),
 			ComposeTemplate: "services:\n  gitea:\n    image: gitea/gitea:1.22\n    restart: unless-stopped\n    ports:\n      - \"{{port 3000}}:3000\"\n    volumes:\n      - gitea_data:/data\nvolumes:\n  gitea_data:\n",
 		},
 		{
 			Slug: "vaultwarden", Name: "Vaultwarden", Category: "Security", Icon: "lock", Builtin: true,
-			Description: "Unofficial Bitwarden-compatible password manager server.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "8085"}}),
+			Description:     "Unofficial Bitwarden-compatible password manager server.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "8085"}}),
 			ComposeTemplate: "services:\n  vaultwarden:\n    image: vaultwarden/server:latest\n    restart: unless-stopped\n    environment:\n      ADMIN_TOKEN: \"{{secret 32}}\"\n    ports:\n      - \"{{port 8085}}:80\"\n    volumes:\n      - vw_data:/data\nvolumes:\n  vw_data:\n",
 		},
 		{
 			Slug: "minio", Name: "MinIO Object Storage", Category: "Storage", Icon: "hard-drive", Builtin: true,
-			Description: "S3-compatible object storage for backups and artifacts.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "API Port", Type: "port", Default: "9000"}}),
+			Description:     "S3-compatible object storage for backups and artifacts.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "API Port", Type: "port", Default: "9000"}}),
 			ComposeTemplate: "services:\n  minio:\n    image: minio/minio:latest\n    restart: unless-stopped\n    command: server /data --console-address \":9001\"\n    environment:\n      MINIO_ROOT_USER: minioadmin\n      MINIO_ROOT_PASSWORD: \"{{secret 24}}\"\n    ports:\n      - \"{{port 9000}}:9000\"\n    volumes:\n      - minio_data:/data\nvolumes:\n  minio_data:\n",
 		},
 		{
 			Slug: "dozzle", Name: "Dozzle", Category: "Monitoring", Icon: "terminal", Builtin: true,
-			Description: "Minimal real-time Docker log viewer.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "8088"}}),
+			Description:     "Minimal real-time Docker log viewer.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "port", Label: "Web Port", Type: "port", Default: "8088"}}),
 			ComposeTemplate: "services:\n  dozzle:\n    image: amir20/dozzle:latest\n    restart: unless-stopped\n    ports:\n      - \"{{port 8088}}:8080\"\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock:ro\n",
 		},
 		{
 			Slug: "watchtower", Name: "Watchtower (Monitor Only)", Category: "Automation", Icon: "refresh-cw", Builtin: true,
-			Description: "Monitor-only container image update checker.",
-			ParamsJSON:  mustParams([]TemplateParam{{Name: "interval", Label: "Poll Interval (sec)", Type: "number", Default: "86400"}}),
+			Description:     "Monitor-only container image update checker.",
+			ParamsJSON:      mustParams([]TemplateParam{{Name: "interval", Label: "Poll Interval (sec)", Type: "number", Default: "86400"}}),
 			ComposeTemplate: "services:\n  watchtower:\n    image: containrrr/watchtower:latest\n    restart: unless-stopped\n    environment:\n      WATCHTOWER_MONITOR_ONLY: \"true\"\n      WATCHTOWER_POLL_INTERVAL: \"{{interval}}\"\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock:ro\n",
 		},
 	}

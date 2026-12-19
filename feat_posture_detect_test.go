@@ -438,12 +438,11 @@ func TestDetector_ARiskyCreateThroughLightHouseIsAttributedToTheUser(t *testing.
 
 func TestDetector_ContainerCreatedOutsideLightHouse(t *testing.T) {
 	type tc struct {
-		name    string
-		labels  map[string]string
-		audit   func(h *detectHarness)
-		stacks  []string
-		want    bool
-		skipRun bool
+		name   string
+		labels map[string]string
+		audit  func(h *detectHarness)
+		stacks []string
+		want   bool
 	}
 	for _, c := range []tc{
 		{name: "nothing accounts for it", want: true},

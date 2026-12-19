@@ -38,7 +38,7 @@ func init() {
 		r.POST("/ai/explain-crash", handlePOSTAiExplainCrash(cli))
 		r.POST("/ai/error-signatures", handlePOSTAiErrorSignatures())
 		r.GET("/ai/summarize-incident", handleGETAiSummarizeIncident())
-		r.GET("/ai/triage-scan", handleGETAiTriageScan())
+		r.GET("/ai/triage-scan", handleGETAiTriageScan(cli))
 		r.GET("/ai/recommend-limits", handleGETAiRecommendLimits())
 		r.GET("/admin/ai/history", handleGETAdminAiHistory())
 		r.GET("/admin/ai/config", handleGETAdminAiConfig())
@@ -71,12 +71,11 @@ func init() {
 				return errRes, nil
 			}
 			cid := req.GetString("container_id", "")
-			if !agentopsCheckBudget(caller.Username, false, time.Now().UTC()) {
-				agentopsRecordInvocation(caller.Username, "explain_crash", "rate_limited", "budget exceeded", map[string]string{"container_id": cid})
-				return mcp.NewToolResultError("Agent rate budget exceeded"), nil
+			if aerr := authorizeAssistContainer(ctx, cli, caller, cid); aerr != nil {
+				return mcp.NewToolResultError(aerr.Message), nil
 			}
 			res := explainCrashRuleFirst(ctx, cli, cid, req.GetString("logs", ""))
-			agentopsRecordInvocation(caller.Username, "explain_crash", "allowed", "ok", map[string]string{"container_id": cid})
+			recordAIInteraction(caller.Username, "explain_crash", cid, fmt.Sprint(res["cause"]), res["used_llm"] == true)
 			raw, _ := json.Marshal(res)
 			return mcp.NewToolResultText(string(raw)), nil
 		})
@@ -85,16 +84,25 @@ func init() {
 			mcp.WithDescription("Extract normalized error signatures and counts from log lines."),
 			mcp.WithString("logs", mcp.Required(), mcp.Description("Log lines to cluster")),
 		), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			caller, errRes := mcpCaller(ctx)
-			if errRes != nil {
+			if _, errRes := mcpCaller(ctx); errRes != nil {
 				return errRes, nil
 			}
 			sigs := extractErrorSignatures(req.GetString("logs", ""))
-			agentopsRecordInvocation(caller.Username, "list_error_signatures", "allowed", "ok", nil)
 			raw, _ := json.Marshal(sigs)
 			return mcp.NewToolResultText(string(raw)), nil
 		})
 	})
+}
+
+// authorizeAssistContainer applies the container-visibility rules to an AI
+// assist that inspects a container. An empty id (log text only) needs no
+// container access.
+func authorizeAssistContainer(ctx context.Context, cli *client.Client, caller *UserClaims, cid string) *accessError {
+	if strings.TrimSpace(cid) == "" {
+		return nil
+	}
+	_, aerr := resolveVisibleContainer(ctx, cli, caller.ID, caller.IsAdmin, true, cid)
+	return aerr
 }
 
 func currentAIClient() *ai.Client {
@@ -165,8 +173,9 @@ func explainCrashRuleFirst(ctx context.Context, cli *client.Client, cid string, 
 }
 
 var (
-	sigHexRe = regexp.MustCompile(`0x[0-9a-fA-F]+`)
-	sigNumRe = regexp.MustCompile(`\b\d+\b`)
+	sigHexRe       = regexp.MustCompile(`0x[0-9a-fA-F]+`)
+	sigNumRe       = regexp.MustCompile(`\b\d+\b`)
+	sigErrorLineRe = regexp.MustCompile(`(?i)\b(err|error|errors|fail|failed|failure|panic|fatal|exception)\b`)
 )
 
 type ErrorSignature struct {
@@ -179,17 +188,13 @@ func extractErrorSignatures(logs string) []ErrorSignature {
 	counts := make(map[string]int)
 	for _, line := range strings.Split(clean, "\n") {
 		l := strings.TrimSpace(line)
-		if l == "" {
-			continue
-		}
-		lower := strings.ToLower(l)
-		if !strings.Contains(lower, "err") && !strings.Contains(lower, "fail") && !strings.Contains(lower, "panic") && !strings.Contains(lower, "fatal") {
+		if l == "" || !sigErrorLineRe.MatchString(l) {
 			continue
 		}
 		norm := sigHexRe.ReplaceAllString(l, "<hex>")
 		norm = sigNumRe.ReplaceAllString(norm, "<n>")
-		if len(norm) > 160 {
-			norm = norm[:160]
+		if r := []rune(norm); len(r) > 160 {
+			norm = string(r[:160])
 		}
 		counts[norm]++
 	}
@@ -222,7 +227,7 @@ func handlePOSTAiExplainCrash(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
 		var req struct {
 			ContainerID string `json:"container_id"`
@@ -231,9 +236,12 @@ func handlePOSTAiExplainCrash(cli *client.Client) echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request"})
 		}
+		if aerr := authorizeAssistContainer(c.Request().Context(), cli, user, req.ContainerID); aerr != nil {
+			return jsonError(c, aerr.Status, aerr.Message)
+		}
 		res := explainCrashRuleFirst(c.Request().Context(), cli, req.ContainerID, req.Logs)
 		recordAIInteraction(user.Username, "explain_crash", req.ContainerID, fmt.Sprint(res["cause"]), res["used_llm"] == true)
-		logAuditCtx(c, user.ID, user.Username, "AI_ASSIST_RUN", "explain_crash", "success", "Ran explain_crash assist")
+		logAuditCtx(c, user.ID, user.Username, "AI_ASSIST_RUN", "explain_crash", "Success", "Ran explain_crash assist")
 		return c.JSON(http.StatusOK, res)
 	}
 }
@@ -242,7 +250,7 @@ func handlePOSTAiErrorSignatures() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
 		var req struct {
 			Logs string `json:"logs"`
@@ -256,15 +264,38 @@ func handlePOSTAiErrorSignatures() echo.HandlerFunc {
 	}
 }
 
+// recentVisibleAlerts returns up to limit of the newest alert events the caller
+// may see: administrators see all, others need system-health access and only
+// see alerts about containers they are authorized for.
+func recentVisibleAlerts(claims *UserClaims, limit int) ([]db.AlertHistory, bool) {
+	if !claims.IsAdmin && !claims.CanViewSystemHealth {
+		return nil, false
+	}
+	if db.GormDB == nil {
+		return nil, true
+	}
+	rows, err := alertHistoryVisibleTo(db.GormDB.Model(&db.AlertHistory{}).Order("timestamp DESC, id DESC"), claims, limit)
+	if err != nil {
+		return nil, true
+	}
+	for i := range rows {
+		rows[i].Details = agentopsSanitizeOutput(rows[i].Details)
+	}
+	return rows, true
+}
+
 func handleGETAiSummarizeIncident() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
-		var recent []db.AlertHistory
-		if db.GormDB != nil {
-			_ = db.GormDB.Order("created_at DESC").Limit(10).Find(&recent).Error
+		recent, allowed := recentVisibleAlerts(user, 10)
+		if !allowed {
+			return jsonError(c, http.StatusForbidden, "System health access required")
+		}
+		if recent == nil {
+			recent = []db.AlertHistory{}
 		}
 		summary := fmt.Sprintf("Observed %d recent alert events.", len(recent))
 		recordAIInteraction(user.Username, "summarize_incident", "alerts", summary, false)
@@ -272,18 +303,52 @@ func handleGETAiSummarizeIncident() echo.HandlerFunc {
 	}
 }
 
-func handleGETAiTriageScan() echo.HandlerFunc {
+type aiScanTriage struct {
+	Image     string    `json:"image"`
+	Critical  int       `json:"critical"`
+	High      int       `json:"high"`
+	Medium    int       `json:"medium"`
+	Low       int       `json:"low"`
+	ScannedAt time.Time `json:"scanned_at"`
+}
+
+func handleGETAiTriageScan(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
-		var scans []db.ImageScanResult
+		var rows []db.ImageScanResult
 		if db.GormDB != nil {
-			_ = db.GormDB.Order("critical_count DESC, high_count DESC").Limit(10).Find(&scans).Error
+			_ = db.GormDB.Order("created_at DESC").Limit(200).Find(&rows).Error
 		}
-		recordAIInteraction(user.Username, "triage_scan", "images", fmt.Sprintf("Top %d scanned images", len(scans)), false)
-		return c.JSON(http.StatusOK, map[string]interface{}{"prioritized_scans": scans})
+		seen := map[string]bool{}
+		triage := []aiScanTriage{}
+		for _, row := range rows {
+			if seen[row.Image] {
+				continue
+			}
+			seen[row.Image] = true
+			if !imageVisibleToUser(c.Request().Context(), cli, user, row.Image) {
+				continue
+			}
+			sum, errMsg := summarizeVulnerabilities(row.Result)
+			if errMsg != "" {
+				continue
+			}
+			triage = append(triage, aiScanTriage{Image: row.Image, Critical: sum.Critical, High: sum.High, Medium: sum.Medium, Low: sum.Low, ScannedAt: row.CreatedAt})
+		}
+		sort.SliceStable(triage, func(i, j int) bool {
+			if triage[i].Critical != triage[j].Critical {
+				return triage[i].Critical > triage[j].Critical
+			}
+			return triage[i].High > triage[j].High
+		})
+		if len(triage) > 10 {
+			triage = triage[:10]
+		}
+		recordAIInteraction(user.Username, "triage_scan", "images", fmt.Sprintf("Top %d scanned images", len(triage)), false)
+		return c.JSON(http.StatusOK, map[string]interface{}{"prioritized_scans": triage})
 	}
 }
 
@@ -291,27 +356,39 @@ func handleGETAiRecommendLimits() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
-		var stat db.SystemStat
+		var stats []db.SystemStat
 		if db.GormDB != nil {
-			_ = db.GormDB.Order("timestamp DESC").First(&stat).Error
+			_ = db.GormDB.Where("node_id = ? AND timestamp > ?", NodeID, time.Now().Add(-5*time.Minute)).Order("timestamp DESC").Find(&stats).Error
+		}
+		var cpuAvg float64
+		var memory int64
+		if len(stats) > 0 {
+			memory = stats[0].Memory
+			for _, s := range stats {
+				cpuAvg += s.CPU
+			}
+			cpuAvg /= float64(len(stats))
 		}
 		rec := "Host utilization healthy; set conservative 512Mi memory / 0.5 CPU defaults for stateless web services."
-		if stat.CPU > 80 {
-			rec = "Host CPU > 80%; enforce CPU and memory limits on all non-critical containers."
+		switch {
+		case len(stats) == 0:
+			rec = "No recent host statistics available; collect metrics before choosing resource limits."
+		case cpuAvg > 80:
+			rec = "Host CPU averaged above 80% over the last 5 minutes; enforce CPU and memory limits on all non-critical containers."
 		}
 		recordAIInteraction(user.Username, "recommend_limits", "host", rec, false)
-		return c.JSON(http.StatusOK, map[string]interface{}{"recommendation": rec, "memory_bytes": stat.Memory, "cpu_percent": stat.CPU})
+		return c.JSON(http.StatusOK, map[string]interface{}{"recommendation": rec, "memory_bytes": memory, "cpu_percent": cpuAvg})
 	}
 }
 
 func handleGETAdminAiHistory() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
-		var rows []AIInteraction
+		rows := []AIInteraction{}
 		if db.GormDB != nil {
 			_ = db.GormDB.Order("created_at DESC").Limit(100).Find(&rows).Error
 		}
@@ -322,13 +399,13 @@ func handleGETAdminAiHistory() echo.HandlerFunc {
 func handleGETAdminAiConfig() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		return c.JSON(http.StatusOK, map[string]interface{}{
-			"enabled":       strings.EqualFold(strings.TrimSpace(os.Getenv("AI_ENABLED")), "true"),
-			"model":         os.Getenv("AI_MODEL"),
-			"base_url_set":  strings.TrimSpace(os.Getenv("AI_BASE_URL")) != "",
-			"api_key_set":   strings.TrimSpace(os.Getenv("AI_API_KEY")) != "",
+			"enabled":        strings.EqualFold(strings.TrimSpace(os.Getenv("AI_ENABLED")), "true"),
+			"model":          os.Getenv("AI_MODEL"),
+			"base_url_set":   strings.TrimSpace(os.Getenv("AI_BASE_URL")) != "",
+			"api_key_set":    strings.TrimSpace(os.Getenv("AI_API_KEY")) != "",
 			"retention_days": 30,
 		})
 	}

@@ -32,6 +32,8 @@ var (
 	composeTimeout = 15 * time.Minute
 )
 
+var errNoComposeRunner = errors.New("remote deployment unavailable: no compose runner is configured for the target node")
+
 var allowedRepoScheme = regexp.MustCompile(`^(https|http|git|ssh)://`)
 var safeCommitPattern = regexp.MustCompile(`^[a-fA-F0-9]{4,64}$`)
 
@@ -262,6 +264,24 @@ func runCmdWithTimeout(timeout time.Duration, dir string, env []string, name str
 	}
 }
 
+// scrubbedOutput returns the command output with credentials removed, falling
+// back to the error text (e.g. a timeout) when the command produced no output.
+func scrubbedOutput(out []byte, err error, secrets ...string) string {
+	msg := strings.TrimSpace(string(out))
+	if msg == "" && err != nil {
+		msg = err.Error()
+	}
+	return ScrubCredentials(msg, secrets...)
+}
+
+func gitOpError(op, repoURL string, out []byte, err error, token string) error {
+	msg := scrubbedOutput(out, err, token)
+	if IsHostKeyChangedError(msg) {
+		return fmt.Errorf("SSH host key changed for %s; verify the host fingerprint and reset known_hosts if intentional", repoURL)
+	}
+	return fmt.Errorf("%s failed for %s: %s", op, repoURL, msg)
+}
+
 func recordFailure(p db.GitProject, err error, commitSHA string, deployLogs string) {
 	if p.ID <= 0 || db.GormDB == nil {
 		return
@@ -301,11 +321,12 @@ func processProject(p db.GitProject) error {
 	defer mu.Unlock()
 
 	if p.TargetNode != "" && getComposeRunner() == nil {
-		return fmt.Errorf("spoke deployment not fully implemented for gitops yet")
+		recordFailure(p, errNoComposeRunner, "", "")
+		return errNoComposeRunner
 	}
 
 	workDir := filepath.Join(os.TempDir(), "lighthouse-gitops", fmt.Sprintf("proj_%d", p.ID))
-	if err := os.MkdirAll(workDir, 0755); err != nil {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		recordFailure(p, err, "", "")
 		return err
 	}
@@ -316,7 +337,7 @@ func processProject(p db.GitProject) error {
 	if p.SourceType == "inline" {
 		composeFile := "docker-compose.yml"
 		composePath := filepath.Join(workDir, composeFile)
-		if err := os.WriteFile(composePath, []byte(p.ComposeContent), 0644); err != nil {
+		if err := os.WriteFile(composePath, []byte(p.ComposeContent), 0o600); err != nil {
 			err = fmt.Errorf("failed to write inline compose file: %v", err)
 			recordFailure(p, err, "", "")
 			return err
@@ -334,16 +355,20 @@ func processProject(p db.GitProject) error {
 		}
 		sanitizedURL := SanitizeRepoURL(p.RepoURL)
 
-		env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=http:https:git:ssh")
 		if p.AuthToken != "" && authType != "ssh" {
-			if askPass, cleanupAskPass, err := writeAskPassHelper(); err == nil {
-				defer cleanupAskPass()
-				env = append(env,
-					"GIT_ASKPASS="+askPass,
-					"GIT_AUTH_TOKEN="+p.AuthToken,
-					"GIT_USERNAME=oauth2",
-				)
+			askPass, cleanupAskPass, err := writeAskPassHelper()
+			if err != nil {
+				err = fmt.Errorf("failed to prepare git credentials: %v", err)
+				recordFailure(p, err, "", "")
+				return err
 			}
+			defer cleanupAskPass()
+			env = append(env,
+				"GIT_ASKPASS="+askPass,
+				"GIT_AUTH_TOKEN="+p.AuthToken,
+				"GIT_USERNAME=oauth2",
+			)
 		}
 
 		var knownHostsPath string
@@ -367,33 +392,34 @@ func processProject(p db.GitProject) error {
 		}
 
 		if _, err := os.Stat(filepath.Join(workDir, ".git")); os.IsNotExist(err) {
+			// A previous inline deployment leaves files behind; git refuses to clone into a non-empty directory.
+			if err := os.RemoveAll(workDir); err != nil {
+				recordFailure(p, err, "", "")
+				return err
+			}
+			if err := os.MkdirAll(workDir, 0o700); err != nil {
+				recordFailure(p, err, "", "")
+				return err
+			}
 			out, err := runCmdWithTimeout(gitTimeout, workDir, env, "git", "clone", "-b", p.Branch, "--", p.RepoURL, ".")
 			if err != nil {
-				msg := ScrubCredentials(string(out), p.AuthToken)
-				if IsHostKeyChangedError(msg) {
-					err = fmt.Errorf("SSH host key changed for %s; verify the host fingerprint and reset known_hosts if intentional", sanitizedURL)
-				} else {
-					err = fmt.Errorf("clone failed for %s: %s", sanitizedURL, msg)
-				}
+				// Drop any partial checkout so the next attempt re-clones instead of fetching into a broken repo.
+				_ = os.RemoveAll(workDir)
+				err = gitOpError("clone", sanitizedURL, out, err, p.AuthToken)
 				recordFailure(p, err, "", "")
 				return err
 			}
 		} else {
 			out, err := runCmdWithTimeout(gitTimeout, workDir, env, "git", "fetch", "origin", p.Branch)
 			if err != nil {
-				msg := ScrubCredentials(string(out), p.AuthToken)
-				if IsHostKeyChangedError(msg) {
-					err = fmt.Errorf("SSH host key changed for %s; verify the host fingerprint and reset known_hosts if intentional", sanitizedURL)
-				} else {
-					err = fmt.Errorf("fetch failed for %s: %s", sanitizedURL, msg)
-				}
+				err = gitOpError("fetch", sanitizedURL, out, err, p.AuthToken)
 				recordFailure(p, err, "", "")
 				return err
 			}
 			if !p.Pinned {
 				out, err = runCmdWithTimeout(gitTimeout, workDir, env, "git", "reset", "--hard", "origin/"+p.Branch)
 				if err != nil {
-					err = fmt.Errorf("reset failed: %s", ScrubCredentials(string(out), p.AuthToken))
+					err = fmt.Errorf("reset failed: %s", scrubbedOutput(out, err, p.AuthToken))
 					recordFailure(p, err, "", "")
 					return err
 				}
@@ -402,7 +428,7 @@ func processProject(p db.GitProject) error {
 
 		// Pin newly accepted SSH host key after first successful contact.
 		if knownHostsPath != "" && sshProvider != nil {
-			if khBytes, readErr := os.ReadFile(knownHostsPath); readErr == nil {
+			if khBytes, readErr := os.ReadFile(knownHostsPath); readErr == nil { // #nosec G304 -- path of our own temp file
 				newKH := strings.TrimSpace(string(khBytes))
 				if newKH != "" && newKH != strings.TrimSpace(prevKnownHosts) {
 					_ = sshProvider.SetKnownHosts(p.ID, newKH)
@@ -412,13 +438,14 @@ func processProject(p db.GitProject) error {
 
 		out, err := runCmdWithTimeout(gitTimeout, workDir, env, "git", "rev-parse", "HEAD")
 		if err != nil {
+			err = fmt.Errorf("rev-parse failed for %s: %s", sanitizedURL, scrubbedOutput(out, err, p.AuthToken))
 			recordFailure(p, err, "", "")
 			return err
 		}
 		commitSHA = strings.TrimSpace(string(out))
 	}
 
-	if commitSHA == p.LastCommit && (p.Status == "synced" || p.Status == "failed") {
+	if commitSHA == p.LastCommit && p.Status == "synced" {
 		return nil
 	}
 
@@ -511,7 +538,7 @@ func deployWorkspace(p db.GitProject, workDir, commitSHA string) error {
 	if p.SourceType == "inline" {
 		primaryCompose = p.ComposeContent
 	} else {
-		if b, readErr := os.ReadFile(filepath.Join(workDir, composeFiles[0])); readErr == nil {
+		if b, readErr := os.ReadFile(filepath.Join(workDir, composeFiles[0])); readErr == nil { // #nosec G304 -- validated by resolveComposeFiles (no traversal, symlink-checked)
 			primaryCompose = string(b)
 		}
 	}
@@ -537,7 +564,7 @@ func deployWorkspace(p db.GitProject, workDir, commitSHA string) error {
 	if p.TargetNode != "" {
 		runner := getComposeRunner()
 		if runner == nil {
-			deployErr = fmt.Errorf("spoke deployment not fully implemented for gitops yet")
+			deployErr = errNoComposeRunner
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), composeTimeout)
 			deployOut, deployErr = runner.ComposeUp(ctx, p.TargetNode, projName, primaryCompose, "")
@@ -599,7 +626,12 @@ func deployWorkspace(p db.GitProject, workDir, commitSHA string) error {
 			"consecutive_failures": failures,
 			"next_retry_at":        &nextRetry,
 		})
-		return fmt.Errorf("docker compose up failed: %s", scrubbedLogs)
+		detail := scrubbedLogs
+		if strings.TrimSpace(detail) == "" {
+			// A timeout or runner error produces no output; keep the cause.
+			detail = scrubbedErr
+		}
+		return fmt.Errorf("docker compose up failed: %s", detail)
 	}
 
 	db.GormDB.Create(&db.GitDeployment{
@@ -653,7 +685,7 @@ func RollbackProject(p db.GitProject, targetCommit string) error {
 	}
 
 	workDir := filepath.Join(os.TempDir(), "lighthouse-gitops", fmt.Sprintf("proj_%d", p.ID))
-	if err := os.MkdirAll(workDir, 0755); err != nil {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return err
 	}
 
@@ -662,7 +694,7 @@ func RollbackProject(p db.GitProject, targetCommit string) error {
 			return fmt.Errorf("no compose snapshot stored for inline deployment %s", dep.CommitSHA)
 		}
 		p.ComposeContent = dep.ComposeSnapshot
-		if err := os.WriteFile(filepath.Join(workDir, "docker-compose.yml"), []byte(dep.ComposeSnapshot), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(workDir, "docker-compose.yml"), []byte(dep.ComposeSnapshot), 0o600); err != nil {
 			return err
 		}
 		db.GormDB.Model(&p).Updates(map[string]interface{}{
@@ -695,7 +727,7 @@ func ReadPrimaryComposeContent(p db.GitProject) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b, err := os.ReadFile(filepath.Join(workDir, files[0]))
+	b, err := os.ReadFile(filepath.Join(workDir, files[0])) // #nosec G304 -- validated by resolveComposeFiles
 	if err != nil {
 		return "", err
 	}

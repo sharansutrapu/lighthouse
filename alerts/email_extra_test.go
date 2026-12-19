@@ -1,14 +1,77 @@
 package alerts
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net"
 	"net/smtp"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// A mail server that accepts the connection and then says nothing must not
+// hold a delivery forever.
+func TestSendMailSTARTTLS_GivesUpOnAStalledServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	prev := smtpTimeout
+	smtpTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { smtpTimeout = prev })
+
+	start := time.Now()
+	err = sendMailSTARTTLS(ln.Addr().String(), nil, "from@example.test", []string{"to@example.test"}, []byte("body"))
+	assert.Error(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
+	select {
+	case c := <-accepted:
+		c.Close()
+	default:
+	}
+}
+
+func TestDeliverEmail_HeadersAreSafeAndWellFormed(t *testing.T) {
+	prev := smtpSendMail
+	t.Cleanup(func() { smtpSendMail = prev })
+	var got string
+	smtpSendMail = func(_ string, _ smtp.Auth, _ string, _ []string, msg []byte) error {
+		got = string(msg)
+		return nil
+	}
+
+	err := DeliverEmail("mail.example", 587, "user", "pass", "to@example.test", nil, NotificationPayload{
+		Type: "event", ContainerName: "caf\u00e9\r\nBcc: attacker@example.test", RuleName: "r", Details: "d",
+	})
+	require.NoError(t, err)
+	head, _, _ := strings.Cut(got, "\r\n\r\n")
+	assert.NotContains(t, head, "\r\nBcc:", "a line break in the container name cannot add a header")
+	assert.Contains(t, head, "Subject: =?utf-8?q?")
+	assert.Contains(t, head, "MIME-Version: 1.0\r\n")
+	assert.Contains(t, head, "\r\nDate: ")
+	assert.NotContains(t, head, "1.0;")
+}
+
+func TestTailer_ReleasesItsContextWhenTheStreamEndsOnItsOwn(t *testing.T) {
+	env := newEngine(t)
+	env.am.cli = logsDocker(t, ttyInspect(true), []byte("all fine\n"))
+	released := false
+	env.am.activeTails = map[string]context.CancelFunc{"abc123abc123abc123": func() { released = true }}
+	env.am.tailContainerLogs(context.Background(), "abc123abc123abc123", "end-box")
+	assert.True(t, released, "the child context is cancelled, not leaked until shutdown")
+	assert.Empty(t, env.am.activeTails)
+}
 
 // TestDeliverEmail_SMTPNewClientError_Port465 fixes a gap in the existing
 // TestDeliverEmailSMTPNewClientError test: that test never mocked tlsDial,

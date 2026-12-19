@@ -119,31 +119,38 @@ LightHouse enforces strict ownership and visibility boundaries:
 - **GitOps Projects**: Users are strictly limited to deploying and viewing GitOps projects associated with their assigned Teams. 
 - **Teams & Users**: Standard users cannot modify or view other users or teams.
 
-### 3. GitOps Workspace Isolation (Path Traversal)
-When syncing GitOps projects, the `ComposePath` variable is strictly sanitized using `filepath.Clean`. API validation ensures no traversal elements (`../`) or absolute paths (`/`) are passed, preventing users from executing `docker compose` operations outside of the secure `/tmp/lighthouse-gitops` temporary workspaces.
+### 3. GitOps Workspace Isolation and Repository Hardening
+Each GitOps project is synced into its own workspace under `lighthouse-gitops/proj_<id>` in the system temporary directory (mode `0700`, files `0600`).
+- **Compose paths** must be relative, may not contain `..`, a drive prefix or a leading `-`, and are checked again after resolving symlinks so a repository cannot point `docker compose` at files outside its checkout.
+- **Repository URLs** must use `https://`, `http://`, `git://` or `ssh://` (SCP-style `git@host:org/repo.git` only for SSH deploy keys). Git transport helpers (`ext::`, `fd::`), a leading `-`, whitespace and non-canonical IPv4 spellings are rejected, as are loopback, link-local, unspecified and multicast addresses, `localhost` and `.internal` hosts; the `git` subprocess additionally runs with `GIT_ALLOW_PROTOCOL=http:https:git:ssh`.
+- **Credentials**: access tokens reach `git` only through a private `GIT_ASKPASS` helper (never in the URL, arguments or logs), and every log line, stored error and alert is scrubbed of the token and of `user:password@` URL credentials.
+- **SSH deploy keys** are generated per project (Ed25519), stored sealed, and written to a `0700` temporary directory only for the duration of a sync. Host keys are trusted on first use and then pinned per project in `known_hosts`; a changed host key fails the sync with an explicit error.
 
 ### 4. Command Injection Prevention
-All `exec.Command` calls involving user inputs (such as Git branch names or repository URLs) use `--` command terminators (`git clone -b <branch> -- <repo_url> .`) and strict API payload validation to prevent injection of malicious shell flags or commands.
+All `exec.Command` calls involving user inputs (such as Git branch names or repository URLs) use `--` command terminators (`git clone -b <branch> -- <repo_url> .`), pass arguments without a shell, reject values that start with `-`, and validate API payloads strictly, preventing injection of malicious flags or commands.
 
 ### 5. Alerting Engine Cooldowns
-To prevent malicious or runaway processes from flooding external webhooks (Slack/Discord/Email) and exhausting rate limits, the Alerting Engine implements a mandatory cooldown period (e.g., 5 minutes) per alert rule per container.
+To prevent malicious or runaway processes from flooding external webhooks (Slack/Discord/Email) and exhausting rate limits, the Alerting Engine applies a cooldown per alert rule per container (configurable per rule).
 
 ### 6. MCP Server Security
 The Model Context Protocol (MCP) server integration requires explicit API tokens that map to a specific user. The backend strictly binds the AI agent to the **exact same RBAC policies** and container visibility filters (`AllowedContainers`) as the user who generated the token, and the token's **scope** (`read` by default, `write`, `exec`) limits it further: every MCP tool is classified, a read-only token can only call read-only tools, and `execute_container_command` / `write_container_file` need `exec`. This guarantees that an AI assistant cannot access, view, or inspect containers that its human operator is unauthorized to see. Furthermore, vulnerability scanning tools (`trigger_vulnerability_scan`, `list_vulnerability_scans`, `get_vulnerability_scan`) enforce the caller's `CanRunScans` permission and container visibility boundaries before allowing scans to be triggered or CVE details to be accessed.
 
-### 7. Automated Security Validation
-The backend security constraints are continuously verified by a comprehensive End-to-End validation suite (`e2e_validator.py`). This script executes a battery of assertions against the REST API to guarantee that BOLA defenses, password requirements, and API key restrictions cannot silently regress during future development.
+### 7. Vulnerability Scanner Isolation
+Image scans never give the scanner access to the Docker socket. LightHouse exports the image through the Docker API into a private (`0700`) directory and runs the pinned Trivy image (`TRIVY_IMAGE` overrides it) against that read-only tar in a container with no network, all capabilities dropped, `no-new-privileges`, and memory and CPU limits (`TRIVY_MEMORY_LIMIT`, `TRIVY_CPU_LIMIT`). Only the vulnerability-database refresh has network access and it never sees image content. Image names are validated against Docker's reference grammar, exports are capped (`TRIVY_MAX_IMAGE_BYTES`, 4 GiB by default) and the EPSS/KEV exploit-intelligence feeds are fetched over HTTPS from public addresses only, within size limits.
 
-### 8. Secret Masking in API Responses
+### 8. Automated Security Validation
+The security constraints are verified by the Go test suites (authorization matrices, BOLA, token scopes, redaction, SSRF and injection regressions) and by the isolated integration fleet in `tests/integration`, which exercises authentication, restricted users and live permission changes against real Docker daemons. See [VERIFICATION_MATRIX.md](VERIFICATION_MATRIX.md).
+
+### 9. Secret Masking in API Responses
 `GET /api/settings` and `GET /api/teams` never return SMTP passwords, the Google OAuth client secret, cloud backup/archival credentials (including full GCS service-account JSON keys), or Slack/MS Teams/Google Chat/generic webhook URLs (which embed a bearer-equivalent secret in their path) in plaintext. Previously-saved values are represented as `********`; the corresponding `PUT` handlers detect and preserve that placeholder instead of overwriting the real secret, so the settings/team-edit forms round-trip safely without ever re-displaying a stored credential.
 
-### 9. SMTP Header Injection Prevention
+### 10. SMTP Header Injection Prevention
 Email alert delivery strips CR/LF characters from every value interpolated into SMTP headers (`From`, `To`, `Cc`, `Subject`) before sending, preventing an attacker-influenced container name or alert payload from injecting additional headers or forging recipients.
 
-### 10. Constant-Time Shared-Secret Comparison
+### 11. Constant-Time Shared-Secret Comparison
 The Hub validates the Spoke's `HUB_TOKEN` using `crypto/subtle.ConstantTimeCompare` rather than a plain string comparison, removing a timing side-channel on this network-facing credential check.
 
-### 11. Fleet Posture and Runtime Detections
+### 12. Fleet Posture and Runtime Detections
 The posture checks (`/api/posture/*`, the **Posture** page, and the `get_posture_summary` / `list_posture_findings` MCP tools) and the runtime detections (`/api/detections*`, the **Detections** page, `list_detections`) follow the same visibility model as every other container listing:
 - **Visibility**: container findings and detections are filtered by the caller's `AllowedContainers` patterns, exclusions and the LightHouse container; an image finding is shown only when a visible container runs that image. Host findings and the host-wide score need administrator or `can_view_system_health`. MCP tools never reveal the LightHouse container, not even to administrators.
 - **Accepting risk** (`POST /api/posture/findings/:id/accept`, at most 90 days, with a reason) and changing the detection registry allow-list are administrator-only and audited (`POSTURE_ACCEPT`, `POSTURE_UNACCEPT`, `DETECTION_SETTINGS`). Starting a scan (`POSTURE_SCAN`) needs administrator or system health access and is debounced; acknowledging a detection (`DETECTION_ACK`) needs an action permission.
@@ -152,12 +159,13 @@ The posture checks (`/api/posture/*`, the **Posture** page, and the `get_posture
 - **Out-of-band activity**: a `docker exec` or a container created outside LightHouse is a detection when the audit log has no matching LightHouse entry within a window around the event. For this reason interactive shell sessions are audited (`SHELL`). Each new detection is itself audited as `DETECTION` (system actor), can raise an alert (disabled seed rule "Runtime Detection") and, from severity high, an Attention Inbox item.
 - **Hub mode**: only the Docker host LightHouse runs on is evaluated and watched (events from spokes are ignored); the posture summary reports how many remote containers were not covered.
 
-### 12. Alert Delivery Hardening
+### 13. Alert Delivery Hardening
 Every outbound alert URL (webhooks, ntfy, Telegram, Discord, Pushover) passes the SSRF guard (public addresses only, checked again when the connection is opened, so a self-hosted ntfy on a private address is refused like any other webhook). Transport errors are stripped of the URL's path and query before they are stored or shown, and credentials that appear in alert text (tokens, passwords, bearer values, Telegram bot tokens) are masked. The credentials of ntfy, Telegram, Discord and Pushover live in the sealed feature-secret store and are never returned by the API, which only says whether a value is set. Silences, channel settings and delivery details are admin-only; incidents need the View System Health permission and are limited to the containers the caller may see. All of it is checked against the live account, not the token's snapshot.
+
 ## 🛡️ Best Practices
 
 1.  **Reverse Proxy**: Always run LightHouse behind a reverse proxy (Nginx, Traefik, Caddy) to handle SSL/TLS termination.
-2.  **Docker Socket**: Be careful with mounting the Docker socket. Only expose LightHouse to trusted networks or use a VPN.
+2.  **Docker Socket**: Mounting the Docker socket gives the container root-equivalent control of the host, which is why the official image runs as root. Only expose LightHouse to trusted networks or use a VPN, and keep the container's `ALLOW_*` switches off for actions nobody needs.
 3.  **Password Policy**: Minimum 8 characters. First login requires a mandatory password change. For maximum security, the backend strictly requires the user to provide their temporary `current_password` when executing this forced password change, preventing unauthenticated session hijacking. Default credentials no longer exist: the seeded `admin` account gets `ADMIN_PASSWORD` if set, otherwise a random one-time password printed once in the startup log.
 
 ### Emergency password reset (CLI)

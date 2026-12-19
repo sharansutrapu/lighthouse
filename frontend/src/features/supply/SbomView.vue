@@ -9,6 +9,7 @@
       </div>
       <div class="sbom-tabs" role="tablist" aria-label="SBOM views">
         <button
+          type="button"
           role="tab"
           :aria-selected="activeTab === 'search'"
           class="page-btn sm"
@@ -18,6 +19,7 @@
           Search by Package
         </button>
         <button
+          type="button"
           role="tab"
           :aria-selected="activeTab === 'image'"
           class="page-btn sm"
@@ -66,7 +68,7 @@
               <strong>{{ r.container }}</strong>
               <span v-if="r.node_id" class="badge badge-dim">{{ r.node_id }}</span>
               <span class="badge badge-dim" :title="matchHint(r.match)">{{ matchLabel(r.match) }}</span>
-              <button class="page-btn glass sm sbom-inspect-btn" @click="inspectFromResult(r.image)">
+              <button type="button" class="page-btn glass sm sbom-inspect-btn" @click="inspectFromResult(r.image)">
                 Inspect SBOM
               </button>
             </div>
@@ -218,13 +220,17 @@ const error = ref('');
 const result = ref(null);
 const coverage = computed(() => coverageSummary(result.value?.coverage));
 
+let searchSeq = 0;
 async function search() {
+  if (loading.value) return;
   const check = validateSbomQuery(form);
   errors.value = check.errors;
   if (!check.ok) return;
+  const seq = ++searchSeq;
   loading.value = true;
   error.value = '';
   const res = await api(`/api/sbom/search?${sbomQueryString(form)}`);
+  if (seq !== searchSeq) return;
   loading.value = false;
   if (!res.ok) {
     error.value = res.error;
@@ -248,15 +254,18 @@ const filteredImagePkgs = computed(() =>
   filterImagePackages(imageSbom.value?.packages, { query: pkgQuery.value, type: pkgType.value }),
 );
 
+let imageSeq = 0;
 async function loadImageSbom() {
   const check = validateImageSbomQuery(imageForm.image);
   imageErrorInput.value = check.error;
   if (!check.ok) return;
+  const seq = ++imageSeq;
   imageLoading.value = true;
   imageError.value = '';
   pkgQuery.value = '';
   pkgType.value = 'all';
   const res = await api(imageSbomUrl(check.image));
+  if (seq !== imageSeq) return;
   imageLoading.value = false;
   if (!res.ok) {
     imageError.value = res.error;
@@ -267,6 +276,7 @@ async function loadImageSbom() {
 }
 
 async function downloadCycloneDx() {
+  if (downloading.value) return;
   const check = validateImageSbomQuery(imageForm.image);
   imageErrorInput.value = check.error;
   if (!check.ok) return;

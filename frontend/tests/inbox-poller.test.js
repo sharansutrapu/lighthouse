@@ -257,6 +257,31 @@ test('a failed refresh keeps the last good numbers and says what went wrong', as
   assert.equal(inboxState.error, 'The server is unreachable.');
 });
 
+test('a slow answer for a user who has since signed out never reaches the next user', async (context) => {
+  const pending = [];
+  context.mock.method(globalThis, 'fetch', () => new Promise((resolve) => pending.push(resolve)));
+  const slow = refreshSummary();
+  await flush();
+  resetInboxState(); // sign-out or another person signing in
+  pending[0](answer(200, goodSummary));
+  await slow;
+  assert.equal(inboxState.summary, null, 'the previous user\'s numbers must not appear');
+  assert.equal(inboxState.loaded, false);
+});
+
+test('an older answer that arrives after a newer one does not overwrite it', async (context) => {
+  const pending = [];
+  context.mock.method(globalThis, 'fetch', () => new Promise((resolve) => pending.push(resolve)));
+  const older = refreshSummary();
+  const newer = refreshSummary();
+  await flush();
+  pending[1](answer(200, { ...goodSummary, open_total: 1 }));
+  await newer;
+  pending[0](answer(200, { ...goodSummary, open_total: 3 }));
+  await older;
+  assert.equal(inboxState.summary.open_total, 1, 'the fresher count wins');
+});
+
 test('a session that has ended stops the polling and forgets the numbers', async (context) => {
   context.mock.method(globalThis, 'fetch', async () => answer(200, goodSummary));
   startInboxPolling();

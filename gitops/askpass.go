@@ -27,7 +27,8 @@ func writeAskPassHelper() (path string, cleanup func(), err error) {
 	cleanup = func() { _ = os.RemoveAll(dir) }
 
 	path = filepath.Join(dir, "askpass.sh")
-	if err := os.WriteFile(path, []byte(askPassScript), 0o700); err != nil {
+	// The helper must be executable by git, hence 0700 (the directory is private).
+	if err := os.WriteFile(path, []byte(askPassScript), 0o700); err != nil { // #nosec G306
 		cleanup()
 		return "", func() {}, err
 	}

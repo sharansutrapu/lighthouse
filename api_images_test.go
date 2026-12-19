@@ -111,6 +111,45 @@ func TestImagesHandlers_ErrorsAndFlags(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 }
 
+func TestImagesHandlers_RestrictedCallerLimits(t *testing.T) {
+	prevDelete := CanDelete
+	t.Cleanup(func() { CanDelete = prevDelete })
+	cli := mockDockerClientWithRoundTripper(t, mockHandlerForImages)
+	claims := &UserClaims{ID: 2, Username: "user", CanDelete: true}
+	e, g, _, _ := setupEchoWithClaimsHelper(claims)
+	RegisterImageRoutes(g, cli)
+
+	call := func(method, target, body string) int {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	CanDelete = false
+	assert.Equal(t, http.StatusForbidden, call(http.MethodDelete, "/api/images/sha256:123456", ""), "the server's ALLOW_DELETE switch applies to non-administrators")
+
+	CanDelete = true
+	for _, body := range []string{`{}`, `{"all_unused":true}`, `{"remove_containers":true}`} {
+		assert.Equal(t, http.StatusForbidden, call(http.MethodPost, "/api/images/prune", body), "pruning is host-wide, so administrator-only: %s", body)
+	}
+
+	assert.Equal(t, http.StatusNotFound, call(http.MethodDelete, "/api/images/sha256:unknown", ""), "an image the caller cannot inspect or see is reported as missing")
+}
+
+func TestImagesHandlers_MalformedPruneBodyIsRejected(t *testing.T) {
+	cli := mockDockerClientWithRoundTripper(t, mockHandlerForImages)
+	e, g, _, _ := setupEchoWithClaimsHelper(&UserClaims{ID: 1, Username: "admin", IsAdmin: true})
+	RegisterImageRoutes(g, cli)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/images/prune", strings.NewReader(`{"all_unused": tru`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, "a body that cannot be read must not silently run the default prune")
+}
+
 func TestImagesHandlers_PruneRemoveContainers(t *testing.T) {
 	mockH := func(req *http.Request) (*http.Response, error) {
 		path := req.URL.Path

@@ -16,7 +16,7 @@
           </p>
         </div>
         <div class="hero-actions">
-          <router-link to="/health" class="dash-action-btn">
+          <router-link v-if="canViewHealth" to="/health" class="dash-action-btn">
             <AppIcon name="activity" />
             Diagnostics
           </router-link>
@@ -144,7 +144,7 @@
               <strong :style="{ color: statColor(cpuPercent) }">{{ cpuPercent.toFixed(1) }}%</strong>
             </div>
             <div class="host-track">
-              <div class="host-fill" :style="{ width: cpuPercent + '%', background: statColor(cpuPercent) }"></div>
+              <div class="host-fill" :style="{ width: Math.min(100, Math.max(0, cpuPercent)) + '%', background: statColor(cpuPercent) }"></div>
             </div>
             <span class="host-meta" v-if="sharedState.systemStats?.cores">
               {{ sharedState.systemStats.cores }} core{{ sharedState.systemStats.cores > 1 ? "s" : "" }}
@@ -158,7 +158,7 @@
             <div class="host-track">
               <div class="host-fill accent" :style="{ width: memPercent + '%' }"></div>
             </div>
-            <span class="host-meta">{{ memPercent.toFixed(0) }}% of {{ formatBytes(memTotal) }}</span>
+            <span class="host-meta">{{ memTotalBytes > 0 ? `${memPercent.toFixed(0)}% of ${formatBytes(memTotalBytes)}` : "Total memory unavailable" }}</span>
           </div>
         </div>
         <div class="metric-footer">
@@ -173,7 +173,7 @@
           <h2>Node topology</h2>
           <p class="toolbar-sub">Connected control-plane and spoke workloads</p>
         </div>
-        <router-link to="/nodes" class="dash-action-btn">Manage nodes</router-link>
+        <router-link v-if="sharedState.currentUser?.is_admin" to="/nodes" class="dash-action-btn">Manage nodes</router-link>
       </div>
       <div class="node-strip">
         <router-link
@@ -222,7 +222,7 @@
                 <strong>{{ formatBytes(c.memory || 0) }}</strong>
               </div>
               <div class="host-track">
-                <div class="host-fill accent" :style="{ width: Math.min(100, ((c.memory || 0) / (memTotal || 1)) * 100) + '%' }"></div>
+                <div class="host-fill accent" :style="{ width: Math.min(100, memTotalBytes > 0 ? ((c.memory || 0) / memTotalBytes) * 100 : 0) + '%' }"></div>
               </div>
             </div>
           </div>
@@ -241,7 +241,7 @@
       <div class="consumers-grid">
         <div v-for="c in vulnerableContainers" :key="c.id" class="metric-card consumer-card">
           <div class="consumer-header">
-            <strong class="consumer-name">{{ c.name.replace(/^\//, '') }}</strong>
+            <strong class="consumer-name">{{ (c.name || c.id || '').replace(/^\//, '') }}</strong>
             <span class="metric-badge" :class="c.state === 'running' ? 'success' : 'dim'">{{ c.state }}</span>
           </div>
           <div class="host-body">
@@ -274,6 +274,7 @@
         <div class="toolbar-left">
           <h2>{{ isHubMode ? "Hub Engine Resources" : "Storage & Networking" }}</h2>
           <p class="toolbar-sub">{{ isHubMode ? "Images, volumes, and networks on the control-plane host only" : "Docker engine resources overview" }}</p>
+          <p v-if="engineError" class="toolbar-sub" role="alert" style="color: var(--error);">{{ engineError }}</p>
         </div>
       </div>
       <div class="consumers-grid">
@@ -376,6 +377,7 @@
               type="button"
               class="filter-pill"
               :class="{ active: stateFilter === f.value }"
+              :aria-pressed="stateFilter === f.value"
               @click="stateFilter = f.value"
             >
               {{ f.label }}
@@ -384,7 +386,7 @@
           </div>
           <div class="search-box glass">
             <AppIcon name="search" :size="16" />
-            <input type="text" v-model="searchQuery" placeholder="Search..." />
+            <input type="text" v-model="searchQuery" aria-label="Search containers" placeholder="Search..." />
             <button v-if="searchQuery" type="button" class="search-clear" aria-label="Clear search" @click="searchQuery = ''">&times;</button>
           </div>
         </div>
@@ -406,18 +408,19 @@
 // CPU/memory, top resource consumers, most-vulnerable images) plus quick
 // links. Pulls container data from the shared useContainers() poll and fetches
 // images/volumes/networks and per-image vulnerability scan results itself.
-import { ref, computed, watch, onMounted } from "vue";
-import { showToast } from "../utils/sharedState";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import AppIcon from "../components/AppIcon.vue";
 import FeatureSlot from "../features/FeatureSlot.vue";
 import ContainerTable from "../components/ContainerTable.vue";
 import DiskReclaimModal from "../components/DiskReclaimModal.vue";
 import { useContainers } from "../composables/useContainers";
 import { sharedState, formatBytes } from "../utils/sharedState";
+import { apiFetch } from "../utils/apiFetch";
+import { parseScanResult } from "../features/supply/scanLogic.js";
 
 const diskReclaimModalOpen = ref(false);
-import { secureStorage } from "../utils/storage";
-import { apiFetch } from "../utils/apiFetch";
+let disposed = false;
+let refreshTimer = null;
 
 const stateFilter = ref("stopped");
 const searchQuery = ref("");
@@ -491,17 +494,27 @@ const hostStatusLabel = computed(() => {
   return "System running smoothly";
 });
 
-const cpuPercent = computed(() =>
-  parseFloat(sharedState.systemStats?.cpu || 0),
-);
+const cpuPercent = computed(() => {
+  const value = Number(sharedState.systemStats?.cpu);
+  return Number.isFinite(value) ? value : 0;
+});
 
-const memUsed = computed(() => sharedState.systemStats?.memory || 0);
-const memTotal = computed(() => sharedState.systemStats?.total_memory || 1);
+// The host figures start out as placeholder strings before the first poll.
+const memUsed = computed(() => {
+  const value = Number(sharedState.systemStats?.memory);
+  return Number.isFinite(value) ? value : 0;
+});
+const memTotalBytes = computed(() => {
+  const value = Number(sharedState.systemStats?.total_memory);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+});
 
 const memPercent = computed(() => {
-  if (!memTotal.value) return 0;
-  return Math.min(100, (memUsed.value / memTotal.value) * 100);
+  if (!memTotalBytes.value) return 0;
+  return Math.min(100, (memUsed.value / memTotalBytes.value) * 100);
 });
+
+const canViewHealth = computed(() => sharedState.currentUser?.is_admin === true || sharedState.currentUser?.can_view_system_health === true);
 
 const filters = computed(() => [
   { label: "All", value: "all", count: containers.value.length },
@@ -515,26 +528,21 @@ const topConsumers = computed(() => {
   const candidates = isHubMode.value
     ? containers.value.filter((container) => !container.is_remote)
     : containers.value;
-  const sorted = [...candidates].sort((a, b) => {
-    const aScore = (a.cpu || 0) + ((a.memory || 0) / (memTotal.value || 1)) * 100;
-    const bScore = (b.cpu || 0) + ((b.memory || 0) / (memTotal.value || 1)) * 100;
-    return bScore - aScore;
-  });
-  return sorted.slice(0, 3);
+  const total = memTotalBytes.value || 1;
+  const score = (c) => (c.cpu || 0) + ((c.memory || 0) / total) * 100;
+  return [...candidates].sort((a, b) => score(b) - score(a)).slice(0, 3);
 });
 
-// vulnerableContainers surfaces the top 3 running containers whose most
-// recent scan (from vulnScanData) found CRITICAL or HIGH findings.
-const vulnScanData = ref({});
+// vulnerableContainers surfaces the top 3 containers whose most recent scan
+// (scan results are stored per image) found CRITICAL or HIGH findings.
+const vulnScanByImage = ref({});
 const queriedScanImages = new Set();
 const vulnerableContainers = computed(() => {
   const list = [];
   for (const c of containers.value) {
-    if (vulnScanData.value[c.id]) {
-      const v = vulnScanData.value[c.id];
-      if (v.counts.CRITICAL > 0 || v.counts.HIGH > 0) {
-        list.push({ ...c, vulns: v.counts });
-      }
+    const v = vulnScanByImage.value[c.image];
+    if (v && (v.counts.CRITICAL > 0 || v.counts.HIGH > 0)) {
+      list.push({ ...c, vulns: v.counts });
     }
   }
   return list.sort((a, b) => {
@@ -543,49 +551,30 @@ const vulnerableContainers = computed(() => {
   }).slice(0, 3);
 });
 
-// parseScanResults tallies vulnerability counts by severity out of a raw
-// Trivy scan result blob.
-const parseScanResults = (data) => {
-  let counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
-  if (data && data.Results) {
-    for (const r of data.Results) {
-      if (r.Vulnerabilities) {
-        for (const v of r.Vulnerabilities) {
-          if (counts[v.Severity] !== undefined) counts[v.Severity]++;
-        }
-      }
-    }
-  }
-  return { counts };
-};
-
-// loadScans fetches the latest stored scan result for every visible
-// container's image (best-effort; a missing/failed scan is silently skipped).
+// loadScans fetches the latest stored scan result once per image (best-effort;
+// a missing/failed scan is silently skipped).
 const loadScans = async () => {
-  const token = secureStorage.getItem('token');
-  const candidates = containers.value.filter((c) => c.capabilities?.scan !== false && !queriedScanImages.has(c.image));
-  const promises = candidates.map(async (c) => {
-    queriedScanImages.add(c.image);
+  const candidates = containers.value.filter((c) => c.image && c.capabilities?.scan !== false && !queriedScanImages.has(c.image));
+  const images = [...new Set(candidates.map((c) => c.image))];
+  await Promise.all(images.map(async (image) => {
+    queriedScanImages.add(image);
     try {
-      const res = await apiFetch(`/api/images/scans?image=${encodeURIComponent(c.image)}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) {
+      const res = await apiFetch(`/api/images/scans?image=${encodeURIComponent(image)}`);
+      if (res.ok && !disposed) {
         const text = await res.text();
         if (text && text.trim() !== '') {
-          const wrapper = JSON.parse(text);
-          const parsed = parseScanResults(JSON.parse(wrapper.result));
-          for (const matchingContainer of containers.value.filter((item) => item.image === c.image)) {
-            vulnScanData.value[matchingContainer.id] = parsed;
-          }
+          const parsed = parseScanResult(JSON.parse(text));
+          if (!parsed.error) vulnScanByImage.value = { ...vulnScanByImage.value, [image]: parsed };
         }
       }
-    } catch(e) {}
-  });
-  await Promise.all(promises);
+    } catch (e) {
+      // Allow a retry on a later container refresh.
+      queriedScanImages.delete(image);
+    }
+  }));
 };
 
-// Load vulnerability scan data once, the first time the container list becomes non-empty.
+// Scan data is fetched for each new image as it appears in the container list.
 watch(containers, (newVal) => {
   if (newVal && newVal.length > 0) {
     loadScans();
@@ -602,13 +591,20 @@ const statColor = (val) => {
 const images = ref([]);
 const volumes = ref([]);
 const networks = ref([]);
+const engineError = ref("");
+
+// In hub mode the engine lists cover every node; this panel is about the
+// control-plane host only.
+const localOnly = (list) => (isHubMode.value
+  ? list.filter((item) => !item.node_id || item.node_id === sharedState.localNodeId)
+  : list);
 
 const totalImageSize = computed(() => {
   return images.value.reduce((acc, img) => acc + (img.Size || 0), 0);
 });
 
 const unusedImagesCount = computed(() => {
-  const usedIds = new Set(containers.value.map(c => c.ImageID || c.imageId || c.image_id));
+  const usedIds = new Set(containers.value.map(c => c.image_id || c.ImageID || c.imageId));
   return images.value.filter(img => !usedIds.has(img.Id)).length;
 });
 
@@ -629,26 +625,34 @@ const fetchEngineResources = async () => {
       apiFetch('/api/volumes'),
       apiFetch('/api/networks')
     ]);
-    
+    if (disposed) return;
+    const failed = [];
+
     if (imgRes.ok) {
       const data = await imgRes.json();
-      images.value = Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []);
-    }
+      images.value = localOnly(Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []));
+    } else failed.push('images');
     if (volRes.ok) {
       const data = await volRes.json();
-      volumes.value = Array.isArray(data?.Volumes) ? data.Volumes : (Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []));
-    }
+      volumes.value = localOnly(Array.isArray(data?.Volumes) ? data.Volumes : (Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : [])));
+    } else failed.push('volumes');
     if (netRes.ok) {
       const data = await netRes.json();
-      networks.value = Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []);
-    }
+      networks.value = localOnly(Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []));
+    } else failed.push('networks');
+    engineError.value = failed.length ? `Could not load ${failed.join(', ')}.` : "";
   } catch (err) {
-    console.error('Failed to fetch engine resources', err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    if (!disposed) engineError.value = "Could not load Docker engine resources. The server could not be reached.";
   }
 };
 
 onMounted(() => {
   fetchEngineResources();
+});
+
+onUnmounted(() => {
+  disposed = true;
+  if (refreshTimer) clearTimeout(refreshTimer);
 });
 
 const isRefreshing = ref(false);
@@ -665,7 +669,7 @@ const refresh = async () => {
   ]);
   
   // Give a minimum 500ms spin time so the user actually sees the feedback
-  setTimeout(() => {
+  refreshTimer = setTimeout(() => {
     isRefreshing.value = false;
   }, 500);
 };

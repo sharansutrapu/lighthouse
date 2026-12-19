@@ -3,8 +3,11 @@
 
     <!-- ── Toolbar ──────────────────────────────────────────────────────────── -->
     <div class="page-toolbar alerts-toolbar">
-      <div class="tab-switcher">
+      <div class="tab-switcher" role="tablist" aria-label="Alert views">
         <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'rules' ? 'true' : 'false'"
           class="tab-btn"
           :class="{ active: activeTab === 'rules' }"
           @click="activeTab = 'rules'"
@@ -16,6 +19,9 @@
           <span class="tab-count" v-if="rules.length">{{ rules.length }}</span>
         </button>
         <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'history' ? 'true' : 'false'"
           class="tab-btn"
           :class="{ active: activeTab === 'history' }"
           @click="activeTab = 'history'; fetchHistory()"
@@ -31,6 +37,9 @@
         <button
           v-for="t in extraTabs"
           :key="t.key"
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === t.tab.id ? 'true' : 'false'"
           class="tab-btn"
           :class="{ active: activeTab === t.tab.id }"
           @click="activeTab = t.tab.id"
@@ -40,14 +49,14 @@
       </div>
 
       <div class="toolbar-right">
-        <button v-if="activeTab === 'rules' && selectedRules.length > 0" @click="showBulkModal = true" class="page-btn" style="color: var(--accent); border-color: rgba(var(--accent-rgb), 0.2);" data-tooltip="Bulk Update Channels">
+        <button type="button" v-if="activeTab === 'rules' && selectedRules.length > 0" @click="showBulkModal = true" class="page-btn" style="color: var(--accent); border-color: rgba(var(--accent-rgb), 0.2);" data-tooltip="Bulk Update Channels">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3">
             <path d="M12 20h9"></path>
             <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
           </svg>
           Bulk Channels ({{ selectedRules.length }})
         </button>
-        <button v-if="activeTab === 'rules'" @click="loadRules" class="page-btn" :disabled="loading" data-tooltip="Refresh">
+        <button type="button" v-if="activeTab === 'rules'" @click="loadRules" class="page-btn" :disabled="loading" data-tooltip="Refresh">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3"
             :class="{ rotating: loading }">
             <polyline points="23 4 23 10 17 10"/>
@@ -55,7 +64,7 @@
           </svg>
           Refresh
         </button>
-        <button v-if="activeTab === 'history'" @click="fetchHistory" class="page-btn" :disabled="historyLoading" data-tooltip="Refresh">
+        <button type="button" v-if="activeTab === 'history'" @click="fetchHistory" class="page-btn" :disabled="historyLoading" data-tooltip="Refresh">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3"
             :class="{ rotating: historyLoading }">
             <polyline points="23 4 23 10 17 10"/>
@@ -63,7 +72,7 @@
           </svg>
           Refresh
         </button>
-        <button v-if="activeTab === 'history'" @click="showClearHistoryModal = true" class="page-btn" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.2);" :disabled="historyLoading" data-tooltip="Clear All History">
+        <button type="button" v-if="activeTab === 'history'" @click="showClearHistoryModal = true" class="page-btn" style="color: var(--error); border-color: rgba(var(--error-rgb), 0.2);" :disabled="historyLoading || !history.length" data-tooltip="Clear All History">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3">
             <polyline points="3 6 5 6 21 6"></polyline>
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -90,9 +99,10 @@
               <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
             </svg>
           </div>
-          <h4 class="empty-title">No Alert Rules</h4>
-          <p class="empty-text">Create your first rule to start receiving notifications when containers crash or log patterns match.</p>
-          <button @click="openCreateModal" class="btn-primary mt-4">
+          <h4 class="empty-title">{{ rulesError ? "Could not load alert rules" : "No Alert Rules" }}</h4>
+          <p class="empty-text">{{ rulesError || "Create your first rule to start receiving notifications when containers crash or log patterns match." }}</p>
+          <button v-if="rulesError" type="button" @click="loadRules" class="btn-secondary mt-4">Retry</button>
+          <button v-else type="button" @click="openCreateModal" class="btn-primary mt-4">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3">
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
             </svg>
@@ -107,7 +117,7 @@
           <thead>
             <tr>
               <th style="width: 40px;">
-                <input type="checkbox" v-model="selectAllRules" @change="toggleSelectAllRules" class="premium-checkbox" />
+                <input type="checkbox" v-model="selectAllRules" @change="toggleSelectAllRules" class="premium-checkbox" aria-label="Select all rules" />
               </th>
               <th>Rule Name</th>
               <th>Criteria Tags</th>
@@ -119,7 +129,7 @@
           <tbody>
             <tr v-for="rule in rules" :key="rule.id" :class="{ 'disabled-row': !rule.enabled }">
               <td>
-                <input type="checkbox" :value="rule.id" v-model="selectedRules" class="premium-checkbox" />
+                <input type="checkbox" :value="rule.id" v-model="selectedRules" class="premium-checkbox" :aria-label="`Select rule ${rule.name}`" />
               </td>
               <td data-label="Rule Name">
                 <div class="user-cell">
@@ -168,25 +178,29 @@
               </td>
               <td data-label="Status">
                 <button
+                  type="button"
                   class="toggle-switch"
                   style="margin: 0;"
                   :class="{ on: rule.enabled }"
+                  role="switch"
+                  :aria-checked="rule.enabled ? 'true' : 'false'"
+                  :disabled="togglingRuleId === rule.id"
                   @click="toggleRule(rule)"
                   :data-tooltip="rule.enabled ? 'Disable rule' : 'Enable rule'"
-                  :aria-label="rule.enabled ? 'Disable rule' : 'Enable rule'"
+                  :aria-label="`${rule.enabled ? 'Disable' : 'Enable'} rule ${rule.name}`"
                 >
                   <span class="toggle-thumb"/>
                 </button>
               </td>
               <td class="text-right" data-label="Actions">
                 <div class="action-group justify-end">
-                  <button @click="openEditModal(rule)" class="icon-btn" data-tooltip="Edit rule">
+                  <button type="button" @click="openEditModal(rule)" class="icon-btn" data-tooltip="Edit rule" :aria-label="`Edit rule ${rule.name}`">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
                       <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
                       <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
                     </svg>
                   </button>
-                  <button @click="confirmDelete(rule)" class="icon-btn stop" data-tooltip="Delete rule">
+                  <button type="button" @click="confirmDelete(rule)" class="icon-btn stop" data-tooltip="Delete rule" :aria-label="`Delete rule ${rule.name}`">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
                       <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
                       <path d="M10 11v6"/><path d="M14 11v6"/>
@@ -207,7 +221,7 @@
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="3">
             <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
           </svg>
-          <input v-model="historySearch" type="text" placeholder="Filter by container or details…"/>
+          <input v-model="historySearch" type="text" placeholder="Filter by container or details…" aria-label="Filter alert history"/>
         </div>
       </div>
 
@@ -251,7 +265,7 @@
               <td class="message-cell">
                 <div style="display: flex; align-items: center; justify-content: space-between;">
                   <p class="truncate-msg" :title="entry.details" style="margin: 0;">{{ entry.details }}</p>
-                  <button @click="openDetailsModal(entry)" class="icon-btn" data-tooltip="View full details" style="margin-left: 0.5rem; flex-shrink: 0;">
+                  <button type="button" @click="openDetailsModal(entry)" class="icon-btn" data-tooltip="View full details" aria-label="View full details" style="margin-left: 0.5rem; flex-shrink: 0;">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
                       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
                       <circle cx="12" cy="12" r="3"></circle>
@@ -271,8 +285,11 @@
                         <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
                       </svg>
                     </div>
-                    <h4 class="empty-title">No Alert History</h4>
-                    <p class="empty-text">No notifications have fired yet. History will appear here once rules trigger.</p>
+                    <p v-if="historyLoading" class="empty-text" role="status">Loading alert history…</p>
+                    <template v-else>
+                    <h4 class="empty-title">{{ historyError ? "Could not load alert history" : "No Alert History" }}</h4>
+                    <p class="empty-text">{{ historyError || "No notifications have fired yet. History will appear here once rules trigger." }}</p>
+                    </template>
                   </div>
                 </div>
               </td>
@@ -292,8 +309,8 @@
     <!-- ────────────────────────────────────────────────────────────────────── -->
     <Teleport to="body">
       <Transition name="modal-bounce">
-        <div v-if="showModal" class="modal-overlay" @mousedown.self="showModal = false">
-          <div class="modal-card alert-editor glass shadow-2xl">
+        <div v-if="showModal" class="modal-overlay" role="presentation" @keydown="editorModalA11y.onKeydown">
+          <form ref="editorDialogRef" class="modal-card alert-editor glass shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="alert-editor-title" tabindex="-1" novalidate @submit.prevent="saveRule">
             <!-- Header -->
             <div class="modal-card-header">
               <div class="header-content">
@@ -304,7 +321,7 @@
                 </div>
                 <div class="header-copy">
                   <div class="header-title-row">
-                    <h3 class="modal-title">{{ editingRule ? 'Edit Alert Rule' : 'New Alert Rule' }}</h3>
+                    <h3 id="alert-editor-title" class="modal-title">{{ editingRule ? 'Edit Alert Rule' : 'New Alert Rule' }}</h3>
                   </div>
                   <p class="modal-subtitle">Configure notification criteria and delivery channel</p>
                 </div>
@@ -316,10 +333,10 @@
                   <div class="toggle-rail">
                     <div class="toggle-handle"></div>
                   </div>
-                  <input type="checkbox" v-model="form.enabled" style="display: none" />
+                  <input type="checkbox" v-model="form.enabled" class="pill-input" />
                 </label>
               </div>
-              <button class="close-btn" @click="closeModal" style="margin-left: 1rem;">×</button>
+              <button type="button" class="close-btn" @click="closeModal" aria-label="Close" style="margin-left: 1rem;">×</button>
             </div>
 
             <!-- Editor Shell -->
@@ -329,6 +346,7 @@
                 <button
                   v-for="sec in editorSections"
                   :key="sec.id"
+                  type="button"
                   class="editor-nav-btn"
                   :class="{ active: activeSection === sec.id }"
                   @click.prevent="scrollToSection(sec.id)"
@@ -343,7 +361,7 @@
 
               <!-- Right Body -->
               <div class="editor-body" ref="editorBodyRef" @scroll.passive="syncActiveSection">
-                <div v-if="formError" class="form-error">{{ formError }}</div>
+                <div v-if="formError" class="form-error" role="alert">{{ formError }}</div>
 
                 <!-- Section 1: Basics -->
                 <section id="section-basics" class="editor-section">
@@ -355,22 +373,25 @@
                   </div>
                   
                   <div class="input-group">
-                    <label class="label-caps">Rule Name <span class="req">*</span></label>
+                    <label class="label-caps" for="rule-name">Rule Name <span class="req">*</span></label>
                     <input
+                      id="rule-name"
                       v-model="form.name"
                       type="text"
                       class="premium-input"
                       placeholder="e.g. Nginx crash alert"
-                      autofocus
+                      maxlength="100"
+                      required
                     />
                   </div>
 
                   <div class="input-group">
-                    <label class="label-caps">
+                    <label class="label-caps" for="rule-pattern">
                       Container Name Pattern <span class="req">*</span>
                       <span class="label-hint">(Go regex)</span>
                     </label>
                     <input
+                      id="rule-pattern"
                       v-model="form.container_pattern"
                       type="text"
                       class="premium-input mono"
@@ -393,33 +414,33 @@
                   <div class="input-group">
                     <label class="label-caps">Container Lifecycle Triggers</label>
                     <div class="checkbox-row checkbox-grid" style="margin-bottom: 1rem;">
-                      <label class="choice-chip" :class="{ 'info active': form.events.die }">
-                        <input type="checkbox" v-model="form.events.die" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'info active': form.events.die }">
+                        <input type="checkbox" v-model="form.events.die" class="pill-input"/>
                         <strong>💀 Container Die</strong>
                         <span>Container crashes or stops</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'warning active': form.events.oom }">
-                        <input type="checkbox" v-model="form.events.oom" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'warning active': form.events.oom }">
+                        <input type="checkbox" v-model="form.events.oom" class="pill-input"/>
                         <strong>🔥 OOM Kill</strong>
                         <span>Out of memory kills</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'critical active': form.events.health_status }">
-                        <input type="checkbox" v-model="form.events.health_status" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'critical active': form.events.health_status }">
+                        <input type="checkbox" v-model="form.events.health_status" class="pill-input"/>
                         <strong>💔 Health Status</strong>
                         <span>Docker healthcheck fails</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'info active': form.events.restart }">
-                        <input type="checkbox" v-model="form.events.restart" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'info active': form.events.restart }">
+                        <input type="checkbox" v-model="form.events.restart" class="pill-input"/>
                         <strong>🔄 Container Restart</strong>
                         <span>Container enters restart loop</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'warning active': form.events.kill }">
-                        <input type="checkbox" v-model="form.events.kill" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'warning active': form.events.kill }">
+                        <input type="checkbox" v-model="form.events.kill" class="pill-input"/>
                         <strong>🔪 Container Kill</strong>
                         <span>Container forcefully killed</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'info active': form.events.stop }">
-                        <input type="checkbox" v-model="form.events.stop" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'info active': form.events.stop }">
+                        <input type="checkbox" v-model="form.events.stop" class="pill-input"/>
                         <strong>🛑 Container Stop</strong>
                         <span>Container stopped normally</span>
                       </label>
@@ -436,53 +457,53 @@
 
                     <label class="label-caps">System, Security & Delivery Triggers</label>
                     <div class="checkbox-row checkbox-grid">
-                      <label class="choice-chip" :class="{ 'info active': form.events.audit }">
-                        <input type="checkbox" v-model="form.events.audit" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'info active': form.events.audit }">
+                        <input type="checkbox" v-model="form.events.audit" class="pill-input"/>
                         <strong>🛡️ System Audit</strong>
                         <span>Security & audit events</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'critical active': form.events.auth_failed }">
-                        <input type="checkbox" v-model="form.events.auth_failed" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'critical active': form.events.auth_failed }">
+                        <input type="checkbox" v-model="form.events.auth_failed" class="pill-input"/>
                         <strong>🚨 Auth Failed</strong>
                         <span>Multiple failed logins</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'warning active': form.events.vulnerability_found }">
-                        <input type="checkbox" v-model="form.events.vulnerability_found" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'warning active': form.events.vulnerability_found }">
+                        <input type="checkbox" v-model="form.events.vulnerability_found" class="pill-input"/>
                         <strong>🦠 Vulnerability Found</strong>
                         <span>Critical/High CVEs discovered</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'warning active': form.events.image_pull_error }">
-                        <input type="checkbox" v-model="form.events.image_pull_error" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'warning active': form.events.image_pull_error }">
+                        <input type="checkbox" v-model="form.events.image_pull_error" class="pill-input"/>
                         <strong>📥 Image Pull Error</strong>
                         <span>Image pull backoff</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'info active': form.events.gitops_success }">
-                        <input type="checkbox" v-model="form.events.gitops_success" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'info active': form.events.gitops_success }">
+                        <input type="checkbox" v-model="form.events.gitops_success" class="pill-input"/>
                         <strong>🚀 GitOps Sync Success</strong>
                         <span>Deployment successful</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'critical active': form.events.gitops_failed }">
-                        <input type="checkbox" v-model="form.events.gitops_failed" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'critical active': form.events.gitops_failed }">
+                        <input type="checkbox" v-model="form.events.gitops_failed" class="pill-input"/>
                         <strong>❌ GitOps Sync Failed</strong>
                         <span>Deployment failed</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'critical active': form.events.deployment_failed }">
-                        <input type="checkbox" v-model="form.events.deployment_failed" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'critical active': form.events.deployment_failed }">
+                        <input type="checkbox" v-model="form.events.deployment_failed" class="pill-input"/>
                         <strong>💔 Deployment Failed</strong>
                         <span>General deployment failure</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'info active': form.events.backup_success }">
-                        <input type="checkbox" v-model="form.events.backup_success" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'info active': form.events.backup_success }">
+                        <input type="checkbox" v-model="form.events.backup_success" class="pill-input"/>
                         <strong>💾 Backup Success</strong>
                         <span>Automated backup completed</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'critical active': form.events.backup_failed }">
-                        <input type="checkbox" v-model="form.events.backup_failed" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'critical active': form.events.backup_failed }">
+                        <input type="checkbox" v-model="form.events.backup_failed" class="pill-input"/>
                         <strong>⚠️ Backup Failed</strong>
                         <span>Automated backup failed</span>
                       </label>
-                      <label class="choice-chip" :class="{ 'critical active': form.events.node_offline }">
-                        <input type="checkbox" v-model="form.events.node_offline" style="display:none"/>
+                      <label class="choice-chip focusable" :class="{ 'critical active': form.events.node_offline }">
+                        <input type="checkbox" v-model="form.events.node_offline" class="pill-input"/>
                         <strong>🔌 Node Offline</strong>
                         <span>Hub: a node stayed disconnected</span>
                       </label>
@@ -491,11 +512,12 @@
 
                   <!-- Logs -->
                   <div class="input-group">
-                    <label class="label-caps">
+                    <label class="label-caps" for="rule-log-pattern">
                       Log Keyword Regex
                       <span class="label-hint">(optional)</span>
                     </label>
                     <input
+                      id="rule-log-pattern"
                       v-model="form.log_pattern"
                       type="text"
                       class="premium-input mono"
@@ -506,11 +528,12 @@
                   <!-- Metrics -->
                   <div class="form-grid dual">
                     <div class="input-group">
-                      <label class="label-caps">
+                      <label class="label-caps" for="rule-cpu-threshold">
                         CPU Threshold (%)
                         <span class="label-hint">(0 to disable)</span>
                       </label>
                       <input
+                        id="rule-cpu-threshold"
                         v-model.number="form.metric_cpu_threshold"
                         type="number"
                         step="0.01"
@@ -580,28 +603,28 @@
                   </div>
                   
                   <div class="events-group">
-                    <label class="check-pill" :class="{ active: form.enable_slack }">
-                      <input type="checkbox" v-model="form.enable_slack" style="display:none"/>
+                    <label class="check-pill focusable" :class="{ active: form.enable_slack }">
+                      <input type="checkbox" v-model="form.enable_slack" class="pill-input"/>
                       <span class="check-dot" :class="{ on: form.enable_slack }"/>
                       Slack
                     </label>
-                    <label class="check-pill" :class="{ active: form.enable_msteams }">
-                      <input type="checkbox" v-model="form.enable_msteams" style="display:none"/>
+                    <label class="check-pill focusable" :class="{ active: form.enable_msteams }">
+                      <input type="checkbox" v-model="form.enable_msteams" class="pill-input"/>
                       <span class="check-dot" :class="{ on: form.enable_msteams }"/>
                       MS Teams
                     </label>
-                    <label class="check-pill" :class="{ active: form.enable_gchat }">
-                      <input type="checkbox" v-model="form.enable_gchat" style="display:none"/>
+                    <label class="check-pill focusable" :class="{ active: form.enable_gchat }">
+                      <input type="checkbox" v-model="form.enable_gchat" class="pill-input"/>
                       <span class="check-dot" :class="{ on: form.enable_gchat }"/>
                       GChat
                     </label>
-                    <label class="check-pill" :class="{ active: form.enable_generic_webhook }">
-                      <input type="checkbox" v-model="form.enable_generic_webhook" style="display:none"/>
+                    <label class="check-pill focusable" :class="{ active: form.enable_generic_webhook }">
+                      <input type="checkbox" v-model="form.enable_generic_webhook" class="pill-input"/>
                       <span class="check-dot" :class="{ on: form.enable_generic_webhook }"/>
                       Generic
                     </label>
-                    <label class="check-pill" :class="{ active: form.enable_email }">
-                      <input type="checkbox" v-model="form.enable_email" style="display:none"/>
+                    <label class="check-pill focusable" :class="{ active: form.enable_email }">
+                      <input type="checkbox" v-model="form.enable_email" class="pill-input"/>
                       <span class="check-dot" :class="{ on: form.enable_email }"/>
                       Email
                     </label>
@@ -632,8 +655,8 @@
                     </div>
                   </div>
                   <div class="input-group">
-                    <label class="label-caps">Cooldown Window</label>
-                    <select v-model="form.cooldown_seconds" class="premium-input">
+                    <label class="label-caps" for="rule-cooldown">Cooldown Window</label>
+                    <select id="rule-cooldown" v-model="form.cooldown_seconds" class="premium-input">
                       <option :value="30">30 seconds</option>
                       <option :value="60">1 minute</option>
                       <option :value="300">5 minutes (default)</option>
@@ -649,16 +672,16 @@
 
             <!-- Footer -->
             <div class="modal-card-footer">
-              <button @click="closeModal" class="btn-secondary">Cancel</button>
-              <button @click="saveRule" class="btn-primary" :disabled="saving">
+              <button type="button" @click="closeModal" class="btn-secondary" :disabled="saving">Cancel</button>
+              <button type="submit" class="btn-primary" :disabled="saving">
                 <svg v-if="saving" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3"
                   class="rotating">
                   <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
                 </svg>
-                {{ editingRule ? 'Save Changes' : 'Create Rule' }}
+                {{ saving ? 'Saving…' : editingRule ? 'Save Changes' : 'Create Rule' }}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       </Transition>
     </Teleport>
@@ -666,21 +689,21 @@
     <!-- ── Delete Confirmation Modal ────────────────────────────────────────── -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showDeleteModal" class="modal-overlay" @mousedown.self="showDeleteModal = false">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showDeleteModal" class="modal-overlay" role="presentation" @mousedown.self="closeDeleteModal" @keydown="deleteModalA11y.onKeydown">
+          <div ref="deleteDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="alert-delete-title" aria-describedby="alert-delete-desc" tabindex="-1">
             <div class="modal-icon error">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>
             </div>
-            <h3>Delete Rule</h3>
-            <p>
+            <h3 id="alert-delete-title">Delete Rule</h3>
+            <p id="alert-delete-desc">
               Are you sure you want to delete <strong>{{ deletingRule?.name }}</strong>?<br>
               All alert history for this rule will be preserved but the rule will no longer fire.
             </p>
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button class="modal-btn cancel" @click="showDeleteModal = false">Cancel</button>
-              <button @click="deleteRule" class="modal-btn confirm error" :disabled="saving">
+              <button type="button" class="modal-btn cancel" @click="closeDeleteModal" :disabled="saving">Cancel</button>
+              <button type="button" @click="deleteRule" class="modal-btn confirm error" :disabled="saving">
                 {{ saving ? 'Deleting…' : 'Confirm delete' }}
               </button>
             </div>
@@ -692,21 +715,21 @@
     <!-- ── Clear History Confirmation Modal ─────────────────────────────────── -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showClearHistoryModal" class="modal-overlay" @mousedown.self="showClearHistoryModal = false">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showClearHistoryModal" class="modal-overlay" role="presentation" @mousedown.self="closeClearModal" @keydown="clearModalA11y.onKeydown">
+          <div ref="clearDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="alert-clear-title" aria-describedby="alert-clear-desc" tabindex="-1">
             <div class="modal-icon error">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>
             </div>
-            <h3>Clear All History</h3>
-            <p>
+            <h3 id="alert-clear-title">Clear All History</h3>
+            <p id="alert-clear-desc">
               Are you sure you want to delete all alert history?<br>
               This action cannot be undone.
             </p>
             <div class="modal-actions" style="margin-top: 1.5rem">
-              <button class="modal-btn cancel" @click="showClearHistoryModal = false">Cancel</button>
-              <button @click="clearAllHistory" class="modal-btn confirm error" :disabled="historyLoading">
+              <button type="button" class="modal-btn cancel" @click="closeClearModal" :disabled="historyLoading">Cancel</button>
+              <button type="button" @click="clearAllHistory" class="modal-btn confirm error" :disabled="historyLoading">
                 {{ historyLoading ? 'Clearing…' : 'Confirm clear' }}
               </button>
             </div>
@@ -718,39 +741,39 @@
     <!-- ── Bulk Update Modal ────────────────────────────────────────────────── -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showBulkModal" class="modal-overlay" @mousedown.self="showBulkModal = false">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showBulkModal" class="modal-overlay" role="presentation" @mousedown.self="closeBulkModal" @keydown="bulkModalA11y.onKeydown">
+          <div ref="bulkDialogRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="alert-bulk-title" tabindex="-1">
             <div class="modal-icon accent">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
                 <path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
               </svg>
             </div>
-            <h3>Bulk Update Channels</h3>
+            <h3 id="alert-bulk-title">Bulk Update Channels</h3>
             <p>Set the delivery channels for the {{ selectedRules.length }} selected alerts.</p>
             
             <div class="events-group" style="margin-top: 1.5rem; justify-content: center;">
-              <label class="check-pill" :class="{ active: bulkForm.enable_slack }">
-                <input type="checkbox" v-model="bulkForm.enable_slack" style="display:none"/>
+              <label class="check-pill focusable" :class="{ active: bulkForm.enable_slack }">
+                <input type="checkbox" v-model="bulkForm.enable_slack" class="pill-input"/>
                 <span class="check-dot" :class="{ on: bulkForm.enable_slack }"/>
                 Slack
               </label>
-              <label class="check-pill" :class="{ active: bulkForm.enable_msteams }">
-                <input type="checkbox" v-model="bulkForm.enable_msteams" style="display:none"/>
+              <label class="check-pill focusable" :class="{ active: bulkForm.enable_msteams }">
+                <input type="checkbox" v-model="bulkForm.enable_msteams" class="pill-input"/>
                 <span class="check-dot" :class="{ on: bulkForm.enable_msteams }"/>
                 MS Teams
               </label>
-              <label class="check-pill" :class="{ active: bulkForm.enable_gchat }">
-                <input type="checkbox" v-model="bulkForm.enable_gchat" style="display:none"/>
+              <label class="check-pill focusable" :class="{ active: bulkForm.enable_gchat }">
+                <input type="checkbox" v-model="bulkForm.enable_gchat" class="pill-input"/>
                 <span class="check-dot" :class="{ on: bulkForm.enable_gchat }"/>
                 GChat
               </label>
-              <label class="check-pill" :class="{ active: bulkForm.enable_generic_webhook }">
-                <input type="checkbox" v-model="bulkForm.enable_generic_webhook" style="display:none"/>
+              <label class="check-pill focusable" :class="{ active: bulkForm.enable_generic_webhook }">
+                <input type="checkbox" v-model="bulkForm.enable_generic_webhook" class="pill-input"/>
                 <span class="check-dot" :class="{ on: bulkForm.enable_generic_webhook }"/>
                 Generic
               </label>
-              <label class="check-pill" :class="{ active: bulkForm.enable_email }">
-                <input type="checkbox" v-model="bulkForm.enable_email" style="display:none"/>
+              <label class="check-pill focusable" :class="{ active: bulkForm.enable_email }">
+                <input type="checkbox" v-model="bulkForm.enable_email" class="pill-input"/>
                 <span class="check-dot" :class="{ on: bulkForm.enable_email }"/>
                 Email
               </label>
@@ -767,8 +790,8 @@
             </div>
 
             <div class="modal-actions" style="margin-top: 2rem">
-              <button class="modal-btn cancel" @click="showBulkModal = false">Cancel</button>
-              <button @click="bulkUpdateChannels" class="btn-primary" :disabled="saving">
+              <button type="button" class="modal-btn cancel" @click="closeBulkModal" :disabled="saving">Cancel</button>
+              <button type="button" @click="bulkUpdateChannels" class="btn-primary" :disabled="saving">
                 {{ saving ? 'Saving…' : 'Update All' }}
               </button>
             </div>
@@ -780,8 +803,8 @@
     <!-- ── View Details Modal ────────────────────────────────────────────────── -->
     <Teleport to="body">
       <Transition name="modal-bounce">
-        <div v-if="showDetailsModal" class="modal-overlay" @mousedown.self="showDetailsModal = false">
-          <div class="modal-card glass shadow-2xl" style="max-width:500px">
+        <div v-if="showDetailsModal" class="modal-overlay" role="presentation" @mousedown.self="showDetailsModal = false" @keydown="detailsModalA11y.onKeydown">
+          <div ref="detailsDialogRef" class="modal-card glass shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="alert-details-title" tabindex="-1" style="max-width:500px">
             <div class="modal-card-header">
               <div class="header-content">
                 <div class="header-icon accent">
@@ -791,11 +814,11 @@
                   </svg>
                 </div>
                 <div>
-                  <h3 class="modal-title">Alert Details</h3>
+                  <h3 id="alert-details-title" class="modal-title">Alert Details</h3>
                   <p class="modal-subtitle">Full summary of the triggered alert</p>
                 </div>
               </div>
-              <button class="close-btn" @click="showDetailsModal = false">×</button>
+              <button type="button" class="close-btn" @click="showDetailsModal = false" aria-label="Close">×</button>
             </div>
             <div class="modal-card-body" v-if="viewDetailsEntry">
               <div class="input-group">
@@ -812,20 +835,20 @@
               </div>
               <div class="input-group" style="margin-top: 1rem;">
                 <label class="label-caps">Details</label>
-                <textarea class="premium-input" style="height: 100px; resize: none;" readonly>{{ viewDetailsEntry.details }}</textarea>
+                <textarea class="premium-input" style="height: 100px; resize: none;" readonly aria-label="Alert details">{{ viewDetailsEntry.details }}</textarea>
               </div>
               <div class="input-group" style="margin-top: 1rem;">
                 <label class="label-caps">Delivery Status</label>
                 <div class="premium-input" style="display: flex; flex-direction: column; gap: 0.25rem;">
                   <span style="font-weight: 500;">Status: <span :class="{'text-error': viewDetailsEntry.delivery_status?.includes('Failed') || viewDetailsEntry.delivery_status?.includes('No Channels'), 'text-success': viewDetailsEntry.delivery_status?.includes('Success')}">{{ viewDetailsEntry.delivery_status || 'Pending' }}</span></span>
-                  <span style="font-size: 0.85rem; color: #a1a1aa;">Channel: {{ viewDetailsEntry.delivery_channel || 'None' }}</span>
+                  <span style="font-size: 0.85rem; color: var(--text-mute);">Channel: {{ viewDetailsEntry.delivery_channel || 'None' }}</span>
                 </div>
               </div>
               <!-- Slot "alert-history-detail": node, deliveries per destination and the silence shortcut -->
               <FeatureSlot name="alert-history-detail" :context="{ entry: viewDetailsEntry }" />
             </div>
             <div class="modal-card-footer">
-              <button @click="showDetailsModal = false" class="btn-primary" style="margin-left: auto;">Close</button>
+              <button type="button" @click="showDetailsModal = false" class="btn-primary" style="margin-left: auto;">Close</button>
             </div>
           </div>
         </div>
@@ -840,10 +863,10 @@
 // (die/oom/restart/etc.) and/or log-line patterns, then route notifications
 // to Slack/Teams/Google Chat/generic webhook/email, with per-rule cooldown
 // throttling. Also supports bulk channel updates across multiple rules.
-import { ref, computed, watch, onMounted } from 'vue';
-import { apiFetch } from '../utils/apiFetch';
-import { secureStorage } from '../utils/storage';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { apiFetch, getAPIError } from '../utils/apiFetch';
 import { showToast, sharedState } from '../utils/sharedState';
+import { useModalA11y } from './ui/useModalA11y.js';
 import FeatureSlot from '../features/FeatureSlot.vue';
 import { featureSlots } from '../features/registry';
 import { visibleSlots } from '../features/nav';
@@ -862,13 +885,11 @@ import {
   validateRuleExtras,
 } from '../features/alerting/helpers';
 
-// ── Auth ──────────────────────────────────────────────────────────────────────
-
 const emit = defineEmits(["update-count"]);
 
-const authHeaders = () => ({
-  Authorization: `Bearer ${secureStorage.getItem('token')}`,
-});
+let unmounted = false;
+let rulesSequence = 0;
+let historySequence = 0;
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -878,6 +899,9 @@ const extraTabs = computed(() => visibleSlots(featureSlots, 'alerts-tab', shared
 // The node an alert is about is only worth showing where there is more than one.
 const isHubMode = computed(() => sharedState.deploymentMode === 'hub');
 const loading     = ref(false);
+const rulesError  = ref('');
+const historyError = ref('');
+const togglingRuleId = ref(null);
 const saving      = ref(false);
 const rules       = ref([]);
 const history     = ref([]);
@@ -1029,59 +1053,72 @@ const filteredHistory = computed(() => {
 
 const apiBase = '/api/admin/alerts';
 
-// loadRules fetches all alert rules for the Rules tab.
+// loadRules fetches all alert rules for the Rules tab. A newer call supersedes
+// an older one still in flight.
 const loadRules = async () => {
+  const seq = ++rulesSequence;
   loading.value = true;
+  rulesError.value = '';
   try {
-    const res = await apiFetch(`${apiBase}/rules`, { headers: authHeaders() });
+    const res = await apiFetch(`${apiBase}/rules`);
+    if (seq !== rulesSequence || unmounted) return;
     if (res.ok) {
-      rules.value = await res.json();
+      const data = await res.json();
+      rules.value = Array.isArray(data) ? data : [];
+      const ids = new Set(rules.value.map((r) => r.id));
+      selectedRules.value = selectedRules.value.filter((id) => ids.has(id));
+      selectAllRules.value = rules.value.length > 0 && selectedRules.value.length === rules.value.length;
       emit("update-count", rules.value.length);
     } else {
-      showToast('Error', 'Failed to load alert rules', 'error');
+      rulesError.value = await getAPIError(res, 'Failed to load alert rules');
     }
-  } catch (e) {
-    showToast('Error', 'Network error loading rules', 'error');
+  } catch {
+    if (seq === rulesSequence && !unmounted) rulesError.value = 'Network error loading rules';
   } finally {
-    loading.value = false;
+    if (seq === rulesSequence) loading.value = false;
   }
 };
 
 // clearAllHistory permanently deletes every alert history entry.
 const clearAllHistory = async () => {
+  if (historyLoading.value) return;
   historyLoading.value = true;
   try {
-    const res = await apiFetch('/api/admin/alerts/history', {
-      method: 'DELETE',
-      headers: authHeaders()
-    });
+    const res = await apiFetch('/api/admin/alerts/history', { method: 'DELETE' });
     if (res.ok) {
       history.value = [];
+      showToast('Success', 'Alert history cleared', 'success');
+      showClearHistoryModal.value = false;
     } else {
-      console.error('Failed to clear history'); showToast('Error', 'An error occurred. Check console for details.', 'error');
+      showToast('Error', await getAPIError(res, 'Failed to clear alert history'), 'error');
     }
-  } catch (e) {
-    console.error('Error clearing history:', e); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    showToast('Error', 'Network error while clearing alert history', 'error');
   } finally {
     historyLoading.value = false;
-    showClearHistoryModal.value = false;
   }
 };
 
 // fetchHistory loads the most recent 200 fired-alert history entries.
 const fetchHistory = async () => {
+  const seq = ++historySequence;
   historyLoading.value = true;
+  historyError.value = '';
   try {
-    const res = await apiFetch(`${apiBase}/history?limit=200`, { headers: authHeaders() });
-    if (res.ok) history.value = await res.json();
-    else showToast('Error', 'Failed to load alert history', 'error');
-  } catch (e) {
-    showToast('Error', 'Network error loading history', 'error');
+    const res = await apiFetch(`${apiBase}/history?limit=200`);
+    if (seq !== historySequence || unmounted) return;
+    if (res.ok) {
+      const data = await res.json();
+      history.value = Array.isArray(data) ? data : [];
+    } else {
+      historyError.value = await getAPIError(res, 'Failed to load alert history');
+    }
+  } catch {
+    if (seq === historySequence && !unmounted) historyError.value = 'Network error loading history';
   } finally {
-    historyLoading.value = false;
+    if (seq === historySequence) historyLoading.value = false;
   }
 };
-
 // ── Modal helpers ─────────────────────────────────────────────────────────────
 
 // openCreateModal resets the rule form to defaults for creating a new rule.
@@ -1149,7 +1186,34 @@ const openEditModal = (rule) => {
   showModal.value = true;
 };
 
-const closeModal = () => { showModal.value = false; };
+const closeModal = () => {
+  if (saving.value) return;
+  showModal.value = false;
+};
+const closeDeleteModal = () => {
+  if (saving.value) return;
+  showDeleteModal.value = false;
+};
+const closeClearModal = () => {
+  if (historyLoading.value) return;
+  showClearHistoryModal.value = false;
+};
+const closeBulkModal = () => {
+  if (saving.value) return;
+  showBulkModal.value = false;
+};
+const closeDetailsModal = () => { showDetailsModal.value = false; };
+
+const editorDialogRef = ref(null);
+const deleteDialogRef = ref(null);
+const clearDialogRef = ref(null);
+const bulkDialogRef = ref(null);
+const detailsDialogRef = ref(null);
+const editorModalA11y = useModalA11y(showModal, editorDialogRef, { onClose: closeModal });
+const deleteModalA11y = useModalA11y(showDeleteModal, deleteDialogRef, { onClose: closeDeleteModal, initialFocus: '.modal-btn.cancel' });
+const clearModalA11y = useModalA11y(showClearHistoryModal, clearDialogRef, { onClose: closeClearModal, initialFocus: '.modal-btn.cancel' });
+const bulkModalA11y = useModalA11y(showBulkModal, bulkDialogRef, { onClose: closeBulkModal });
+const detailsModalA11y = useModalA11y(showDetailsModal, detailsDialogRef, { onClose: closeDetailsModal });
 
 // Build event_types string from checkboxes
 // buildEventTypes serializes the checked event checkboxes (and the event types
@@ -1162,9 +1226,6 @@ const validate = () => {
   if (!form.value.name.trim()) return 'Rule name is required.';
   if (!form.value.container_pattern.trim()) return 'Container pattern is required.';
 
-  if (form.value.enable_email) {
-    // Rely on global alerts_email_address configured in Settings.
-  }
   if (!anyChannelEnabled(form.value)) {
     return 'Select at least one delivery method.';
   }
@@ -1176,6 +1237,7 @@ const validate = () => {
 
 // saveRule creates or updates the rule (POST vs PUT based on editingRule).
 const saveRule = async () => {
+  if (saving.value) return;
   formError.value = validate();
   if (formError.value) return;
 
@@ -1201,16 +1263,16 @@ const saveRule = async () => {
     const url    = isEdit ? `${apiBase}/rules/${editingRule.value.id}` : `${apiBase}/rules`;
     const method = isEdit ? 'PUT' : 'POST';
 
-    const res = await apiFetch(url, { method, headers: authHeaders(), body });
+    const res = await apiFetch(url, { method, body });
     if (res.ok || res.status === 201) {
       showToast('Success', isEdit ? 'Rule updated' : 'Rule created', 'success');
+      saving.value = false;
       closeModal();
       await loadRules();
     } else {
-      const data = await res.json().catch(() => ({}));
-      formError.value = data.error || `Server returned ${res.status}`;
+      formError.value = await getAPIError(res, `Server returned ${res.status}`);
     }
-  } catch (e) {
+  } catch {
     formError.value = 'Network error — please try again.';
   } finally {
     saving.value = false;
@@ -1221,18 +1283,26 @@ const saveRule = async () => {
 
 // toggleRule flips a rule's enabled flag without opening the full editor.
 const toggleRule = async (rule) => {
+  if (togglingRuleId.value !== null) return;
+  togglingRuleId.value = rule.id;
   const next = !rule.enabled;
   const body = new FormData();
   body.append('enabled', String(next));
   try {
-    const res = await apiFetch(`${apiBase}/rules/${rule.id}/toggle`, {
-      method: 'PUT', headers: authHeaders(), body,
+    const res = await apiFetch(`${apiBase}/rules/${encodeURIComponent(rule.id)}/toggle`, {
+      method: 'PUT', body,
     });
     if (res.ok) {
       rule.enabled = next;
       showToast('Updated', `Rule "${rule.name}" ${next ? 'enabled' : 'disabled'}`, 'success');
+    } else {
+      showToast('Error', await getAPIError(res, 'Failed to toggle rule'), 'error');
     }
-  } catch { showToast('Error', 'Failed to toggle rule', 'error'); }
+  } catch {
+    showToast('Error', 'Failed to toggle rule', 'error');
+  } finally {
+    togglingRuleId.value = null;
+  }
 };
 
 // ── Delete ────────────────────────────────────────────────────────────────────
@@ -1242,12 +1312,11 @@ const confirmDelete = (rule) => { deletingRule.value = rule; showDeleteModal.val
 
 // deleteRule permanently removes the staged rule.
 const deleteRule = async () => {
-  if (!deletingRule.value) return;
+  if (!deletingRule.value || saving.value) return;
   saving.value = true;
   try {
-    const res = await apiFetch(`${apiBase}/rules/${deletingRule.value.id}`, {
+    const res = await apiFetch(`${apiBase}/rules/${encodeURIComponent(deletingRule.value.id)}`, {
       method: 'DELETE',
-      headers: authHeaders()
     });
     if (res.ok) {
       showToast('Success', 'Alert rule deleted', 'success');
@@ -1255,9 +1324,9 @@ const deleteRule = async () => {
       deletingRule.value = null;
       loadRules();
     } else {
-      showToast('Error', 'Failed to delete rule', 'error');
+      showToast('Error', await getAPIError(res, 'Failed to delete rule'), 'error');
     }
-  } catch (e) {
+  } catch {
     showToast('Error', 'Network error', 'error');
   } finally {
     saving.value = false;
@@ -1267,12 +1336,17 @@ const deleteRule = async () => {
 // bulkUpdateChannels applies the same delivery-channel selection to every
 // currently-selected rule in a single request.
 const bulkUpdateChannels = async () => {
-  if (selectedRules.value.length === 0) return;
+  if (selectedRules.value.length === 0 || saving.value) return;
+  // A rule must deliver somewhere (the rule editor enforces the same).
+  if (!anyChannelEnabled(bulkForm.value)) {
+    showToast('Error', 'Select at least one delivery method.', 'error');
+    return;
+  }
   saving.value = true;
   try {
     const res = await apiFetch(`${apiBase}/rules/bulk-channels`, {
       method: 'POST',
-      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         rule_ids: selectedRules.value,
         enable_slack: bulkForm.value.enable_slack,
@@ -1293,9 +1367,9 @@ const bulkUpdateChannels = async () => {
       selectAllRules.value = false;
       loadRules();
     } else {
-      showToast('Error', 'Failed to bulk update channels', 'error');
+      showToast('Error', await getAPIError(res, 'Failed to bulk update channels'), 'error');
     }
-  } catch (e) {
+  } catch {
     showToast('Error', 'Network error', 'error');
   } finally {
     saving.value = false;
@@ -1337,12 +1411,19 @@ const formatCooldown = (s) => {
   return `${Math.round(s / 3600)}h`;
 };
 
-const formatDate = (ts) => new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric' });
-const formatTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+const formatDate = (ts) => {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+};
+const formatTime = (ts) => {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+};
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 
 onMounted(loadRules);
+onUnmounted(() => { unmounted = true; });
 
 // ── Exposed API for parent ref ────────────────────────────────────────────────
 defineExpose({ openCreateModal });
@@ -2181,4 +2262,12 @@ select.premium-input { cursor: pointer; }
   color: var(--success);
 }
 
+
+.choice-chip.focusable { position: relative; }
+.choice-chip.focusable:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.premium-toggle:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 20px; }
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.modal-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.toggle-switch:disabled { opacity: 0.6; cursor: progress; }
 </style>

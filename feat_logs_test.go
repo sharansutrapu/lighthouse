@@ -372,3 +372,55 @@ func TestLogs_MCPNeverExposesPlatform(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res.IsError)
 }
+
+func TestLogs_DownloadDemultiplexesAndSanitizesFilename(t *testing.T) {
+	var framed bytes.Buffer
+	framed.Write(dockerLogFrame(1, "2026-01-01T00:00:01Z one\n"))
+	framed.Write(dockerLogFrame(2, "2026-01-01T00:00:02Z two\n"))
+	cli := mockDockerClientWithRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/logs") {
+			return makeResponse(http.StatusOK, framed.String()), nil
+		}
+		return makeResponse(http.StatusOK, `{"Id":"c1","Name":"/web","Config":{"Image":"nginx","Tty":false}}`), nil
+	})
+
+	e := echo.New()
+	rec := httptest.NewRecorder()
+	c := e.NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+	require.NoError(t, logsHandleBoundedDownload(c, cli, `we"b`))
+
+	assert.Equal(t, "2026-01-01T00:00:01Z one\n2026-01-01T00:00:02Z two\n", rec.Body.String(), "the Docker frame headers must not end up in the file")
+	assert.Equal(t, `attachment; filename="we_b_full.log"`, rec.Header().Get(echo.HeaderContentDisposition))
+}
+
+func TestLogs_StreamReaderTreatsByteCapAsTruncation(t *testing.T) {
+	var framed bytes.Buffer
+	for i := 0; i < 5; i++ {
+		framed.Write(dockerLogFrame(1, fmt.Sprintf("2026-01-01T00:00:0%dZ line %d\n", i, i)))
+	}
+	var lines []string
+	n, err := logsStreamReader(bytes.NewReader(framed.Bytes()), false, 100, func(l string) bool {
+		lines = append(lines, l)
+		return true
+	})
+	require.NoError(t, err, "a cap that cuts a frame in half is truncation, not a failure")
+	assert.EqualValues(t, 100, n)
+	assert.NotEmpty(t, lines)
+}
+
+func TestLogs_FilterLinesByTime(t *testing.T) {
+	lines := []string{
+		"2026-01-01T00:00:01Z early",
+		"  at stack.frame",
+		"2026-01-01T00:00:05Z inside",
+		"2026-01-01T00:00:09Z late",
+	}
+	since, err := logsParseCursor("2026-01-01T00:00:03Z")
+	require.NoError(t, err)
+	until, err := logsParseCursor("2026-01-01T00:00:06Z")
+	require.NoError(t, err)
+
+	got := logsFilterLinesByTime(lines, since, until)
+	assert.Equal(t, []string{"  at stack.frame", "2026-01-01T00:00:05Z inside"}, got)
+	assert.Equal(t, lines, logsFilterLinesByTime(lines, logsCursor{}, logsCursor{}))
+}

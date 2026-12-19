@@ -8,7 +8,7 @@
         </p>
       </div>
       <div class="header-actions up-row">
-        <button type="button" class="up-btn" @click="loadAll" :disabled="loading">Refresh</button>
+        <button type="button" class="up-btn" @click="loadAll" :disabled="loading">{{ loading ? 'Refreshing…' : 'Refresh' }}</button>
         <button type="button" class="up-btn up-btn-primary" @click="runCheck" :disabled="checking">
           {{ checking ? 'Checking registries…' : 'Check Updates' }}
         </button>
@@ -75,8 +75,10 @@
           <span class="up-muted">{{ plural(filteredCandidates.length, 'candidate') }}</span>
         </div>
 
-        <div v-if="filteredCandidates.length === 0" class="up-callout info">
-          No update candidates match the active filter. Click <strong>Check Updates</strong> to query upstream registries.
+        <div v-if="loading && candidates.length === 0" class="up-callout info" role="status">Loading update candidates…</div>
+        <div v-else-if="filteredCandidates.length === 0" class="up-callout info">
+          {{ candidates.length === 0 ? 'No update candidates have been recorded yet.' : 'No update candidates match the active filter.' }}
+          Click <strong>Check Updates</strong> to query upstream registries.
         </div>
 
         <div v-else class="up-table-wrap">
@@ -144,6 +146,7 @@
                       v-if="c.update_available && canApply"
                       type="button"
                       class="up-btn up-btn-primary up-btn-sm"
+                      :disabled="!!busyId"
                       @click="openApplyConfirm(c)"
                     >
                       Dry run &amp; Apply
@@ -152,9 +155,10 @@
                       v-if="c.update_available && c.status !== 'pending_approval'"
                       type="button"
                       class="up-btn up-btn-sm"
+                      :disabled="!!busyId"
                       @click="requestApproval(c)"
                     >
-                      Request approval
+                      {{ busyId === `req-${c.subject}` ? 'Requesting…' : 'Request approval' }}
                     </button>
                   </div>
                 </td>
@@ -210,7 +214,7 @@
                 <td style="text-align: right;">
                   <div class="up-row" style="justify-content: flex-end;">
                     <button type="button" class="up-btn up-btn-sm" @click="openPolicyModal(p)">Edit</button>
-                    <button type="button" class="up-btn up-btn-danger up-btn-sm" @click="deletePolicy(p)">Delete</button>
+                    <button type="button" class="up-btn up-btn-danger up-btn-sm" :disabled="!!busyId" @click="deletePolicy(p)">{{ busyId === `pol-${p.id}` ? 'Deleting…' : 'Delete' }}</button>
                   </div>
                 </td>
               </tr>
@@ -261,16 +265,16 @@
                     <button
                       type="button"
                       class="up-btn up-btn-primary up-btn-sm"
-                      :disabled="!canApproveUpdate(a, currentUser) || busyId === `app-${a.id}`"
+                      :disabled="!canApproveUpdate(a, currentUser) || !!busyId"
                       :title="canApproveUpdate(a, currentUser) ? 'Approve and apply update' : 'A different administrator must approve'"
                       @click="approveItem(a)"
                     >
-                      Approve &amp; Apply
+                      {{ busyId === `app-${a.id}` ? 'Working…' : 'Approve & Apply' }}
                     </button>
                     <button
                       type="button"
                       class="up-btn up-btn-danger up-btn-sm"
-                      :disabled="busyId === `app-${a.id}`"
+                      :disabled="!!busyId"
                       @click="denyItem(a)"
                     >
                       Deny
@@ -332,7 +336,7 @@
                     v-if="r.can_rollback && canApply"
                     type="button"
                     class="up-btn up-btn-danger up-btn-sm"
-                    :disabled="busyId === `rb-${r.id}`"
+                    :disabled="!!busyId"
                     @click="rollbackRun(r)"
                   >
                     {{ busyId === `rb-${r.id}` ? 'Rolling back…' : 'Rollback' }}
@@ -348,19 +352,28 @@
     </div>
 
     <!-- Dry-run & Apply Confirm Modal -->
-    <div v-if="applyModal.open" class="up-modal-backdrop" @click.self="applyModal.open = false">
-      <div class="up-modal up-stack" role="dialog" aria-modal="true" aria-label="Confirm container update">
+    <div v-if="applyModal.open" class="up-modal-backdrop" @mousedown.self="closeApply">
+      <div
+        ref="applyDialog"
+        class="up-modal up-stack"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="up-apply-title"
+        tabindex="-1"
+        @keydown.esc.stop="closeApply"
+        @keydown="trapApplyFocus"
+      >
         <div class="up-row between">
-          <h3 style="margin: 0;">Confirm Update: {{ applyModal.candidate?.subject }}</h3>
-          <button type="button" class="up-btn up-btn-sm" @click="applyModal.open = false">Close</button>
+          <h3 id="up-apply-title" style="margin: 0;">Confirm Update: {{ applyModal.candidate?.subject }}</h3>
+          <button type="button" class="up-btn up-btn-sm" :disabled="applyModal.applying" @click="closeApply">Close</button>
         </div>
         <div class="up-mono">
           {{ applyModal.candidate?.image }} ({{ shortDigest(applyModal.candidate?.current_digest) }} → {{ shortDigest(applyModal.candidate?.new_digest) }})
         </div>
-        <div v-if="applyModal.loading" class="up-callout info">Running dry-run preflight &amp; plan…</div>
+        <div v-if="applyModal.loading" class="up-callout info" role="status">Running dry-run preflight &amp; plan…</div>
         <template v-else>
           <div v-if="applyModal.plan" class="up-callout info">{{ applyModal.plan }}</div>
-          <div v-if="applyModal.error" class="up-callout bad">{{ applyModal.error }}</div>
+          <div v-if="applyModal.error" class="up-callout bad" role="alert">{{ applyModal.error }}</div>
           <ul v-if="applyModal.findings.length" style="margin: 0; padding-left: 1.1rem;">
             <li v-for="(f, i) in applyModal.findings" :key="i" style="font-size: 0.84rem; margin-bottom: 0.25rem;">
               <span class="up-pill" :class="f.severity === 'block' ? 'error' : f.severity === 'warn' ? 'warning' : 'info'">{{ f.severity }}</span>
@@ -368,17 +381,17 @@
             </li>
           </ul>
           <label v-if="isAdmin" class="up-row" style="font-size: 0.82rem;">
-            <input type="checkbox" v-model="applyModal.ignoreGate" />
+            <input type="checkbox" v-model="applyModal.ignoreGate" :disabled="applyModal.applying" />
             <span>Override vulnerability gate blocks (admin)</span>
           </label>
         </template>
         <div class="up-row" style="justify-content: flex-end;">
-          <button type="button" class="up-btn" @click="applyModal.open = false">Cancel</button>
+          <button type="button" class="up-btn" :disabled="applyModal.applying" @click="closeApply">Cancel</button>
           <button
             v-if="applyModal.canForce && isAdmin"
             type="button"
             class="up-btn up-btn-danger"
-            :disabled="applyModal.applying"
+            :disabled="applyModal.applying || applyModal.loading"
             @click="confirmApply(true)"
           >
             Override &amp; Apply
@@ -396,28 +409,37 @@
     </div>
 
     <!-- Policy Create / Edit Modal -->
-    <div v-if="policyModal.open" class="up-modal-backdrop" @click.self="policyModal.open = false">
-      <div class="up-modal up-stack" role="dialog" aria-modal="true" aria-label="Edit update policy">
+    <div v-if="policyModal.open" class="up-modal-backdrop" @mousedown.self="closePolicy">
+      <div
+        ref="policyDialog"
+        class="up-modal up-stack"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="up-policy-title"
+        tabindex="-1"
+        @keydown.esc.stop="closePolicy"
+        @keydown="trapPolicyFocus"
+      >
         <div class="up-row between">
-          <h3 style="margin: 0;">{{ policyModal.id ? 'Edit Update Policy' : 'New Update Policy' }}</h3>
-          <button type="button" class="up-btn up-btn-sm" @click="policyModal.open = false">Close</button>
+          <h3 id="up-policy-title" style="margin: 0;">{{ policyModal.id ? 'Edit Update Policy' : 'New Update Policy' }}</h3>
+          <button type="button" class="up-btn up-btn-sm" :disabled="policyModal.saving" @click="closePolicy">Close</button>
         </div>
         <div class="up-grid-2">
           <div class="up-field">
-            <label>Scope</label>
-            <select v-model="policyModal.form.scope" class="up-input">
+            <label for="up-pol-scope">Scope</label>
+            <select id="up-pol-scope" v-model="policyModal.form.scope" class="up-input">
               <option value="container">Container</option>
               <option value="stack">Stack</option>
               <option value="label">Label (key=value)</option>
             </select>
           </div>
           <div class="up-field">
-            <label>Subject</label>
-            <input v-model="policyModal.form.subject" class="up-input" placeholder="e.g. web, myapp, or env=prod" />
+            <label for="up-pol-subject">Subject</label>
+            <input id="up-pol-subject" v-model="policyModal.form.subject" class="up-input" placeholder="e.g. web, myapp, or env=prod" autocomplete="off" />
           </div>
           <div class="up-field">
-            <label>Mode</label>
-            <select v-model="policyModal.form.mode" class="up-input">
+            <label for="up-pol-mode">Mode</label>
+            <select id="up-pol-mode" v-model="policyModal.form.mode" class="up-input">
               <option value="notify">Notify</option>
               <option value="auto">Auto</option>
               <option value="approval">Approval</option>
@@ -425,8 +447,8 @@
             </select>
           </div>
           <div class="up-field">
-            <label>Version Pin</label>
-            <select v-model="policyModal.form.pin" class="up-input">
+            <label for="up-pol-pin">Version Pin</label>
+            <select id="up-pol-pin" v-model="policyModal.form.pin" class="up-input">
               <option value="none">No pin (all updates)</option>
               <option value="major-lock">Lock major (minor &amp; patch)</option>
               <option value="minor">Lock minor (patch &amp; digest)</option>
@@ -434,19 +456,19 @@
             </select>
           </div>
           <div class="up-field">
-            <label>Window (maintenance name/ID or cron)</label>
-            <input v-model="policyModal.form.window" class="up-input" placeholder="Optional, e.g. 0 2 * * *|60|UTC" list="up-maint-windows" />
+            <label for="up-pol-window">Window (maintenance name/ID or cron)</label>
+            <input id="up-pol-window" v-model="policyModal.form.window" class="up-input" placeholder="Optional, e.g. 0 2 * * *|60|UTC" list="up-maint-windows" autocomplete="off" />
             <datalist id="up-maint-windows">
               <option v-for="w in maintenanceWindows" :key="w.id" :value="w.name">{{ w.name }}</option>
             </datalist>
           </div>
           <div class="up-field">
-            <label>Cooldown (hours)</label>
-            <input v-model.number="policyModal.form.cooldown_hours" type="number" min="0" max="720" class="up-input" />
+            <label for="up-pol-cooldown">Cooldown (hours)</label>
+            <input id="up-pol-cooldown" v-model.number="policyModal.form.cooldown_hours" type="number" min="0" max="720" class="up-input" />
           </div>
           <div class="up-field">
-            <label>Health Timeout (seconds)</label>
-            <input v-model.number="policyModal.form.health_timeout_seconds" type="number" min="5" max="600" class="up-input" />
+            <label for="up-pol-health">Health Timeout (seconds)</label>
+            <input id="up-pol-health" v-model.number="policyModal.form.health_timeout_seconds" type="number" min="5" max="600" class="up-input" />
           </div>
           <div class="up-field" style="justify-content: center;">
             <label style="display: flex; align-items: center; gap: 0.45rem; margin-top: 1rem;">
@@ -455,9 +477,9 @@
             </label>
           </div>
         </div>
-        <div v-if="policyModal.error" class="up-callout bad">{{ policyModal.error }}</div>
+        <div v-if="policyModal.error" class="up-callout bad" role="alert">{{ policyModal.error }}</div>
         <div class="up-row" style="justify-content: flex-end;">
-          <button type="button" class="up-btn" @click="policyModal.open = false">Cancel</button>
+          <button type="button" class="up-btn" :disabled="policyModal.saving" @click="closePolicy">Cancel</button>
           <button type="button" class="up-btn up-btn-primary" :disabled="policyModal.saving" @click="savePolicy">
             {{ policyModal.saving ? 'Saving…' : 'Save Policy' }}
           </button>
@@ -468,11 +490,13 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../_shared/api.js';
 import { formatDuration, plural, severityClass, timeAgo } from '../_shared/format.js';
 import { sharedState, showToast, userCanStart } from '../../utils/sharedState';
+import { confirmDialog } from '../../components/ui/useConfirm.js';
+import { useModalFocus } from '../supply/useModalFocus.js';
 import {
   approvalStatusMeta,
   canApproveUpdate,
@@ -482,6 +506,7 @@ import {
   shortDigest,
   summarizeGate,
   updateBadgeMeta,
+  validatePolicyForm,
 } from './updates.js';
 import './updates.css';
 
@@ -553,26 +578,33 @@ function gateOf(c) {
   return summarizeGate(c.gate_summary);
 }
 
+let loadSeq = 0;
 async function loadAll() {
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
   const calls = [api('/api/updates/candidates'), api('/api/updates/runs')];
   if (isAdmin.value) {
-    calls.push(api('/api/updates/policies'), api('/api/updates/approvals'), api('/api/automation/maintenance'));
+    calls.push(api('/api/updates/policies'), api('/api/updates/approvals'), api('/api/maintenance-windows'));
   }
   const results = await Promise.all(calls);
+  if (seq !== loadSeq) return;
   if (results[0].ok) candidates.value = results[0].data || [];
   else error.value = results[0].error;
   if (results[1].ok) runs.value = results[1].data || [];
+  else if (!error.value) error.value = results[1].error;
   if (isAdmin.value) {
     if (results[2]?.ok) policies.value = results[2].data || [];
+    else if (!error.value) error.value = results[2]?.error || '';
     if (results[3]?.ok) approvals.value = results[3].data || [];
+    else if (!error.value) error.value = results[3]?.error || '';
     if (results[4]?.ok) maintenanceWindows.value = results[4].data || [];
   }
   loading.value = false;
 }
 
 async function runCheck() {
+  if (checking.value) return;
   checking.value = true;
   const res = await api('/api/updates/check', { method: 'POST', body: { remote: true } });
   checking.value = false;
@@ -596,8 +628,25 @@ const applyModal = reactive({
   canForce: false,
   ignoreGate: false,
 });
+const applyDialog = ref(null);
+const policyDialog = ref(null);
+const { trapFocus: trapApplyFocus } = useModalFocus(computed(() => applyModal.open), applyDialog);
+
+let applySeq = 0;
+
+function closeApply() {
+  if (applyModal.applying) return;
+  applySeq++;
+  applyModal.open = false;
+}
+
+function closePolicy() {
+  if (policyModal.saving) return;
+  policyModal.open = false;
+}
 
 async function openApplyConfirm(c) {
+  const seq = ++applySeq;
   applyModal.open = true;
   applyModal.loading = true;
   applyModal.applying = false;
@@ -612,6 +661,7 @@ async function openApplyConfirm(c) {
     method: 'POST',
     body: { subject: c.subject, digest: c.new_digest || '', dry_run: true },
   });
+  if (seq !== applySeq) return;
   applyModal.loading = false;
   const report = res.data;
   if (report?.plan || report?.findings) {
@@ -627,7 +677,7 @@ async function openApplyConfirm(c) {
 }
 
 async function confirmApply(force) {
-  if (!applyModal.candidate) return;
+  if (!applyModal.candidate || applyModal.applying || applyModal.loading) return;
   applyModal.applying = true;
   applyModal.error = '';
   const res = await api('/api/updates/apply', {
@@ -652,14 +702,21 @@ async function confirmApply(force) {
     await loadAll();
   } else {
     applyModal.error = res.error;
+    if (res.status === 409 && Array.isArray(res.data?.findings)) {
+      applyModal.findings = res.data.findings;
+      applyModal.canForce = res.data.findings.some((f) => f.severity === 'block' && f.overridable);
+    }
   }
 }
 
 async function requestApproval(c) {
+  if (busyId.value) return;
+  busyId.value = `req-${c.subject}`;
   const res = await api('/api/updates/approvals', {
     method: 'POST',
     body: { subject: c.subject },
   });
+  busyId.value = '';
   if (res.ok) {
     showToast('Approval requested', `${c.subject} queued for a second administrator.`, 'success');
     await loadAll();
@@ -669,8 +726,16 @@ async function requestApproval(c) {
 }
 
 async function approveItem(a) {
+  if (busyId.value) return;
+  const ok = await confirmDialog({
+    title: 'Approve and apply update?',
+    message: `This pulls the new image and recreates ${a.subject} now, with automatic rollback if it does not become healthy.`,
+    confirmText: 'Approve & Apply',
+    variant: 'warning',
+  });
+  if (!ok || busyId.value) return;
   busyId.value = `app-${a.id}`;
-  const res = await api(`/api/updates/approvals/${a.id}/approve`, { method: 'POST', body: {} });
+  const res = await api(`/api/updates/approvals/${encodeURIComponent(a.id)}/approve`, { method: 'POST', body: {} });
   busyId.value = '';
   if (res.ok) {
     showToast('Approved', `Update applied for ${a.subject}.`, 'success');
@@ -681,8 +746,16 @@ async function approveItem(a) {
 }
 
 async function denyItem(a) {
+  if (busyId.value) return;
+  const ok = await confirmDialog({
+    title: 'Deny update?',
+    message: `Deny the queued update for ${a.subject}? It will be dismissed until a newer image appears.`,
+    confirmText: 'Deny',
+    variant: 'danger',
+  });
+  if (!ok || busyId.value) return;
   busyId.value = `app-${a.id}`;
-  const res = await api(`/api/updates/approvals/${a.id}/deny`, { method: 'POST', body: { note: 'Denied via Updates UI' } });
+  const res = await api(`/api/updates/approvals/${encodeURIComponent(a.id)}/deny`, { method: 'POST', body: { note: 'Denied via Updates UI' } });
   busyId.value = '';
   if (res.ok) {
     showToast('Denied', `Update for ${a.subject} denied.`, 'info');
@@ -693,7 +766,14 @@ async function denyItem(a) {
 }
 
 async function rollbackRun(r) {
-  if (!confirm(`Roll back ${r.subject} to previous image ${shortDigest(r.previous_image_id)}?`)) return;
+  if (busyId.value) return;
+  const ok = await confirmDialog({
+    title: 'Roll back this update?',
+    message: `Roll back ${r.subject} to its previous image ${shortDigest(r.previous_image_id)}? The container is recreated.`,
+    confirmText: 'Roll back',
+    variant: 'danger',
+  });
+  if (!ok || busyId.value) return;
   busyId.value = `rb-${r.id}`;
   const res = await api('/api/updates/rollback', { method: 'POST', body: { run_id: r.id } });
   busyId.value = '';
@@ -750,11 +830,13 @@ function openPolicyModal(p) {
 }
 
 async function savePolicy() {
+  if (policyModal.saving) return;
+  policyModal.error = validatePolicyForm(policyModal.form);
+  if (policyModal.error) return;
   policyModal.saving = true;
-  policyModal.error = '';
-  const path = policyModal.id ? `/api/updates/policies/${policyModal.id}` : '/api/updates/policies';
+  const path = policyModal.id ? `/api/updates/policies/${encodeURIComponent(policyModal.id)}` : '/api/updates/policies';
   const method = policyModal.id ? 'PUT' : 'POST';
-  const res = await api(path, { method, body: policyModal.form });
+  const res = await api(path, { method, body: { ...policyModal.form, subject: policyModal.form.subject.trim() } });
   policyModal.saving = false;
   if (res.ok) {
     policyModal.open = false;
@@ -765,9 +847,20 @@ async function savePolicy() {
   }
 }
 
+const { trapFocus: trapPolicyFocus } = useModalFocus(computed(() => policyModal.open), policyDialog);
+
 async function deletePolicy(p) {
-  if (!confirm(`Delete policy for ${p.scope}:${p.subject}?`)) return;
-  const res = await api(`/api/updates/policies/${p.id}`, { method: 'DELETE' });
+  if (busyId.value) return;
+  const ok = await confirmDialog({
+    title: 'Delete update policy?',
+    message: `Delete the policy for ${p.scope}:${p.subject}? Matching containers fall back to labels or the default (notify).`,
+    confirmText: 'Delete',
+    variant: 'danger',
+  });
+  if (!ok || busyId.value) return;
+  busyId.value = `pol-${p.id}`;
+  const res = await api(`/api/updates/policies/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+  busyId.value = '';
   if (res.ok) {
     showToast('Deleted', 'Policy removed.', 'info');
     await loadAll();
@@ -777,4 +870,8 @@ async function deletePolicy(p) {
 }
 
 onMounted(loadAll);
+onUnmounted(() => {
+  loadSeq++;
+  applySeq++;
+});
 </script>

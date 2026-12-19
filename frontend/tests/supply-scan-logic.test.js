@@ -5,9 +5,18 @@ import {
   flattenFindings, sortFindings, filterFindings, parseScanResult,
   diffSign, diffClass, diffLabel, diffCounts, summarizeDiff, diffIsEmpty, diffRows,
   formatDigest, pickDefaultPair, toggleComparePick, scanStatusLabel,
-  validateSuppression, suppressionBody, daysUntil, expiryLabel, reportUrl, downloadName,
+  validateSuppression, suppressionBody, daysUntil, expiryLabel, reportUrl, downloadName, safeHttpUrl,
   MAX_SUPPRESSION_DAYS,
 } from '../src/features/supply/scanLogic.js';
+
+test('advisory links must be http(s)', () => {
+  assert.equal(safeHttpUrl('https://avd.aquasec.com/nvd/cve-2024-1'), 'https://avd.aquasec.com/nvd/cve-2024-1');
+  assert.equal(safeHttpUrl('javascript:alert(1)'), '');
+  assert.equal(safeHttpUrl('data:text/html,x'), '');
+  assert.equal(safeHttpUrl(undefined), '');
+  const [finding] = flattenFindings({ Results: [{ Target: 't', Vulnerabilities: [{ VulnerabilityID: 'CVE-1', PrimaryURL: 'javascript:alert(1)' }] }] });
+  assert.equal(finding.url, '');
+});
 
 const report = {
   Results: [

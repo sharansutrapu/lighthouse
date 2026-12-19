@@ -59,7 +59,8 @@ export function formatBytes(n) {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let value = n;
   let i = 0;
-  while (value >= 1024 && i < units.length - 1) {
+  // 1023.5 and up would otherwise render as "1024 KiB".
+  while (value >= 1023.5 && i < units.length - 1) {
     value /= 1024;
     i += 1;
   }

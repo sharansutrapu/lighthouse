@@ -40,6 +40,39 @@ export async function getAPIError(response, fallback = 'Request failed.') {
   }
 }
 
+// Endpoints that re-check a credential the user typed (current password or a
+// TOTP code) and answer a wrong one with HTTP 401. That 401 means "try again",
+// not "the session expired", so it must not refresh, retry (the retry would
+// count a second failed attempt against the rate limiter) or sign the user out.
+const credentialChecks = [
+  { method: 'POST', path: '/api/user/change-password' },
+  { method: 'POST', path: '/api/user/mfa/enable' },
+  { method: 'POST', path: '/api/user/mfa/disable' },
+  { method: 'POST', path: '/api/tokens' },
+];
+const CREDENTIAL_ERROR_RE = /password is incorrect|invalid verification code/i;
+
+// isCredentialRejection reports whether a 401 body from one of the credential
+// checking endpoints is a wrong-password / wrong-code answer. Session failures
+// (SESSION_REVOKED, SESSION_INVALIDATED, "Authentication required", ...) never
+// match, so they still end the session.
+export function isCredentialRejection(method, path, body) {
+  const verb = String(method || 'GET').toUpperCase();
+  if (!credentialChecks.some((c) => c.method === verb && c.path === path)) return false;
+  if (!body || typeof body !== 'object' || typeof body.error !== 'string') return false;
+  if (body.code === 'SESSION_REVOKED' || body.code === 'SESSION_INVALIDATED') return false;
+  return CREDENTIAL_ERROR_RE.test(body.error);
+}
+
+async function isCredentialRejectionResponse(response, method, path) {
+  if (!credentialChecks.some((c) => c.method === method && c.path === path)) return false;
+  try {
+    return isCredentialRejection(method, path, await response.clone().json());
+  } catch {
+    return false;
+  }
+}
+
 // apiFetch wraps the native fetch() so every REST call automatically carries
 // the X-LightHouse-Client header (required by the backend's client-access
 // check) and the current session's Bearer token, without every call site
@@ -91,8 +124,11 @@ export async function apiFetch(input, init = {}) {
   try {
     let response = await fetch(input, { ...fetchInit, headers });
     if (response.status === 401 && !skipAuth && usesSessionAuth && proactiveOutcome !== 'rejected') {
-      response = await recoverFromUnauthorized(response, token, headers, (retryHeaders) => fetch(retryInput, { ...fetchInit, headers: retryHeaders }));
-      token = secureStorage.getItem('token');
+      const method = (fetchInit.method || request?.method || 'GET').toUpperCase();
+      if (!(await isCredentialRejectionResponse(response, method, path))) {
+        response = await recoverFromUnauthorized(response, token, headers, (retryHeaders) => fetch(retryInput, { ...fetchInit, headers: retryHeaders }));
+        token = secureStorage.getItem('token');
+      }
     }
     if (isCurrent()) {
       apiStatus[path] = {

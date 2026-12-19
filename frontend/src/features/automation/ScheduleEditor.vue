@@ -1,5 +1,5 @@
 <template>
-  <AutoModal :title="schedule ? `Edit schedule: ${schedule.name}` : 'New schedule'" @close="emit('close')">
+  <AutoModal :title="schedule ? `Edit schedule: ${schedule.name}` : 'New schedule'" @close="requestClose">
     <div v-if="serverError" class="au-callout bad" role="alert"><p>{{ serverError }}</p></div>
 
     <div class="au-field">
@@ -88,7 +88,7 @@
     <p class="au-help">The schedule runs with your permissions as they are at run time. If you lose the right to run this operation, the runs are denied.</p>
 
     <template #footer>
-      <button type="button" class="au-btn" :disabled="saving" @click="emit('close')">Cancel</button>
+      <button type="button" class="au-btn" :disabled="saving" @click="requestClose">Cancel</button>
       <button type="button" class="au-btn au-btn-primary" :disabled="saving" @click="save">{{ saving ? 'Saving…' : schedule ? 'Save changes' : 'Create schedule' }}</button>
     </template>
   </AutoModal>
@@ -145,12 +145,20 @@ function choosePreset(id) {
   if (found) form.cron_expr = found.expr;
 }
 
+// A request in flight cannot be called back, so the dialog stays until it ends.
+function requestClose() {
+  if (!saving.value) emit('close');
+}
+
 async function save() {
+  if (saving.value) return;
   attempted.value = true;
   serverError.value = '';
   if (!validation.value.ok) return;
   saving.value = true;
   const body = buildSchedulePayload(form);
+  // The option is only offered for operations that act on a container.
+  if (!hasContainerParam.value) body.skip_if_unhealthy = false;
   const res = props.schedule
     ? await api(`/api/schedules/${props.schedule.id}`, { method: 'PUT', body })
     : await api('/api/schedules', { method: 'POST', body });

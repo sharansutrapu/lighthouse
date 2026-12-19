@@ -36,7 +36,7 @@
       </div>
     </header>
 
-    <div v-if="errorMessage" class="shell-error">{{ errorMessage }}</div>
+    <div v-if="errorMessage" class="shell-error" role="alert">{{ errorMessage }}</div>
 
     <div ref="terminalHost" class="terminal-host" tabindex="0" />
   </div>
@@ -173,10 +173,11 @@ function closeSocket() {
 // scheduleReconnect retries the connection with exponential backoff
 // (1s, 2s, 4s ... capped at 15s), giving up after 8 attempts.
 function scheduleReconnect() {
-  if (sessionEnded.value || reconnectFailures >= 8) return;
+  if (sessionEnded.value || reconnectTimer || reconnectFailures >= 8) return;
   const delay = Math.min(1000 * 2 ** reconnectFailures, 15000);
   reconnectFailures += 1;
   reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
     connectWebSocket();
   }, delay);
 }
@@ -215,7 +216,7 @@ function connectWebSocket() {
   textDecoder = new TextDecoder("utf-8");
 
   const shell = encodeURIComponent(selectedShell.value);
-  const path = `/ws/shell/${containerId.value}?shell=${shell}`;
+  const path = `/ws/shell/${encodeURIComponent(containerId.value)}?shell=${shell}`;
 
   try {
     socket = createAuthenticatedWebSocket(path);
@@ -273,6 +274,20 @@ function reconnect() {
   }
   connectWebSocket();
 }
+
+watch(containerId, async (id, previous) => {
+  if (id === previous) return;
+  closeSocket();
+  if (!id) {
+    router.replace("/containers");
+    return;
+  }
+  reconnectFailures = 0;
+  await fetchContainers();
+  if (!terminal) return;
+  terminal.clear();
+  connectWebSocket();
+});
 
 watch(
   () => sharedState.theme,

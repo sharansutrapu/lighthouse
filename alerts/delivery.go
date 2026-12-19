@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/smtp"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -148,10 +150,7 @@ func sendSlackWebhook(url string, p NotificationPayload) error {
 		title = fmt.Sprintf("🟡 LightHouse Log Match: %s", p.RuleName)
 	}
 
-	details := p.Details
-	if len(details) > 800 {
-		details = details[:800] + "…"
-	}
+	details := clipText(p.Details, 800)
 
 	attachment := slackAttachment{
 		Color: color,
@@ -464,7 +463,6 @@ func redactURLError(err error) error {
 
 // DeliverEmail sends an email via the provided SMTP configuration, supporting CC addresses.
 func DeliverEmail(host string, port int, user, pass, to string, cc []string, p NotificationPayload) error {
-	addr := fmt.Sprintf("%s:%d", host, port)
 	var auth smtp.Auth
 	if user != "" && pass != "" {
 		auth = smtp.PlainAuth("", user, pass, host)
@@ -481,7 +479,7 @@ func DeliverEmail(host string, port int, user, pass, to string, cc []string, p N
 	}
 	cc = sanitizedCC
 
-	subject := fmt.Sprintf("Subject: [LightHouse] %s Alert - %s\r\n", stripCRLF(p.Type), stripCRLF(p.ContainerName))
+	subject := "Subject: " + mime.QEncoding.Encode("utf-8", fmt.Sprintf("[LightHouse] %s Alert - %s", stripCRLF(p.Type), stripCRLF(p.ContainerName))) + "\r\n"
 
 	htmlBody := fmt.Sprintf(`
 	<html>
@@ -520,8 +518,9 @@ func DeliverEmail(host string, port int, user, pass, to string, cc []string, p N
 		headers += "Cc: " + strings.Join(cc, ", ") + "\r\n"
 	}
 	headers += subject +
-		"MIME-version: 1.0;\r\n" +
-		"Content-Type: text/html; charset=\"UTF-8\";\r\n\r\n"
+		"Date: " + nowFn().Format(time.RFC1123Z) + "\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/html; charset=\"UTF-8\"\r\n\r\n"
 
 	msg := []byte(headers + htmlBody)
 
@@ -535,62 +534,107 @@ func DeliverEmail(host string, port int, user, pass, to string, cc []string, p N
 		return fmt.Errorf("alerts/delivery: no recipients for email")
 	}
 
-	// Port 465 requires Implicit TLS
-	if port == 465 {
-		tlsconfig := &tls.Config{
-			ServerName: host,
-		}
-		conn, err := tlsDial("tcp", addr, tlsconfig)
-		if err != nil {
-			return fmt.Errorf("alerts/delivery: TLS dial failed: %w", err)
-		}
-		client, err := smtpNewClient(conn, host)
-		if err != nil {
-			return fmt.Errorf("alerts/delivery: SMTP client creation failed: %w", err)
-		}
-		defer client.Close()
-		if auth != nil {
-			if err = client.Auth(auth); err != nil {
-				return fmt.Errorf("alerts/delivery: SMTP auth failed: %w", err)
-			}
-		}
-		if err = client.Mail(from); err != nil {
-			return err
-		}
-		for _, rcpt := range allRecipients {
-			if err = client.Rcpt(rcpt); err != nil {
-				return err
-			}
-		}
-		w, err := client.Data()
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(msg)
-		if err != nil {
-			return err
-		}
-		err = w.Close()
-		if err != nil {
-			return err
-		}
-		return client.Quit()
-	}
-
-	// Standard SMTP / STARTTLS for port 587, 25, etc.
-	return smtpSendMail(addr, auth, from, allRecipients, msg)
+	return sendMail(host, port, auth, from, allRecipients, msg)
 }
+
+// smtpTimeout bounds connecting to a mail server and the whole conversation
+// with it: a server that accepts the connection and then stalls must not hold
+// a delivery (and with it shutdown) forever.
+var smtpTimeout = 30 * time.Second
 
 // Variables for mocking in tests
 var (
-	smtpSendMail = smtp.SendMail
-	tlsDial      = tls.Dial
+	smtpSendMail = sendMailSTARTTLS
+	tlsDial      = func(network, addr string, config *tls.Config) (*tls.Conn, error) {
+		return tls.DialWithDialer(&net.Dialer{Timeout: smtpTimeout}, network, addr, config)
+	}
 )
+
+// sendMail delivers msg: over implicit TLS on port 465, otherwise over plain
+// SMTP upgraded with STARTTLS when the server offers it.
+func sendMail(host string, port int, auth smtp.Auth, from string, to []string, msg []byte) error {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	if port != 465 {
+		return smtpSendMail(addr, auth, from, to, msg)
+	}
+	conn, err := tlsDial("tcp", addr, &tls.Config{ServerName: host})
+	if err != nil {
+		return fmt.Errorf("alerts/delivery: TLS dial failed: %w", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+	client, err := smtpNewClient(conn, host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("alerts/delivery: SMTP client creation failed: %w", err)
+	}
+	defer client.Close()
+	if auth != nil {
+		if err = client.Auth(auth); err != nil {
+			return fmt.Errorf("alerts/delivery: SMTP auth failed: %w", err)
+		}
+	}
+	return deliverMessage(client, from, to, msg)
+}
+
+// sendMailSTARTTLS is smtp.SendMail with connect and conversation timeouts.
+func sendMailSTARTTLS(addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("tcp", addr, smtpTimeout)
+	if err != nil {
+		return err
+	}
+	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	defer c.Close()
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return err
+		}
+	}
+	if auth != nil {
+		if ok, _ := c.Extension("AUTH"); !ok {
+			return errors.New("smtp: server doesn't support AUTH")
+		}
+		if err := c.Auth(auth); err != nil {
+			return err
+		}
+	}
+	return deliverMessage(c, from, to, msg)
+}
+
+// deliverMessage runs the MAIL, RCPT and DATA steps and ends the session.
+func deliverMessage(c smtpClient, from string, to []string, msg []byte) error {
+	if err := c.Mail(from); err != nil {
+		return err
+	}
+	for _, rcpt := range to {
+		if err := c.Rcpt(rcpt); err != nil {
+			return err
+		}
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(msg); err != nil {
+		return err
+	}
+	if err = w.Close(); err != nil {
+		return err
+	}
+	return c.Quit()
+}
 
 // SendRawEmail exports the internal SMTP delivery mechanism (including port 465 implicit TLS support)
 // so that other parts of the system (like admin invites) can send emails reliably.
 func SendRawEmail(host string, port int, user, pass, from string, to []string, msg []byte) error {
-	addr := fmt.Sprintf("%s:%d", host, port)
 	var auth smtp.Auth
 	if user != "" && pass != "" {
 		auth = smtp.PlainAuth("", user, pass, host)
@@ -599,49 +643,5 @@ func SendRawEmail(host string, port int, user, pass, from string, to []string, m
 	if len(to) == 0 {
 		return fmt.Errorf("alerts/delivery: no recipients for email")
 	}
-
-	// Port 465 requires Implicit TLS
-	if port == 465 {
-		tlsconfig := &tls.Config{
-			ServerName: host,
-		}
-		conn, err := tlsDial("tcp", addr, tlsconfig)
-		if err != nil {
-			return fmt.Errorf("alerts/delivery: TLS dial failed: %w", err)
-		}
-		client, err := smtpNewClient(conn, host)
-		if err != nil {
-			return fmt.Errorf("alerts/delivery: SMTP client creation failed: %w", err)
-		}
-		defer client.Close()
-		if auth != nil {
-			if err = client.Auth(auth); err != nil {
-				return fmt.Errorf("alerts/delivery: SMTP auth failed: %w", err)
-			}
-		}
-		if err = client.Mail(from); err != nil {
-			return err
-		}
-		for _, rcpt := range to {
-			if err = client.Rcpt(rcpt); err != nil {
-				return err
-			}
-		}
-		w, err := client.Data()
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(msg)
-		if err != nil {
-			return err
-		}
-		err = w.Close()
-		if err != nil {
-			return err
-		}
-		return client.Quit()
-	}
-
-	// Standard SMTP / STARTTLS for port 587, 25, etc.
-	return smtpSendMail(addr, auth, from, to, msg)
+	return sendMail(host, port, auth, from, to, msg)
 }

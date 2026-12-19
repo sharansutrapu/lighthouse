@@ -8,10 +8,10 @@ import (
 
 	"lighthouse/db"
 
+	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
-	"github.com/labstack/echo/v4"
 )
 
 func TestTopologyGraph_VisibilityIsolationAndBlastRadius(t *testing.T) {
@@ -64,25 +64,59 @@ func TestTopologyGraph_VisibilityIsolationAndBlastRadius(t *testing.T) {
 	}
 }
 
-func TestTopologyDiagnostics_InputValidation(t *testing.T) {
+func TestTopologyDiagnostics_AdminOnlyAndInputValidation(t *testing.T) {
 	setupTestDB()
 	e := echo.New()
-	u := db.User{Username: "topouser", IsAdmin: false, IsActive: true}
+	u := db.User{Username: "topouser", Email: "topouser@example.com", IsAdmin: false, IsActive: true}
 	_ = db.GormDB.Create(&u).Error
+	admin := db.User{Username: "topoadmin", Email: "topoadmin@example.com", IsAdmin: true, IsActive: true}
+	_ = db.GormDB.Create(&admin).Error
 
-	req := httptest.NewRequest(http.MethodPost, "/api/diagnostics/network", bytes.NewBufferString(`{"target_host":"bad;rm -rf /","mode":"dns"}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	c := e.NewContext(req, rec)
-	mockUserContext(c, u.ID, false)
-	if err := handlePOSTNetworkDiagnostic(nil)(c); err != nil {
-		t.Fatalf("diag err: %v", err)
+	probe := func(userID uint, isAdmin bool, body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/diagnostics/network", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		mockUserContext(c, userID, isAdmin)
+		if err := handlePOSTNetworkDiagnostic()(c); err != nil {
+			t.Fatalf("diag err: %v", err)
+		}
+		return rec.Code
 	}
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for shell-injected host, got %d", rec.Code)
+
+	if code := probe(u.ID, false, `{"target_host":"127.0.0.1","mode":"tcp","port":22}`); code != http.StatusForbidden {
+		t.Fatalf("a non-admin must not be able to probe from the server, got %d", code)
+	}
+	if code := probe(admin.ID, true, `{"target_host":"bad;rm -rf /","mode":"dns"}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for shell-injected host, got %d", code)
 	}
 
 	if _, err := sanitizeVolumeSubpath("/etc/passwd"); err != nil {
 		t.Fatalf("unexpected error for clean path: %v", err)
+	}
+	if got, _ := sanitizeVolumeSubpath("../../etc"); got != "/etc" {
+		t.Fatalf("traversal must be confined to the volume root, got %q", got)
+	}
+}
+
+func TestBlastRadius_IgnoresDefaultNetworksAndCountsHiddenPeers(t *testing.T) {
+	ctrs := []container.Summary{
+		{ID: "a", Names: []string{"/a"}},
+		{ID: "b", Names: []string{"/b"}},
+		{ID: "h", Names: []string{"/hidden"}},
+	}
+	bridge := map[string]*network.EndpointSettings{"bridge": {}}
+	inspects := map[string]client.ContainerInspectResult{
+		"a": {Container: container.InspectResponse{NetworkSettings: &container.NetworkSettings{Networks: bridge}, Mounts: []container.MountPoint{{Name: "data"}}}},
+		"b": {Container: container.InspectResponse{NetworkSettings: &container.NetworkSettings{Networks: bridge}}},
+		"h": {Container: container.InspectResponse{NetworkSettings: &container.NetworkSettings{Networks: bridge}, Mounts: []container.MountPoint{{Name: "data"}}}},
+	}
+	g := buildTopologyGraph(ctrs, inspects, map[string]bool{"a": true, "b": true})
+	br := computeBlastRadius(g, "a")
+	if len(br.SharedNetworks) != 0 || len(br.AffectedPeers) != 0 {
+		t.Fatalf("the default bridge network must not count as coupling: %+v", br)
+	}
+	if br.HiddenPeerCount != 1 || br.Severity != "medium" {
+		t.Fatalf("a hidden container sharing a volume must raise the radius, got %+v", br)
 	}
 }

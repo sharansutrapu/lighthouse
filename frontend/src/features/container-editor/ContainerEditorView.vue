@@ -130,9 +130,10 @@
 // health gate and rollback, history, duplicate, rename, compose export, import
 // of a `docker run` command).
 import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue';
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router';
 import { fetchContainers } from '../../composables/useContainers';
 import { showToast } from '../../utils/sharedState';
+import { confirmDialog } from '../../components/ui/useConfirm.js';
 import ApplyDialog from './ApplyDialog.vue';
 import ChangesPanel from './ChangesPanel.vue';
 import ComposeModal from './ComposeModal.vue';
@@ -259,8 +260,10 @@ function afterRevert(result, next) {
     return;
   }
   showToast('Reverted', result.message || 'The configuration was restored', 'success');
-  if (result.newId && result.newId !== containerId.value) router.replace(`/containers/${result.newId}/edit`);
-  else editor.load();
+  if (result.newId && result.newId !== containerId.value) {
+    leaving = true;
+    router.replace(`/containers/${result.newId}/edit`).finally(() => { leaving = false; });
+  } else editor.load();
 }
 
 function openCopy(result) {
@@ -292,12 +295,27 @@ const warnBeforeUnload = (event) => {
   }
 };
 
-onBeforeRouteLeave(() => {
+function confirmLeave() {
   if (leaving || !editor.dirty.value) return true;
-  return window.confirm('You have changes that are not applied. Leave without applying them?');
-});
+  return confirmDialog({
+    title: 'Leave without applying?',
+    message: 'You have changes that are not applied. They will be lost if you leave this page.',
+    confirmText: 'Leave',
+    cancelText: 'Keep editing',
+    variant: 'warning',
+  });
+}
 
-watch(containerId, () => editor.load());
+onBeforeRouteLeave(confirmLeave);
+
+// Moving to another container reuses this page (only the route parameter
+// changes), so the unapplied edits would be dropped by the reload without this.
+onBeforeRouteUpdate((to, from) => (to.params.id === from.params.id ? true : confirmLeave()));
+
+// The route param is empty while the page is being left; nothing to load then.
+watch(containerId, (id) => {
+  if (id) editor.load();
+});
 
 onMounted(() => {
   editor.load();

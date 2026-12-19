@@ -67,6 +67,24 @@ func TestNetworksHandlers_Forbidden(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
 
+func TestNetworksHandlers_PruneIsAdministratorOnly(t *testing.T) {
+	prevDelete := CanDelete
+	CanDelete = true
+	t.Cleanup(func() { CanDelete = prevDelete })
+	cli := mockDockerClientWithRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+		t.Errorf("docker must not be reached: %s %s", req.Method, req.URL.Path)
+		return makeResponse(http.StatusInternalServerError, `{}`), nil
+	})
+	e, g, _, _ := setupEchoWithClaimsHelper(&UserClaims{ID: 2, Username: "user", CanDelete: true})
+	RegisterNetworkRoutes(g, cli)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/networks/prune", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
 func TestNetworksHandlers_ErrorAndPruneBranches(t *testing.T) {
 	errHandler := func(req *http.Request) (*http.Response, error) {
 		return makeResponse(http.StatusInternalServerError, `{"message":"docker daemon error"}`), nil

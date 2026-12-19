@@ -7,7 +7,6 @@ import (
 
 	"lighthouse/cluster"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/client"
 )
@@ -43,23 +42,30 @@ func handleGETVolumes(cli *client.Client) echo.HandlerFunc {
 }
 
 // handleDELETEVolumesName force-removes one named volume. Requires admin or
-// the can_delete permission.
+// the can_delete permission, and for restricted accounts a volume that one of
+// their visible containers mounts.
 func handleDELETEVolumesName(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDelete {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "You do not have permission to delete or prune resources."})
+		userClaims, ok := resourceDeleteCaller(c)
+		if !ok {
+			return nil
 		}
 
 		name := c.Param("name")
-		nodeID := c.QueryParam("node_id")
-		if LighthouseMode == "hub" && nodeID != "" && nodeID != NodeID {
+		nodeID, remote := resourceTargetNode(c)
+		ctx, cancel := context.WithTimeout(c.Request().Context(), resourceOpTimeout)
+		defer cancel()
+
+		if aerr := requireVisibleResource(ctx, cli, userClaims, nodeID, func(scope *resourceScope, node string) bool {
+			return scope.volumeVisible(node, name)
+		}); aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
+		}
+
+		if remote {
 			if !cluster.SpokeSupports(nodeID, "resources") {
 				return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Spoke upgrade required for remote resource management"})
 			}
-			ctx, cancel := context.WithTimeout(c.Request().Context(), 90*time.Second)
-			defer cancel()
 			data, err := cluster.CallSpoke(ctx, nodeID, "volume_remove", map[string]string{"name": name})
 			if err != nil {
 				return c.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -67,8 +73,8 @@ func handleDELETEVolumesName(cli *client.Client) echo.HandlerFunc {
 			logAudit(userClaims.ID, userClaims.Username, "DELETE", "Volume:"+name, "Success", "Deleted volume on "+nodeID)
 			return c.JSONBlob(http.StatusOK, data)
 		}
-		kept := prepareBinVolume(c.Request().Context(), cli, name)
-		_, err := cli.VolumeRemove(context.Background(), name, client.VolumeRemoveOptions{Force: true})
+		kept := prepareBinVolume(ctx, cli, name)
+		_, err := cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: true})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
@@ -81,26 +87,29 @@ func handleDELETEVolumesName(cli *client.Client) echo.HandlerFunc {
 }
 
 // handlePOSTVolumesPrune removes all volumes not referenced by any container.
+// Pruning is host-wide, so it is administrator-only.
 func handlePOSTVolumesPrune(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDelete {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "You do not have permission to delete or prune resources."})
+		userClaims, ok := resourcePruneCaller(c)
+		if !ok {
+			return nil
 		}
 
 		var req struct {
 			RemoveContainers bool `json:"remove_containers"`
 		}
-		_ = c.Bind(&req)
+		if err := c.Bind(&req); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid prune request"})
+		}
 
-		nodeID := c.QueryParam("node_id")
-		if LighthouseMode == "hub" && nodeID != "" && nodeID != NodeID {
+		ctx, cancel := context.WithTimeout(c.Request().Context(), resourceOpTimeout)
+		defer cancel()
+
+		nodeID, remote := resourceTargetNode(c)
+		if remote {
 			if !cluster.SpokeSupports(nodeID, "resources") {
 				return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Spoke upgrade required for remote resource management"})
 			}
-			ctx, cancel := context.WithTimeout(c.Request().Context(), 90*time.Second)
-			defer cancel()
 			data, err := cluster.CallSpoke(ctx, nodeID, "volume_prune", req)
 			if err != nil {
 				return c.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -109,24 +118,9 @@ func handlePOSTVolumesPrune(cli *client.Client) echo.HandlerFunc {
 			return c.JSONBlob(http.StatusOK, data)
 		}
 
-		warning := ""
-		if req.RemoveContainers {
-			// First, prune containers to release any held resources
-			cli.ContainerPrune(context.Background(), client.ContainerPruneOptions{})
-		} else {
-			// Check if there are stopped containers that might be holding onto resources
-			stoppedFilters := make(client.Filters)
-			stoppedFilters.Add("status", "exited", "created")
-			stopped, _ := cli.ContainerList(context.Background(), client.ContainerListOptions{
-				All:     true,
-				Filters: stoppedFilters,
-			})
-			if len(stopped.Items) > 0 {
-				warning = "Stopped containers detected. Some resources may not have been pruned."
-			}
-		}
+		warning := releaseStoppedContainers(ctx, cli, userClaims, req.RemoveContainers)
 
-		res, err := cli.VolumePrune(context.Background(), client.VolumePruneOptions{})
+		res, err := cli.VolumePrune(ctx, client.VolumePruneOptions{})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}

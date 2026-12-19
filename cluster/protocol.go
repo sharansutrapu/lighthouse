@@ -185,7 +185,7 @@ func reconnectDelay(attempt int) time.Duration {
 	if delay > reconnectMaxInterval && reconnectMaxInterval >= base {
 		delay = reconnectMaxInterval
 	}
-	jitter := time.Duration((rand.Float64()*0.4 - 0.2) * float64(delay))
+	jitter := time.Duration((rand.Float64()*0.4 - 0.2) * float64(delay)) // #nosec G404 -- reconnect jitter, not security-sensitive
 	return delay + jitter
 }
 

@@ -113,9 +113,7 @@ func TestExecuteDetector_ContainsAPanic(t *testing.T) {
 	require.NoError(t, executeDetector(context.Background(), raisingDetector("d1", "d1:a"), env))
 
 	panicking := withDetectorDefaults(Detector{Name: "d1", Run: func(context.Context, DetectorEnv) ([]AttentionInput, error) {
-		var m map[string]int
-		m["boom"] = 1
-		return nil, nil
+		panic("boom")
 	}})
 	err := executeDetector(context.Background(), panicking, env)
 	require.Error(t, err)

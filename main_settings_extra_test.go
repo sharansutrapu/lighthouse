@@ -24,6 +24,43 @@ func newSettingsClient(t *testing.T) *client.Client {
 func TestHandlePUTSettings_Table(t *testing.T) {
 	cli := newSettingsClient(t)
 
+	t.Run("hostile: invalid cron, out-of-range retention and port are rejected", func(t *testing.T) {
+		assert.NoError(t, db.InitDB(":memory:"))
+		for _, body := range []string{
+			`{"backup_enabled":true,"backup_cron":"not a cron"}`,
+			`{"archival_enabled":true,"archival_cron":"* * *"}`,
+			`{"scheduled_scan_enabled":true,"scheduled_scan_cron":"61 * * * *"}`,
+			`{"metrics_retention_days":-5}`,
+			`{"metrics_retention_days":100000}`,
+			`{"smtp_port":70000}`,
+		} {
+			e := echo.New()
+			req := httptest.NewRequest(http.MethodPut, "/settings", strings.NewReader(body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+			mockUserContext(c, 1, true)
+			assert.NoError(t, handlePUTSettings(cli)(c))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, body)
+		}
+	})
+
+	t.Run("happy path: an omitted retention window keeps the current one", func(t *testing.T) {
+		assert.NoError(t, db.InitDB(":memory:"))
+		db.GormDB.Model(&db.Setting{}).Where("id = ?", 1).Update("metrics_retention_days", 60)
+		e := echo.New()
+		req := httptest.NewRequest(http.MethodPut, "/settings", strings.NewReader(`{"backup_cron":"0 2 * * *"}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		mockUserContext(c, 1, true)
+		assert.NoError(t, handlePUTSettings(cli)(c))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var s db.Setting
+		assert.NoError(t, db.GormDB.First(&s, 1).Error)
+		assert.Equal(t, 60, s.MetricsRetentionDays)
+	})
+
 	t.Run("hostile: invalid JSON body", func(t *testing.T) {
 		assert.NoError(t, db.InitDB(":memory:"))
 		e := echo.New()

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -364,10 +365,7 @@ func requestHostAllowed(r *http.Request) bool {
 			return true
 		}
 	}
-	if len(allowedOrigins) == 0 {
-		return true
-	}
-	return false
+	return len(allowedOrigins) == 0
 }
 
 // isWebOriginAllowed applies the full Origin/Referer/Sec-Fetch-Site fallback
@@ -675,7 +673,7 @@ func refreshClaimsFromDBOpts(claims *UserClaims, checkPasswordVersion bool) erro
 	var u db.User
 	// Preload Team so we can merge team-level permissions
 	if err := db.GormDB.Preload("Team").First(&u, claims.ID).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("user not found")
 		}
 		return fmt.Errorf("database error: %v", err)
@@ -846,7 +844,13 @@ func authenticateWS(c echo.Context) (*UserClaims, error) {
 func upgradeAuthenticatedWS(c echo.Context) (*websocket.Conn, error) {
 	responseHeader := http.Header{}
 	responseHeader.Set("Sec-WebSocket-Protocol", "lighthouse-auth")
-	return upgrader.Upgrade(c.Response(), c.Request(), responseHeader)
+	ws, err := upgrader.Upgrade(c.Response(), c.Request(), responseHeader)
+	if err != nil {
+		return nil, err
+	}
+	// A bound for every WebSocket endpoint; handlers needing another limit set their own.
+	ws.SetReadLimit(wsMaxInboundBytes)
+	return ws, nil
 }
 
 // wsAuthError maps an authenticateWS error into a user-facing 401 JSON

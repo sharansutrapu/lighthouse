@@ -47,6 +47,14 @@ export default {
       order: 66,
       visible: (u) => !!u && (u.is_admin || u.can_view_system_health),
     },
+    {
+      section: 'main',
+      to: '/health',
+      label: 'System Health',
+      icon: 'activity',
+      order: 68,
+      visible: (u) => !!u && !u.is_admin && u.can_view_system_health === true,
+    },
   ],
   slots: [
     {

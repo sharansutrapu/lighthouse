@@ -170,7 +170,34 @@ func TestReadArchive_RejectsAmbiguousOrBrokenArchives(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNoDatabase)
 }
 
+func TestReadArchive_RejectsADuplicateManifest(t *testing.T) {
+	m := manifestJSON(t, Manifest{DBType: "sqlite"})
+	_, err := readArchive(bytes.NewReader(rawArchive(t,
+		rawEntry{name: ManifestName, body: m}, rawEntry{name: ManifestName, body: m}, rawEntry{name: DatabaseEntry, body: "a"})), t.TempDir())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than one manifest")
+}
+
+// A decompression bomb: a tiny archive whose skipped entries and trailing data
+// expand far beyond what a backup can hold.
+func TestReadArchive_CapsWhatItDecompresses(t *testing.T) {
+	old := maxUnpackedBytes
+	maxUnpackedBytes = 64 << 10
+	t.Cleanup(func() { maxUnpackedBytes = old })
+
+	bomb := rawArchive(t,
+		rawEntry{name: "padding.txt", body: strings.Repeat("A", 256<<10)},
+		rawEntry{name: DatabaseEntry, body: "database"})
+	require.Less(t, len(bomb), 4<<10, "the test archive must be small compressed")
+	_, err := readArchive(bytes.NewReader(bomb), t.TempDir())
+	assert.ErrorIs(t, err, errArchiveTooLarge)
+
+	_, err = readArchive(bytes.NewReader(rawArchive(t, rawEntry{name: DatabaseEntry, body: strings.Repeat("B", 32<<10)})), t.TempDir())
+	assert.NoError(t, err, "an archive within the cap is unaffected")
+}
+
 func TestReadArchive_DamagedOrTruncatedGzipIsAnError(t *testing.T) {
+
 	data := rawArchive(t, rawEntry{name: ManifestName, body: manifestJSON(t, Manifest{DBType: "sqlite"})}, rawEntry{name: DatabaseEntry, body: strings.Repeat("database page ", 4000)})
 
 	_, err := readArchive(bytes.NewReader(data[:len(data)/2]), t.TempDir())
@@ -223,7 +250,7 @@ func TestWriteArchive_FileModeAndEntryMetadata(t *testing.T) {
 	src := filepath.Join(dir, "x.db")
 	require.NoError(t, os.WriteFile(src, []byte("hello"), 0o666))
 	dst := filepath.Join(dir, "a.tar.gz")
-	require.NoError(t, compressFileAs(src, dst, DatabaseEntry))
+	require.NoError(t, writeArchive(dst, []archiveEntry{{name: DatabaseEntry, src: src}}))
 
 	f, err := os.Open(dst)
 	require.NoError(t, err)

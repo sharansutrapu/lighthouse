@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
@@ -56,8 +57,10 @@ func buildOpenAPIDocument() map[string]interface{} {
 		}
 		ann := anns[k]
 		opID := makeOperationID(method, rawPath)
-		if cnt := seenOpIDs[opID]; cnt > 0 {
-			opID = opID + "_" + string(rune('a'+cnt))
+		base := opID
+		for seenOpIDs[opID] > 0 {
+			opID = fmt.Sprintf("%s_%d", base, seenOpIDs[base]+1)
+			seenOpIDs[base]++
 		}
 		seenOpIDs[opID]++
 
@@ -94,8 +97,8 @@ func buildOpenAPIDocument() map[string]interface{} {
 		"Container": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "string"},
-				"name": map[string]string{"type": "string"},
+				"id":    map[string]string{"type": "string"},
+				"name":  map[string]string{"type": "string"},
 				"image": map[string]string{"type": "string"},
 				"state": map[string]string{"type": "string"},
 			},
@@ -103,32 +106,32 @@ func buildOpenAPIDocument() map[string]interface{} {
 		"Stack": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "integer"},
-				"name": map[string]string{"type": "string"},
+				"id":     map[string]string{"type": "integer"},
+				"name":   map[string]string{"type": "string"},
 				"status": map[string]string{"type": "string"},
 			},
 		},
 		"Operation": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "string"},
-				"title": map[string]string{"type": "string"},
+				"id":       map[string]string{"type": "string"},
+				"title":    map[string]string{"type": "string"},
 				"category": map[string]string{"type": "string"},
-				"risk": map[string]string{"type": "string"},
+				"risk":     map[string]string{"type": "string"},
 			},
 		},
 		"AttentionItem": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "string"},
+				"id":       map[string]string{"type": "string"},
 				"severity": map[string]string{"type": "string"},
-				"title": map[string]string{"type": "string"},
+				"title":    map[string]string{"type": "string"},
 			},
 		},
 		"User": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "integer"},
+				"id":       map[string]string{"type": "integer"},
 				"username": map[string]string{"type": "string"},
 				"is_admin": map[string]string{"type": "boolean"},
 			},
@@ -136,16 +139,16 @@ func buildOpenAPIDocument() map[string]interface{} {
 		"Team": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "integer"},
+				"id":   map[string]string{"type": "integer"},
 				"name": map[string]string{"type": "string"},
 			},
 		},
 		"AuditLog": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "integer"},
+				"id":       map[string]string{"type": "integer"},
 				"username": map[string]string{"type": "string"},
-				"action": map[string]string{"type": "string"},
+				"action":   map[string]string{"type": "string"},
 				"resource": map[string]string{"type": "string"},
 			},
 		},
@@ -153,14 +156,14 @@ func buildOpenAPIDocument() map[string]interface{} {
 			"type": "object",
 			"properties": map[string]interface{}{
 				"metrics_retention_days": map[string]string{"type": "integer"},
-				"backup_enabled": map[string]string{"type": "boolean"},
+				"backup_enabled":         map[string]string{"type": "boolean"},
 			},
 		},
 		"AlertRule": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"id": map[string]string{"type": "integer"},
-				"name": map[string]string{"type": "string"},
+				"id":      map[string]string{"type": "integer"},
+				"name":    map[string]string{"type": "string"},
 				"enabled": map[string]string{"type": "boolean"},
 			},
 		},
@@ -176,8 +179,8 @@ func buildOpenAPIDocument() map[string]interface{} {
 		"components": map[string]interface{}{
 			"securitySchemes": map[string]interface{}{
 				"bearerAuth": map[string]interface{}{
-					"type":   "http",
-					"scheme": "bearer",
+					"type":         "http",
+					"scheme":       "bearer",
 					"bearerFormat": "JWT or PAT",
 				},
 			},
@@ -189,7 +192,7 @@ func buildOpenAPIDocument() map[string]interface{} {
 func handleGETOpenAPI() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveCaller(c); !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
 		return c.JSON(http.StatusOK, buildOpenAPIDocument())
 	}

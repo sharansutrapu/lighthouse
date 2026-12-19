@@ -148,11 +148,13 @@ router.beforeEach(async (to, from, next) => {
         sharedState.envShellPermission = data.allow_shell === true;
         sharedState.deploymentMode = data.mode || 'standalone';
         sharedState.localNodeId = data.node_id || '';
+        // A failed load is retried on the next navigation instead of leaving
+        // permissions and hub gating at their defaults for the whole session.
+        sharedState.configLoaded = true;
       }
     } catch (e) {
       console.error('Failed to load auth config:', e);
     }
-    sharedState.configLoaded = true;
   }
 
   // Update Page Title
@@ -161,6 +163,7 @@ router.beforeEach(async (to, from, next) => {
 
   // Handle OAuth/OIDC token exchange via the one-time URL code
   if (to.query.code) {
+    let exchanged = false;
     try {
       const res = await apiFetch('/api/token/exchange', {
         method: 'POST',
@@ -170,12 +173,14 @@ router.beforeEach(async (to, from, next) => {
       if (res.ok) {
         const data = await res.json();
         storeSessionTokens(data);
+        exchanged = !!data?.access_token;
       }
     } catch (e) {
       console.error('Failed to exchange auth code:', e);
     }
     const q = { ...to.query };
     delete q.code;
+    if (!exchanged) q.error = 'Single sign-on could not be completed. Please sign in again.';
     return next({ path: to.path, query: q, replace: true });
   }
 
@@ -199,12 +204,15 @@ router.beforeEach(async (to, from, next) => {
       secureStorage.removeItem('refresh_token');
       secureStorage.removeItem('user');
     }
-    next({ path: '/login', query: to.query });
+    next({
+      path: '/login',
+      query: to.fullPath === '/dashboard' ? to.query : { ...to.query, redirect: to.fullPath },
+    });
   } else if (to.meta.requiresAdmin && !isAdmin) {
     next('/dashboard');
-  } else if (to.meta.requiresHub && sharedState.deploymentMode !== 'hub') {
+  } else if (to.meta.requiresHub && sharedState.configLoaded && sharedState.deploymentMode !== 'hub') {
     next('/dashboard');
-  } else if (to.path === '/health' && !isAdmin) {
+  } else if (to.path === '/health' && !isAdmin && claims?.can_view_system_health !== true) {
     next('/dashboard');
   } else {
     next();

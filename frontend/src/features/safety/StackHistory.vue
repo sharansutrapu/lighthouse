@@ -164,7 +164,7 @@ async function load() {
   const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
-  const res = await api(`/api/stacks/${props.stack.id}/revisions`);
+  const res = await api(`/api/stacks/${encodeURIComponent(props.stack.id)}/revisions`);
   if (seq !== loadSeq) return;
   loading.value = false;
   if (!res.ok) {
@@ -186,7 +186,7 @@ async function open(revision) {
   const seq = ++detailSeq;
   detailLoading.value = true;
   detailError.value = '';
-  const res = await api(`/api/stacks/${props.stack.id}/revisions/${revision}?against=${against.value}`);
+  const res = await api(`/api/stacks/${encodeURIComponent(props.stack.id)}/revisions/${revision}?against=${against.value}`);
   if (seq !== detailSeq) return;
   detailLoading.value = false;
   if (!res.ok) {
@@ -208,7 +208,7 @@ async function restore() {
   busy.value = true;
   outcome.value = null;
   const wantDeploy = deployAfter.value && canDeploy.value;
-  const res = await api(`/api/stacks/${props.stack.id}/revisions/${selected.value}/rollback`, {
+  const res = await api(`/api/stacks/${encodeURIComponent(props.stack.id)}/revisions/${selected.value}/rollback`, {
     method: 'POST',
     body: { deploy: wantDeploy, note: note.value.trim() },
   });
@@ -235,6 +235,18 @@ async function restore() {
   }
   await load();
 }
+
+// A different stack starts with a clean slate.
+watch(
+  () => props.stack && props.stack.id,
+  () => {
+    selected.value = null;
+    detail.value = null;
+    outcome.value = null;
+    confirming.value = false;
+    note.value = '';
+  },
+);
 
 watch(() => [props.stack && props.stack.id, props.stack && props.stack.updated_at, props.stack && props.stack.status], load, { immediate: true });
 </script>

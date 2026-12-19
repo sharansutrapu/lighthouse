@@ -1,9 +1,12 @@
 package vault
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -134,4 +137,23 @@ func TestWriteKeyFile_ReplacesAtomicallyAndKeepsOrder(t *testing.T) {
 	assert.Error(t, WriteKeyFile(path, nil), "an empty ring would destroy the keys")
 	keys, _ = ReadKeyFile(path)
 	assert.Len(t, keys, 3)
+}
+
+func TestLoad_WarnsOnceAboutAKeyFileOtherUsersCanRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes")
+	}
+	path := filepath.Join(t.TempDir(), "master.key")
+	require.NoError(t, WriteKeyFile(path, [][]byte{testKey(t)}))
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	for i := 0; i < 2; i++ {
+		_, err := Sources{File: path}.Load()
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, strings.Count(logged.String(), "accessible to other users"))
 }

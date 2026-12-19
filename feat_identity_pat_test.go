@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -439,7 +440,7 @@ func TestLegacyPATsKeepWorkingAndAreFlagged(t *testing.T) {
 	assert.Nil(t, rows[0]["expires_at"], "legacy tokens do not expire")
 }
 
-var toolNamePattern = regexp.MustCompile(`mcp\.NewTool\("([a-z_]+)"`)
+var toolNamePattern = regexp.MustCompile(`mcp\.NewTool\(\s*"([a-z_]+)"`)
 
 // A table created before PAT v2 gains the new columns without touching its
 // rows, which then work as legacy tokens.
@@ -463,11 +464,17 @@ func TestPATSchemaMigratesAndOldRowsStayValid(t *testing.T) {
 	assert.Equal(t, http.StatusOK, identityServe(newIdentityTestEcho(), identityJSON(http.MethodGet, "/api/ping", "", plain, "198.51.100.90")).Code)
 }
 
-// Every tool the base ships must be classified explicitly; an unclassified one
-// would silently fall back to "write".
+// Every tool the server ships, base or feature, must be classified explicitly;
+// an unclassified one would silently fall back to "write" and be unreachable
+// with a read-only token.
 func TestEveryBaseMCPToolHasAnExplicitScope(t *testing.T) {
 	found := 0
-	for _, file := range []string{"api_mcp.go", "ops_api.go"} {
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
 		src, err := os.ReadFile(file)
 		require.NoError(t, err)
 		for _, m := range toolNamePattern.FindAllStringSubmatch(string(src), -1) {
@@ -482,8 +489,8 @@ func TestEveryBaseMCPToolHasAnExplicitScope(t *testing.T) {
 	assert.GreaterOrEqual(t, found, 40, "the scan should see the base tools")
 
 	for tool, want := range map[string]string{
-		"list_containers": scopeRead, "get_audit_logs": scopeRead, "read_container_file": scopeRead, "list_operations": scopeRead,
-		"start_container": scopeWrite, "delete_container": scopeWrite, "deploy_stack": scopeWrite, "run_operation": scopeWrite, "prune_system": scopeWrite,
+		"list_containers": scopeRead, "get_audit_logs": scopeRead, "read_container_file": scopeRead, "list_operations": scopeRead, "list_projects": scopeRead, "policy_simulate": scopeRead,
+		"start_container": scopeWrite, "delete_container": scopeWrite, "deploy_stack": scopeWrite, "run_operation": scopeWrite, "prune_system": scopeWrite, "set_node_maintenance": scopeWrite,
 		"execute_container_command": scopeExec, "write_container_file": scopeExec,
 		"a_tool_nobody_classified": scopeWrite,
 	} {

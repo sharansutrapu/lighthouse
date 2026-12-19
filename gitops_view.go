@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"regexp"
 	"time"
 
 	"lighthouse/db"
@@ -61,6 +63,28 @@ func parseStringSliceJSON(raw string, fallback string) []string {
 	return out
 }
 
+var urlCredentialPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^@\s/]+@`)
+
+// redactCredentialsInText masks passwords embedded in URLs inside free text
+// such as a git error message.
+func redactCredentialsInText(s string) string {
+	return urlCredentialPattern.ReplaceAllString(s, "${1}xxxxx@")
+}
+
+// redactRepoURL hides a password embedded in a repository URL
+// (https://user:token@host/repo); credentials belong in the auth fields.
+func redactRepoURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	if _, hasPassword := u.User.Password(); !hasPassword {
+		return raw
+	}
+	u.User = url.UserPassword(u.User.Username(), "xxxxx")
+	return u.String()
+}
+
 func toGitProjectView(p db.GitProject) gitProjectView {
 	authType := p.AuthType
 	if authType == "" {
@@ -79,7 +103,7 @@ func toGitProjectView(p db.GitProject) gitProjectView {
 		Name:                p.Name,
 		SourceType:          p.SourceType,
 		ComposeContent:      p.ComposeContent,
-		RepoURL:             p.RepoURL,
+		RepoURL:             redactRepoURL(p.RepoURL),
 		Branch:              p.Branch,
 		ComposePath:         p.ComposePath,
 		ComposePaths:        composePaths,
@@ -101,7 +125,7 @@ func toGitProjectView(p db.GitProject) gitProjectView {
 		TargetNode:          p.TargetNode,
 		LastCommit:          p.LastCommit,
 		Status:              p.Status,
-		LastError:           p.LastError,
+		LastError:           redactCredentialsInText(p.LastError),
 		LastAttemptAt:       p.LastAttemptAt,
 		ConsecutiveFailures: p.ConsecutiveFailures,
 		NextRetryAt:         p.NextRetryAt,

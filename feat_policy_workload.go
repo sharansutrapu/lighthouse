@@ -33,44 +33,44 @@ type PolicyPort struct {
 // PolicyWorkload is the normalised, engine-ready representation of a container
 // create request, an edited ContainerSpec, or a Docker Compose service.
 type PolicyWorkload struct {
-	Kind          string            `json:"kind"`   // "container" | "compose_service"
-	Action        string            `json:"action"` // "create" | "update" | "compose" | "exec" | "delete"
-	Name          string            `json:"name"`
-	StackName     string            `json:"stack_name,omitempty"`
-	Image         string            `json:"image"`
-	ImageRegistry string            `json:"image_registry"`
-	ImageRepo     string            `json:"image_repo"`
-	ImageTag      string            `json:"image_tag"`
-	ImageDigest   string            `json:"image_digest"`
-	Privileged    bool              `json:"privileged"`
-	CapAdd        []string          `json:"cap_add"`
-	CapDrop       []string          `json:"cap_drop"`
-	Devices       []string          `json:"devices"`
-	SecurityOpt   []string          `json:"security_opt"`
-	PidMode       string            `json:"pid_mode"`
-	IpcMode       string            `json:"ipc_mode"`
-	NetworkMode   string            `json:"network_mode"`
-	User          string            `json:"user"`
-	Mounts        []PolicyMount     `json:"mounts"`
-	BindSources   []string          `json:"bind_sources"`
-	MountTargets  []string          `json:"mount_targets"`
-	Ports         []PolicyPort      `json:"ports"`
-	PortNumbers   []int             `json:"port_numbers"`
-	Labels        map[string]string `json:"labels"`
-	MemoryBytes   int64             `json:"memory_bytes"`
-	MemoryMB      int64             `json:"memory_mb"`
-	CPUCores      float64           `json:"cpu_cores"`
-	CPUShares     int64             `json:"cpu_shares"`
-	PidsLimit     int64             `json:"pids_limit"`
-	Replicas      int               `json:"replicas"`
-	HasHealthcheck bool             `json:"has_healthcheck"`
-	ReadOnlyRootfs bool             `json:"read_only_rootfs"`
-	RestartPolicy string            `json:"restart_policy"`
-	EnvKeys       []string          `json:"env_keys"`
-	Project       string            `json:"project"`
-	Environment   string            `json:"environment"`
-	OwnerTeam     string            `json:"owner_team"`
-	OwnerTeamID   uint              `json:"owner_team_id,omitempty"`
+	Kind           string            `json:"kind"`   // "container" | "compose_service"
+	Action         string            `json:"action"` // "create" | "update" | "compose" | "exec" | "delete"
+	Name           string            `json:"name"`
+	StackName      string            `json:"stack_name,omitempty"`
+	Image          string            `json:"image"`
+	ImageRegistry  string            `json:"image_registry"`
+	ImageRepo      string            `json:"image_repo"`
+	ImageTag       string            `json:"image_tag"`
+	ImageDigest    string            `json:"image_digest"`
+	Privileged     bool              `json:"privileged"`
+	CapAdd         []string          `json:"cap_add"`
+	CapDrop        []string          `json:"cap_drop"`
+	Devices        []string          `json:"devices"`
+	SecurityOpt    []string          `json:"security_opt"`
+	PidMode        string            `json:"pid_mode"`
+	IpcMode        string            `json:"ipc_mode"`
+	NetworkMode    string            `json:"network_mode"`
+	User           string            `json:"user"`
+	Mounts         []PolicyMount     `json:"mounts"`
+	BindSources    []string          `json:"bind_sources"`
+	MountTargets   []string          `json:"mount_targets"`
+	Ports          []PolicyPort      `json:"ports"`
+	PortNumbers    []int             `json:"port_numbers"`
+	Labels         map[string]string `json:"labels"`
+	MemoryBytes    int64             `json:"memory_bytes"`
+	MemoryMB       int64             `json:"memory_mb"`
+	CPUCores       float64           `json:"cpu_cores"`
+	CPUShares      int64             `json:"cpu_shares"`
+	PidsLimit      int64             `json:"pids_limit"`
+	Replicas       int               `json:"replicas"`
+	HasHealthcheck bool              `json:"has_healthcheck"`
+	ReadOnlyRootfs bool              `json:"read_only_rootfs"`
+	RestartPolicy  string            `json:"restart_policy"`
+	EnvKeys        []string          `json:"env_keys"`
+	Project        string            `json:"project"`
+	Environment    string            `json:"environment"`
+	OwnerTeam      string            `json:"owner_team"`
+	OwnerTeamID    uint              `json:"owner_team_id,omitempty"`
 }
 
 // policyNormalizeImage splits a Docker image reference into registry, repo,
@@ -463,26 +463,85 @@ func policyWorkloadsFromCompose(stackName, composeYAML, envContent string) ([]Po
 	}
 	sort.Strings(names)
 
+	bindVolumes := policyBindBackedVolumes(doc["volumes"], env.Vars)
+
 	workloads := make([]PolicyWorkload, 0, len(names))
 	for _, name := range names {
 		svcMap, ok := servicesRaw[name].(map[string]interface{})
 		if !ok {
 			continue
 		}
-		merged := policyResolveComposeExtends(name, svcMap, servicesRaw, 0)
+		merged, err := policyResolveComposeExtends(name, svcMap, servicesRaw, 0)
+		if err != nil {
+			return nil, err
+		}
 		expanded, _ := expandValue(merged, env.Vars).(map[string]interface{})
-		workloads = append(workloads, policyWorkloadFromServiceMap(stackName, name, expanded))
+		w := policyWorkloadFromServiceMap(stackName, name, expanded)
+		if policyReclassifyBindVolumes(&w, bindVolumes) {
+			policyFinalizeWorkload(&w)
+		}
+		workloads = append(workloads, w)
 	}
 	return workloads, nil
 }
 
-func policyResolveComposeExtends(name string, svc map[string]interface{}, all map[string]interface{}, depth int) map[string]interface{} {
-	if depth >= 4 {
-		return svc
+// policyBindBackedVolumes finds the top-level named volumes that are really
+// host bind mounts: the local driver with the bind option (or type none) and a
+// device path. Mounting one gives the same host access as a bind mount, so the
+// host-path rules must see it. The result maps volume name to host path.
+func policyBindBackedVolumes(raw interface{}, env map[string]string) map[string]string {
+	vols, _ := expandValue(raw, env).(map[string]interface{})
+	out := map[string]string{}
+	for name, v := range vols {
+		def, _ := v.(map[string]interface{})
+		opts, _ := def["driver_opts"].(map[string]interface{})
+		device := strings.TrimSpace(scalarString(opts["device"]))
+		if device == "" {
+			continue
+		}
+		bindOpt := strings.EqualFold(strings.TrimSpace(scalarString(opts["type"])), "none")
+		for _, tok := range strings.Split(scalarString(opts["o"]), ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t == "bind" || t == "rbind" {
+				bindOpt = true
+			}
+		}
+		if bindOpt {
+			out[name] = device
+		}
+	}
+	return out
+}
+
+// policyReclassifyBindVolumes turns mounts of bind-backed named volumes into
+// bind mounts of their host path and reports whether it changed anything.
+func policyReclassifyBindVolumes(w *PolicyWorkload, bindVolumes map[string]string) bool {
+	changed := false
+	for i := range w.Mounts {
+		if w.Mounts[i].Type != "volume" {
+			continue
+		}
+		if device, ok := bindVolumes[w.Mounts[i].Source]; ok {
+			w.Mounts[i].Type, w.Mounts[i].Source = "bind", device
+			changed = true
+		}
+	}
+	return changed
+}
+
+// policyMaxExtendsDepth bounds same-file `extends` resolution. A chain (or
+// cycle) deeper than this cannot be evaluated, so it is refused rather than
+// evaluated with the inherited settings left out.
+const policyMaxExtendsDepth = 32
+
+var errComposeExtendsDepth = errors.New("compose extends chain is circular or too deep to evaluate")
+
+func policyResolveComposeExtends(name string, svc map[string]interface{}, all map[string]interface{}, depth int) (map[string]interface{}, error) {
+	if depth >= policyMaxExtendsDepth {
+		return nil, errComposeExtendsDepth
 	}
 	extRaw, hasExt := svc["extends"]
 	if !hasExt || extRaw == nil {
-		return svc
+		return svc, nil
 	}
 	baseName := ""
 	switch t := extRaw.(type) {
@@ -495,13 +554,16 @@ func policyResolveComposeExtends(name string, svc map[string]interface{}, all ma
 		}
 	}
 	if baseName == "" || baseName == name {
-		return svc
+		return svc, nil
 	}
 	baseRaw, ok := all[baseName].(map[string]interface{})
 	if !ok {
-		return svc
+		return svc, nil
 	}
-	base := policyResolveComposeExtends(baseName, baseRaw, all, depth+1)
+	base, err := policyResolveComposeExtends(baseName, baseRaw, all, depth+1)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[string]interface{}, len(base)+len(svc))
 	for k, v := range base {
 		out[k] = v
@@ -511,7 +573,7 @@ func policyResolveComposeExtends(name string, svc map[string]interface{}, all ma
 			out[k] = v
 		}
 	}
-	return out
+	return out, nil
 }
 
 func policyWorkloadFromServiceMap(stackName, svcName string, raw map[string]interface{}) PolicyWorkload {

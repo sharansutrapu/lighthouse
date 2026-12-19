@@ -6,11 +6,17 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v4"
 )
+
+// hubConnHandlers counts spoke connection handlers still running, including the
+// disconnect bookkeeping they do after the socket closes. Tests wait on it
+// before restoring process-wide state so that work cannot race with the reset.
+var hubConnHandlers sync.WaitGroup
 
 // presentedToken extracts the credential from a handshake. The query-string
 // form is the pre-header protocol kept so a hub can be upgraded before its
@@ -25,6 +31,8 @@ func presentedToken(c echo.Context) (token string, fromQuery bool) {
 
 func spokeConnectHandler(hubToken string) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		hubConnHandlers.Add(1)
+		defer hubConnHandlers.Done()
 		ip := c.RealIP()
 		if blocked, wait := defaultAuthLimiter.blocked(ip); blocked {
 			c.Response().Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))

@@ -172,7 +172,7 @@ const maxConcurrentStreams = 256
 // newline-delimited JSON, over the same stream machinery as logs (so the hub
 // stops it with log_stop and the spoke drops it when the connection ends).
 func handleStatsStream(streamID, containerID string) {
-	if streamID == "" || containerID == "" || dockerClient == nil {
+	if streamID == "" || !validContainerRef(containerID) || dockerClient == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -190,10 +190,8 @@ func handleStatsStream(streamID, containerID string) {
 	activeLogStreams.cancels[streamID] = cancel
 	activeLogStreams.Unlock()
 	defer func() {
+		releaseLogStream(streamID, ctx)
 		cancel()
-		activeLogStreams.Lock()
-		delete(activeLogStreams.cancels, streamID)
-		activeLogStreams.Unlock()
 		PushToHub("log_end", logStreamMessage{StreamID: streamID})
 	}()
 

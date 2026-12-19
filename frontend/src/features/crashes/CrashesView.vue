@@ -20,6 +20,7 @@
 
     <div class="content-wrapper">
       <p v-if="note" class="cr-note" role="note">{{ note }}</p>
+      <p v-if="error && reports.length" class="cr-error" role="alert">{{ error }}</p>
 
       <div class="cr-toolbar">
         <div class="form-group cr-search">
@@ -55,7 +56,7 @@
 
       <div v-if="loading && !reports.length" class="cr-state" role="status">Loading crash reports…</div>
 
-      <div v-else-if="error" class="empty-state-card glass-panel text-center" role="alert">
+      <div v-else-if="error && !reports.length" class="empty-state-card glass-panel text-center" role="alert">
         <h3>Could not load crash reports</h3>
         <p>{{ error }}</p>
         <button type="button" class="btn btn-secondary" @click="reload">Try again</button>
@@ -189,7 +190,7 @@ const reports = ref([]);
 const hasMore = ref(false);
 const nextBefore = ref(0);
 const scope = ref(null);
-const loading = ref(false);
+const loading = ref(true);
 const loadingMore = ref(false);
 const error = ref('');
 const containerFilter = ref('');
@@ -215,10 +216,17 @@ const applyPage = (data, append) => {
   scope.value = data?.scope || null;
 };
 
+// generation invalidates in-flight requests: a refresh supersedes a pending
+// "load older", and a response that arrives after unmount is dropped.
+let generation = 0;
+
 const reload = async () => {
+  const mine = ++generation;
   loading.value = true;
+  loadingMore.value = false;
   error.value = '';
   const res = await api(`/api/crashes${buildQuery({ limit: PAGE_SIZE })}`);
+  if (mine !== generation) return;
   loading.value = false;
   if (res.ok) {
     applyPage(res.data, false);
@@ -228,9 +236,12 @@ const reload = async () => {
 };
 
 const loadMore = async () => {
-  if (!hasMore.value || loadingMore.value) return;
+  if (!hasMore.value || loadingMore.value || loading.value) return;
+  const mine = generation;
   loadingMore.value = true;
+  error.value = '';
   const res = await api(`/api/crashes${buildQuery({ limit: PAGE_SIZE, beforeId: nextBefore.value })}`);
+  if (mine !== generation) return;
   loadingMore.value = false;
   if (res.ok) {
     applyPage(res.data, true);
@@ -245,7 +256,10 @@ onMounted(() => {
     now.value = Date.now();
   }, 30000);
 });
-onBeforeUnmount(() => clearInterval(clock));
+onBeforeUnmount(() => {
+  clearInterval(clock);
+  generation += 1;
+});
 </script>
 
 <style scoped>
@@ -317,9 +331,10 @@ onBeforeUnmount(() => clearInterval(clock));
 .cr-sub { color: var(--text-mute); font-size: 0.75rem; margin-top: 0.2rem; word-break: break-word; }
 .cr-exit { color: var(--text-dim); font-size: 0.8rem; margin: 0 0.4rem; }
 .cr-hint { margin: 0.75rem 0 0; }
+.cr-error { color: var(--error); font-size: 0.85rem; margin: 0 0 1rem; }
 .cr-more { text-align: center; margin: 1rem 0; }
 
-.cr-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 1rem; }
+.cr-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 1rem; }
 .cr-group { padding: 1rem 1.1rem; }
 .cr-group-head { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.5rem; }
 .cr-group-title { margin: 0; font-size: 1.05rem; }

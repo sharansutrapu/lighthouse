@@ -58,7 +58,7 @@ func (m *muxCapReader) Read(p []byte) (int, error) {
 			m.pending = m.pending[n:]
 			return n, nil
 		case m.remain > 0:
-			if uint32(len(p)) > m.remain {
+			if uint64(len(p)) > uint64(m.remain) {
 				p = p[:m.remain]
 			}
 			n, err := m.r.Read(p)
@@ -174,9 +174,18 @@ func (am *AlertManager) tailContainerLogs(tailCtx context.Context, containerID, 
 		return
 	}
 	// Remove ourselves from the active-tailers map when we exit so that
-	// syncLogTailers can spawn a replacement if the container restarts.
+	// syncLogTailers can spawn a replacement if the container restarts. A
+	// cancelled tailer was already removed by whoever cancelled it (and the
+	// entry may by now belong to its replacement); one that ended by itself
+	// still owns its entry and must release its context.
 	defer func() {
+		if tailCtx.Err() != nil {
+			return
+		}
 		am.tailsMu.Lock()
+		if cancel := am.activeTails[containerID]; cancel != nil {
+			cancel()
+		}
 		delete(am.activeTails, containerID)
 		am.tailsMu.Unlock()
 	}()

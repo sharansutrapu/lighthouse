@@ -47,6 +47,7 @@ func newUpdatesDockerHarness(t *testing.T) *updatesDockerHarness {
 	healthPollInterval, healthStableWindow = 2*time.Millisecond, 10*time.Millisecond
 	prevSkip := updatesSkipSSRFCheck
 	prevHTTP := updatesAllowInsecureHTTP
+	prevEmitAlert := updatesEmitAlert
 	updatesSkipSSRFCheck = true
 	updatesAllowInsecureHTTP = true
 	t.Cleanup(func() {
@@ -56,7 +57,7 @@ func newUpdatesDockerHarness(t *testing.T) *updatesDockerHarness {
 		updatesAllowInsecureHTTP = prevHTTP
 		updatesNow = time.Now
 		updatesBackupBeforeChange = BackupBeforeChange
-		updatesEmitAlert = func(eventType, subject, details string) {}
+		updatesEmitAlert = prevEmitAlert
 		composeRunner = runComposeCommand
 	})
 

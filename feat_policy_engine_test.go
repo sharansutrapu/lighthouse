@@ -196,6 +196,48 @@ services:
 		assert.Equal(t, []string{"API_KEY"}, web.EnvKeys)
 		assert.Equal(t, "prod", web.Environment)
 	})
+
+	t.Run("named volumes backed by a host bind are seen as bind mounts", func(t *testing.T) {
+		compose := `
+services:
+  web:
+    image: nginx:1.25
+    volumes:
+      - hostroot:/mnt
+      - data:/data
+volumes:
+  hostroot:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /etc
+  data: {}
+`
+		workloads, err := policyWorkloadsFromCompose("shop", compose, "")
+		require.NoError(t, err)
+		require.Len(t, workloads, 1)
+		assert.Equal(t, []string{"/etc"}, workloads[0].BindSources)
+		assert.Equal(t, []string{"/mnt", "/data"}, workloads[0].MountTargets)
+
+		policyTestEnv(t)
+		res := policyEvaluateWorkloads(nil, workloads)
+		assert.True(t, policyHasViolation(res, "policy.no_sensitive_host_paths"), "%+v", res.Violations)
+	})
+
+	t.Run("a deploy whose compose file cannot be evaluated is refused, a draft is not", func(t *testing.T) {
+		policyTestEnv(t)
+		tooBig := "services:\n  web:\n    image: nginx\n    privileged: true\nx-pad:\n" + strings.Repeat("  - a\n", policyMaxYAMLNodes+1)
+		_, err := policyWorkloadsFromCompose("shop", tooBig, "")
+		require.Error(t, err)
+
+		_, _, status, msg := policyEnforceStackCompose(context.Background(), nil, &UserClaims{ID: 1, Username: "u"}, "shop", tooBig, "", policyActionCompose, true, 0)
+		assert.Equal(t, http.StatusUnprocessableEntity, status)
+		assert.Contains(t, msg, "could not evaluate")
+
+		_, _, status, _ = policyEnforceStackCompose(context.Background(), nil, &UserClaims{ID: 1, Username: "u"}, "shop", tooBig, "", policyActionCompose, false, 0)
+		assert.Equal(t, http.StatusOK, status)
+	})
 }
 
 func TestPolicyRuleValidationAndTruthTables(t *testing.T) {
@@ -415,8 +457,8 @@ func TestPolicyTeamQuotasAndConcurrency(t *testing.T) {
 	t.Run("exceeding container, memory, cpu or volume quota is denied with exact numbers", func(t *testing.T) {
 		w := policySafeBaselineWorkload()
 		w.Name = "web-heavy"
-		w.MemoryMB = 512 // 256 used + 512 = 768 > 512
-		w.CPUCores = 1.5 // 1.0 used + 1.5 = 2.5 > 2.0
+		w.MemoryMB = 512                                                                                                   // 256 used + 512 = 768 > 512
+		w.CPUCores = 1.5                                                                                                   // 1.0 used + 1.5 = 2.5 > 2.0
 		w.Mounts = []PolicyMount{{Type: "volume", Source: "a", Target: "/a"}, {Type: "volume", Source: "b", Target: "/b"}} // 1 used + 2 = 3 > 2
 		q := policyCheckQuota(context.Background(), cli, teamDeployer, []PolicyWorkload{w}, "")
 		require.NotNil(t, q)

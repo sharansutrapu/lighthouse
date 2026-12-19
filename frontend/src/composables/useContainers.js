@@ -37,7 +37,6 @@ export function fetchContainers() {
   fetchPromise = (async () => {
     try {
       const res = await apiFetch('/api/containers', {
-        headers: { Authorization: `Bearer ${token}` },
         signal: controller.signal,
       });
       if (res.ok) {
@@ -134,7 +133,7 @@ export function useContainers(options = {}) {
   };
 
   const goToDetail = (id) => {
-    router.push({ path: `/containers/${id}` });
+    router.push({ path: `/containers/${encodeURIComponent(id)}` });
   };
 
   // triggerConfirm opens the shared confirmation modal for a pending
@@ -148,27 +147,27 @@ export function useContainers(options = {}) {
   // executeAction runs the confirmed pending action against the backend and
   // refreshes the container list on success.
   const executeAction = async () => {
-    if (!pendingId.value || !pendingAction.value) return;
-    if (isActionLoading.value) return;
+    if (!pendingId.value || !pendingAction.value) return false;
+    if (isActionLoading.value) return false;
     isActionLoading.value = true;
     showConfirm.value = false; // close modal immediately
     try {
-      const token = secureStorage.getItem('token');
       const formData = new FormData();
       formData.append('action', pendingAction.value);
-      const res = await apiFetch(`/api/containers/${pendingId.value}/action`, {
+      const res = await apiFetch(`/api/containers/${encodeURIComponent(pendingId.value)}/action`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
       if (res.ok) {
         showToast('Success', `Action ${pendingAction.value} executed.`, 'success');
         await fetchContainers();
-      } else {
-        showToast('Error', await getAPIError(res, 'Container action failed.'), 'error');
+        return true;
       }
+      showToast('Error', await getAPIError(res, 'Container action failed.'), 'error');
+      return false;
     } catch (err) {
       showToast('Error', 'Container action failed. The server could not be reached.', 'error');
+      return false;
     } finally {
       isActionLoading.value = false;
     }

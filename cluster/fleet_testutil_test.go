@@ -32,6 +32,7 @@ func newFleetDB(t testing.TB) *gorm.DB {
 	previous := db.GormDB
 	db.GormDB = handle
 	t.Cleanup(func() {
+		waitForHubHandlers()
 		db.GormDB = previous
 		_ = sqlDB.Close()
 	})
@@ -60,10 +61,25 @@ func freshHub(t testing.TB) *Hub {
 	GlobalHub = hub
 	resetFleetProcessState()
 	t.Cleanup(func() {
+		waitForHubHandlers()
 		GlobalHub = original
 		resetFleetProcessState()
 	})
 	return hub
+}
+
+// waitForHubHandlers lets spoke connection handlers finish their disconnect
+// bookkeeping before a test restores the global hub and database.
+func waitForHubHandlers() {
+	done := make(chan struct{})
+	go func() {
+		hubConnHandlers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 func resetFleetProcessState() {

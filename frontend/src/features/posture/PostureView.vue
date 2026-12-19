@@ -273,7 +273,7 @@
                           </component>
                           <button v-if="mayAccept" type="button" class="btn pst-btn-secondary pst-btn-sm" @click="accepting = f">Accept risk</button>
                         </template>
-                        <button v-else-if="f.status === 'accepted' && mayAccept" type="button" class="btn pst-btn-secondary pst-btn-sm" @click="reopen(f)">Reopen</button>
+                        <button v-else-if="f.status === 'accepted' && mayAccept" type="button" class="btn pst-btn-secondary pst-btn-sm" :disabled="reopening === f.id" @click="reopen(f)">{{ reopening === f.id ? 'Reopening…' : 'Reopen' }}</button>
                         <button
                           type="button"
                           class="pst-btn-link"
@@ -487,15 +487,19 @@ const shortDate = (value) => {
 let timers = [];
 let poll = null;
 let alive = true;
+let loadSeq = 0;
 
 // load fetches the summary and the findings together. A silent load keeps what
-// is on screen while it runs (polling, filter changes, after an action).
+// is on screen while it runs (polling, filter changes, after an action). Only
+// the latest request may update the page, so a slow older answer cannot
+// replace newer data (for example after switching the status filter).
 const load = async ({ silent = false } = {}) => {
+  const seq = ++loadSeq;
   if (silent) refreshing.value = true;
   else loading.value = true;
   refreshContainers();
   const [sum, list] = await Promise.all([api('/api/posture/summary'), api(`/api/posture/findings?status=${encodeURIComponent(status.value)}&limit=500`)]);
-  if (!alive) return;
+  if (!alive || seq !== loadSeq) return;
   if (sum.ok) {
     summary.value = sum.data;
     loadError.value = '';
@@ -520,16 +524,21 @@ const loadOperations = async () => {
 };
 
 const scanNow = async () => {
+  if (scanning.value) return;
   scanning.value = true;
   const res = await api('/api/posture/scan', { method: 'POST' });
   scanning.value = false;
   const feedback = scanFeedback(res);
-  showToast(feedback.title, feedback.message, feedback.type === 'success' ? 'success' : 'error');
+  showToast(feedback.title, feedback.message, feedback.type);
   if (res.ok || res.status === 409) await load({ silent: true });
 };
 
+const reopening = ref(0);
 const reopen = async (f) => {
-  const res = await api(`/api/posture/findings/${f.id}/unaccept`, { method: 'POST' });
+  if (reopening.value) return;
+  reopening.value = f.id;
+  const res = await api(`/api/posture/findings/${encodeURIComponent(f.id)}/unaccept`, { method: 'POST' });
+  reopening.value = 0;
   if (res.ok) showToast('Reopened', `${f.title} on ${f.subject} is open again.`, 'success');
   else showToast('Could not reopen', res.error, 'error');
   await load({ silent: true });

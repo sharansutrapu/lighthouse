@@ -13,10 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
-	"github.com/moby/moby/client"
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
 )
 
 func TestOnboardingDoctor_PanicSafeAndRedactedBundle(t *testing.T) {
@@ -176,5 +177,50 @@ func TestOnboardingSetupAndDemoMode(t *testing.T) {
 	}
 	if loginRec.Code != http.StatusOK {
 		t.Fatalf("expected /api/token allowed in demo mode, got %d", loginRec.Code)
+	}
+}
+
+func TestOnboardingSetupStepRoutesExistInFrontend(t *testing.T) {
+	setupTestDB()
+	// Routes registered in frontend/src/router and frontend/src/features/*.
+	known := map[string]bool{"/account": true, "/admin": true, "/doctor": true, "/catalog": true, "/setup": true}
+	status := computeSetupStatus(context.Background(), nil)
+	steps, ok := status["steps"].([]SetupStep)
+	if !ok || len(steps) == 0 {
+		t.Fatalf("expected setup steps, got %v", status["steps"])
+	}
+	for _, st := range steps {
+		if !known[st.Route] {
+			t.Errorf("step %s links to %q, which is not a frontend route", st.ID, st.Route)
+		}
+		if st.Route == "/settings" {
+			t.Errorf("step %s still points at /settings", st.ID)
+		}
+	}
+	for _, st := range steps {
+		if st.ID == "admin_account" && st.Route != "/account" {
+			t.Errorf("admin password step must open /account, got %q", st.Route)
+		}
+	}
+}
+
+func TestOnboardingAlertChannelConfigured_CountsNativeChannels(t *testing.T) {
+	if alertChannelConfigured(db.Setting{}) {
+		t.Fatalf("no channel is configured on a fresh install")
+	}
+	if !alertChannelConfigured(db.Setting{SlackWebhookUrl: "https://hooks.example/x"}) {
+		t.Fatalf("a global webhook counts as a channel")
+	}
+
+	oldSecret := alerts.SecretGetter
+	t.Cleanup(func() { alerts.SecretGetter = oldSecret })
+	alerts.SecretGetter = func(key string) string {
+		if key == alerts.ChannelSettingKey(alerts.ChannelDiscord, "webhook_url") {
+			return "https://discord.com/api/webhooks/1/abc"
+		}
+		return ""
+	}
+	if !alertChannelConfigured(db.Setting{}) {
+		t.Fatalf("a configured native channel (Discord) counts as a channel")
 	}
 }

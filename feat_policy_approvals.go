@@ -427,14 +427,14 @@ func policyRequestBreakGlass(claims *UserClaims, scope, reason string, durationM
 	}
 
 	_, _ = RaiseAttention(AttentionInput{
-		Key:      policyBreakGlassAttentionKey(grant.ID),
-		Kind:     "break_glass",
-		Source:   "policy",
-		Severity: AttentionHigh,
-		Title:    fmt.Sprintf("Break-glass requested by %s (%d min)", claims.Username, durationMinutes),
-		Detail:   fmt.Sprintf("Scope: %s — %s", cleanScope, reason),
-		Evidence: map[string]interface{}{"grant_id": grant.ID, "user_id": claims.ID, "scope": cleanScope},
-		Actions:  []AttentionAction{{Label: "Review break-glass", URL: "/approvals"}},
+		Key:         policyBreakGlassAttentionKey(grant.ID),
+		Kind:        "break_glass",
+		Source:      "policy",
+		Severity:    AttentionHigh,
+		Title:       fmt.Sprintf("Break-glass requested by %s (%d min)", claims.Username, durationMinutes),
+		Detail:      fmt.Sprintf("Scope: %s — %s", cleanScope, reason),
+		Evidence:    map[string]interface{}{"grant_id": grant.ID, "user_id": claims.ID, "scope": cleanScope},
+		Actions:     []AttentionAction{{Label: "Review break-glass", URL: "/approvals"}},
 		SubjectKind: "break_glass",
 		Subject:     claims.Username,
 		Owner:       claims.Username,
@@ -498,14 +498,14 @@ func policyGrantBreakGlass(admin *UserClaims, grantID uint, durationMinutes int)
 
 	// Keep active break-glass visible in the attention inbox until expiry or revocation.
 	_, _ = RaiseAttention(AttentionInput{
-		Key:      policyBreakGlassAttentionKey(grant.ID),
-		Kind:     "break_glass",
-		Source:   "policy",
-		Severity: AttentionCritical,
-		Title:    fmt.Sprintf("Active break-glass elevation for %s (until %s)", grant.Username, exp.UTC().Format("15:04 MST")),
-		Detail:   fmt.Sprintf("Granted by %s. Scope: %s. Reason: %s", admin.Username, grant.Scope, grant.Reason),
-		Evidence: map[string]interface{}{"grant_id": grant.ID, "user_id": grant.UserID, "scope": grant.Scope, "expires_at": exp.Format(time.RFC3339)},
-		Actions:  []AttentionAction{{Label: "Manage elevation", URL: "/approvals"}},
+		Key:         policyBreakGlassAttentionKey(grant.ID),
+		Kind:        "break_glass",
+		Source:      "policy",
+		Severity:    AttentionCritical,
+		Title:       fmt.Sprintf("Active break-glass elevation for %s (until %s)", grant.Username, exp.UTC().Format("15:04 MST")),
+		Detail:      fmt.Sprintf("Granted by %s. Scope: %s. Reason: %s", admin.Username, grant.Scope, grant.Reason),
+		Evidence:    map[string]interface{}{"grant_id": grant.ID, "user_id": grant.UserID, "scope": grant.Scope, "expires_at": exp.Format(time.RFC3339)},
+		Actions:     []AttentionAction{{Label: "Manage elevation", URL: "/approvals"}},
 		SubjectKind: "break_glass",
 		Subject:     grant.Username,
 		Owner:       grant.Username,
@@ -765,8 +765,15 @@ func policyOpGuard(oc OpContext, op Operation) []Finding {
 			return nil
 		}
 		workloads, parseErr := policyWorkloadsFromCompose(stack.Name, stack.ComposeContent, stack.EnvContent)
-		if parseErr != nil {
+		if errors.Is(parseErr, errEmptyCompose) {
 			return nil
+		}
+		if parseErr != nil {
+			return []Finding{{
+				Severity: SeverityBlock,
+				Code:     "policy_unevaluable",
+				Message:  "Policy could not evaluate the compose file: " + parseErr.Error(),
+			}}
 		}
 		res := policyEvaluateWorkloads(oc.Claims, workloads)
 		q := policyCheckQuota(oc.Ctx, oc.Cli, oc.Claims, workloads, stack.Name)

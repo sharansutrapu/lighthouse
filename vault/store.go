@@ -82,13 +82,13 @@ func forEachBatch(ctx context.Context, g *gorm.DB, col db.ProtectedColumn, fn fu
 		for rows.Next() {
 			var r rowRecord
 			if err := rows.Scan(&r.pk, &r.value); err != nil {
-				rows.Close()
+				_ = rows.Close()
 				return err
 			}
 			batch = append(batch, r)
 		}
 		rowsErr := rows.Err()
-		rows.Close()
+		_ = rows.Close()
 		if rowsErr != nil {
 			return rowsErr
 		}

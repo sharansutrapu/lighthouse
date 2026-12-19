@@ -16,7 +16,6 @@ func init() {
 }
 
 const (
-	supplyStartDelay   = 45 * time.Second
 	supplyTickInterval = 20 * time.Minute
 	supplyIntelEvery   = 24 * time.Hour
 	supplyIntelRetry   = 6 * time.Hour
@@ -38,6 +37,9 @@ const (
 	supplyDefaultSuppressionVuln   = "GO-2026-5932"
 	supplyDefaultSuppressionReason = "Known false positive: Trivy flags golang.org/x/crypto for this advisory in images where the vulnerable code is not reachable. Carried over from the scanner's former built-in filter; review it before it expires."
 )
+
+// supplyStartDelay is the pause before the worker's first pass; tests shorten it.
+var supplyStartDelay = 45 * time.Second
 
 // supplyWorker keeps the supply-chain data current: exploit intelligence, scans
 // that a newer vulnerability database makes stale, missing SBOMs and retention.

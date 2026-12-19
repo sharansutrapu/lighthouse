@@ -494,11 +494,30 @@ func handlePUTAuditSettings() echo.HandlerFunc {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
 		}
 
+		// Validate everything before persisting anything, so a rejected request
+		// never leaves a partially applied configuration behind.
+		if req.RetentionDays != nil && (*req.RetentionDays < 0 || *req.RetentionDays > 36500) {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "retention_days must be between 0 and 36500"})
+		}
+		if req.ShellRetentionDays != nil && (*req.ShellRetentionDays < 0 || *req.ShellRetentionDays > 36500) {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "shell_retention_days must be between 0 and 36500"})
+		}
+		if req.SyslogAddr != nil {
+			if addr := strings.TrimSpace(*req.SyslogAddr); addr != "" {
+				if _, _, err := validateAuditSyslogAddr(addr); err != nil {
+					return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+				}
+			}
+		}
+		webhookURL := strings.TrimSpace(req.WebhookURL)
+		if !req.ClearWebhookURL && webhookURL != "" && webhookURL != legacyMask {
+			if !auditSkipSSRFCheck && !isAuditAllowedWebhookURL(webhookURL) {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "webhook_url is not allowed (must be a public http/https URL)"})
+			}
+		}
+
 		var changes []string
 		if req.RetentionDays != nil {
-			if *req.RetentionDays < 0 || *req.RetentionDays > 36500 {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "retention_days must be between 0 and 36500"})
-			}
 			oldVal := getAuditRetentionDays()
 			if err := SetFeatureSetting(settingAuditRetentionDays, strconv.Itoa(*req.RetentionDays)); err != nil {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to save audit retention"})
@@ -509,9 +528,6 @@ func handlePUTAuditSettings() echo.HandlerFunc {
 		}
 
 		if req.ShellRetentionDays != nil {
-			if *req.ShellRetentionDays < 0 || *req.ShellRetentionDays > 36500 {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "shell_retention_days must be between 0 and 36500"})
-			}
 			oldVal := getShellRetentionDays()
 			if err := SetFeatureSetting(settingShellRetentionDays, strconv.Itoa(*req.ShellRetentionDays)); err != nil {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to save shell retention"})
@@ -533,11 +549,6 @@ func handlePUTAuditSettings() echo.HandlerFunc {
 
 		if req.SyslogAddr != nil {
 			addr := strings.TrimSpace(*req.SyslogAddr)
-			if addr != "" {
-				if _, _, err := validateAuditSyslogAddr(addr); err != nil {
-					return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
-				}
-			}
 			oldVal := GetFeatureSetting(settingAuditSyslogAddr, "")
 			if addr == "" {
 				_ = DeleteFeatureSetting(settingAuditSyslogAddr)
@@ -552,11 +563,8 @@ func handlePUTAuditSettings() echo.HandlerFunc {
 		if req.ClearWebhookURL {
 			_ = DeleteFeatureSetting(settingAuditWebhookURL)
 			changes = append(changes, "webhook_url (changed)")
-		} else if trimmed := strings.TrimSpace(req.WebhookURL); trimmed != "" && trimmed != legacyMask {
-			if !auditSkipSSRFCheck && !isAuditAllowedWebhookURL(trimmed) {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "webhook_url is not allowed (must be a public http/https URL)"})
-			}
-			if err := SetFeatureSecret(settingAuditWebhookURL, trimmed); err != nil {
+		} else if webhookURL != "" && webhookURL != legacyMask {
+			if err := SetFeatureSecret(settingAuditWebhookURL, webhookURL); err != nil {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to save webhook URL"})
 			}
 			changes = append(changes, "webhook_url (changed)")

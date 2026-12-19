@@ -26,7 +26,8 @@ export default {
   ],
   nav: [
     { label: 'Reports', to: '/reports', icon: 'file-text', visible: (u) => !!u?.is_admin, order: 70 },
-    { label: 'On-Call', to: '/oncall', icon: 'phone', order: 72 },
+    { label: 'On-Call', to: '/oncall', icon: 'phone', visible: (u) => !!u, order: 72 },
+    { label: 'MSP Tenants', to: '/msp', icon: 'users', section: 'admin', visible: (u) => !!u?.is_admin, order: 74 },
   ],
   slots: [],
 }

@@ -30,13 +30,6 @@ func liveDatabase(t *testing.T) string {
 	return path
 }
 
-func countUsers(t *testing.T, path string) int64 {
-	t.Helper()
-	rep, err := InspectSQLite(path)
-	require.NoError(t, err)
-	return rep.Tables["users"]
-}
-
 func TestInspectSQLite_ReportsIntegrityTablesAndCounts(t *testing.T) {
 	path := liveDatabase(t)
 	snapshotDir := t.TempDir()

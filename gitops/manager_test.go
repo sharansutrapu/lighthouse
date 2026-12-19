@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -125,8 +126,8 @@ func TestProcessProjects_DBError(t *testing.T) {
 func TestProcessProject_TargetNode(t *testing.T) {
 	setupTestDB(t)
 	err := processProject(db.GitProject{TargetNode: "spoke-1"})
-	if err == nil || err.Error() != "spoke deployment not fully implemented for gitops yet" {
-		t.Errorf("expected spoke error, got %v", err)
+	if !errors.Is(err, errNoComposeRunner) {
+		t.Errorf("expected missing compose runner error, got %v", err)
 	}
 }
 

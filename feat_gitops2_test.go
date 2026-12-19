@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/hmac"
+	"crypto/sha1" // #nosec G505 -- legacy HMAC-SHA1 signature test vector
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
@@ -22,15 +23,47 @@ func TestGitOps2_WebhookSignatureAndReplay(t *testing.T) {
 	secret := "super-secret-token"
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
-	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	sig256 := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	mac1 := hmac.New(sha1.New, []byte(secret))
+	mac1.Write(body)
+	sig1 := "sha1=" + hex.EncodeToString(mac1.Sum(nil))
 
-	assert.True(t, verifyHMACSHA256(sig, body, secret))
-	assert.False(t, verifyHMACSHA256("sha256=deadbeef", body, secret))
+	h := http.Header{}
+	h.Set("X-Hub-Signature-256", sig256)
+	h.Set("X-GitHub-Delivery", "d-1")
+	provider, delivery, ok := verifyGitOps2WebhookRequest(h, body, secret)
+	assert.True(t, ok)
+	assert.Equal(t, "github", provider)
+	assert.Equal(t, "d-1", delivery)
+
+	// A present but wrong SHA-256 header is never rescued by a valid legacy SHA-1 header.
+	bad := http.Header{}
+	bad.Set("X-Hub-Signature-256", "sha256=deadbeef")
+	bad.Set("X-Hub-Signature", sig1)
+	_, _, ok = verifyGitOps2WebhookRequest(bad, body, secret)
+	assert.False(t, ok)
+
+	legacy := http.Header{}
+	legacy.Set("X-Hub-Signature", sig1)
+	_, _, ok = verifyGitOps2WebhookRequest(legacy, body, secret)
+	assert.True(t, ok)
+
+	gl := http.Header{}
+	gl.Set("X-Gitlab-Token", secret)
+	_, _, ok = verifyGitOps2WebhookRequest(gl, body, secret)
+	assert.True(t, ok)
+	gl.Set("X-Gitlab-Token", "other-secret-value")
+	_, _, ok = verifyGitOps2WebhookRequest(gl, body, secret)
+	assert.False(t, ok)
+
+	_, _, ok = verifyGitOps2WebhookRequest(http.Header{}, body, secret)
+	assert.False(t, ok)
 
 	cache := &gitops2ReplayCache{entries: make(map[string]time.Time)}
 	now := time.Now()
 	assert.False(t, cache.seenOrRecord("deliv-1", now))
 	assert.True(t, cache.seenOrRecord("deliv-1", now.Add(time.Minute)))
+	assert.False(t, cache.seenOrRecord("deliv-1", now.Add(gitops2ReplayTTL+time.Minute)))
 }
 
 func TestGitOps2_DriftMatrixAndComposeValidation(t *testing.T) {
@@ -89,14 +122,4 @@ func TestGitOps2_ApproveSeparationOfDutiesAndSecrets(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
-}
-
-func verifyHMACSHA256(header string, body []byte, secret string) bool {
-	if len(header) <= 7 {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
-	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(header), []byte(expected))
 }

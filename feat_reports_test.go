@@ -7,9 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
 	"github.com/labstack/echo/v4"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReportsEngine_RenderEscapesHTML(t *testing.T) {
@@ -26,6 +29,87 @@ func TestReportsEngine_RenderEscapesHTML(t *testing.T) {
 	if !strings.Contains(csvOut, "availability") {
 		t.Fatalf("CSV report missing availability row")
 	}
+}
+
+func TestReportsEngine_CountsAlertsAndAuditRowsInWindow(t *testing.T) {
+	setupTestDB()
+	require.NoError(t, db.GormDB.Create(&db.AlertHistory{RuleName: "noisy", ContainerName: "web", Timestamp: time.Now()}).Error)
+	require.NoError(t, db.GormDB.Create(&db.AlertHistory{RuleName: "noisy", ContainerName: "web", Timestamp: time.Now()}).Error)
+	require.NoError(t, db.GormDB.Create(&db.AlertHistory{RuleName: "old", ContainerName: "web", Timestamp: time.Now().Add(-72 * time.Hour)}).Error)
+	require.NoError(t, db.GormDB.Create(&db.AuditLog{Username: "a", Action: "X", Timestamp: time.Now()}).Error)
+
+	rep := buildOpsReport(t.Context(), nil, "24h", "")
+	byID := map[string]ReportSectionData{}
+	for _, s := range rep.Sections {
+		byID[s.ID] = s
+	}
+	assert.EqualValues(t, 2, byID["incidents"].Metrics["alert_events"])
+	assert.GreaterOrEqual(t, byID["changes"].Metrics["audit_events"], int64(1))
+	assert.Contains(t, byID["noisy_alerts"].Summary, "noisy (2)")
+	assert.NotContains(t, byID["noisy_alerts"].Summary, "old")
+}
+
+func TestReportSubscriptions_ValidationAndSchedule(t *testing.T) {
+	sub := ReportSubscription{Name: "weekly", Channel: "email", Recipient: "ops@example.com"}
+	assert.Empty(t, validateReportSubscription(&sub))
+	assert.Equal(t, "7d", sub.Window)
+	assert.Equal(t, "weekly", sub.Schedule)
+
+	for _, bad := range []ReportSubscription{
+		{Name: "x", Channel: "email", Recipient: "not-an-email"},
+		{Name: "x", Channel: "slack", Recipient: "http://10.0.0.1/hook"},
+		{Name: "x", Channel: "fax", Recipient: "1"},
+		{Name: "x", Channel: "email", Recipient: "a@b.co", Schedule: "hourly"},
+		{Name: "x", Channel: "email", Recipient: "a@b.co", Window: "1y"},
+	} {
+		bad := bad
+		assert.NotEmpty(t, validateReportSubscription(&bad), "%+v", bad)
+	}
+
+	created := time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC)
+	assert.Equal(t, created.AddDate(0, 0, 1), reportNextDue(ReportSubscription{Schedule: "daily", CreatedAt: created}))
+	sent := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	assert.Equal(t, sent.AddDate(0, 1, 0), reportNextDue(ReportSubscription{Schedule: "monthly", CreatedAt: created, LastSentAt: &sent}))
+}
+
+func TestOnCallAck_AcknowledgesTheIncidentAndEscapesResponder(t *testing.T) {
+	setupTestDB()
+	inc := alerts.AlertIncident{ContainerName: "web", Title: "web down", Status: alerts.IncidentOpen}
+	require.NoError(t, db.GormDB.Create(&inc).Error)
+	hist := db.AlertHistory{RuleName: "r", ContainerName: "web", IncidentID: &inc.ID, Timestamp: time.Now()}
+	require.NoError(t, db.GormDB.Create(&hist).Error)
+
+	tok := signOnCallAckToken(hist.ID, "<b>bob</b>", time.Now().Add(time.Hour).Unix())
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodGet, "/ack/oncall/"+tok, nil)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	c.SetParamNames("token")
+	c.SetParamValues(tok)
+	require.NoError(t, handleGETPublicOnCallAck()(c))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "<b>bob</b>")
+
+	var after alerts.AlertIncident
+	require.NoError(t, db.GormDB.First(&after, inc.ID).Error)
+	assert.Equal(t, alerts.IncidentAcknowledged, after.Status)
+
+	// A signature minted for another purpose with the same key never verifies.
+	_, _, ok := verifyOnCallAckToken(strings.Replace(tok, ".", "A.", 1), time.Now())
+	assert.False(t, ok)
+}
+
+func TestOnCallAck_RotationHandlerRejectsBadCadence(t *testing.T) {
+	setupTestDB()
+	admin := db.User{Username: "ocadmin", IsAdmin: true, IsActive: true}
+	require.NoError(t, db.GormDB.Create(&admin).Error)
+	req := httptest.NewRequest(http.MethodPost, "/api/oncall/rotations", strings.NewReader(`{"name":"p","cadence":"hourly","members_csv":"a,b"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	c := echo.New().NewContext(req, rec)
+	mockUserContext(c, admin.ID, true)
+	require.NoError(t, handlePOSTOnCallRotation()(c))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
 func TestOnCallRotationAndSignedAck(t *testing.T) {

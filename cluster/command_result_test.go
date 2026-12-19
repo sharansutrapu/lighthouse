@@ -239,7 +239,7 @@ func TestHandleCommand_EndToEnd_ScanReportsResultToHub(t *testing.T) {
 			}}
 			spokeWs = ws
 
-			containerID := "scan-e2e-" + tc.name
+			containerID := "scan-e2e-" + strings.NewReplacer(" ", "-", ":", "").Replace(tc.name)
 			GlobalHub.Lock()
 			delete(GlobalHub.CommandResults, containerID)
 			GlobalHub.Unlock()

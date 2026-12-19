@@ -33,19 +33,19 @@ type logsLogicalEntry struct {
 }
 
 var (
-	logsAnsiRe         = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	logsDockerTSRe     = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s(.*)$`)
-	logsKVLevelRe      = regexp.MustCompile(`(?i)\b(?:level|lvl|severity)=["']?(fatal|panic|crit(?:ical)?|err(?:or)?|warn(?:ing)?|info|notice|debug|trace)["']?`)
-	logsSyslogPriRe    = regexp.MustCompile(`^<([0-7])>`)
-	logsMarkerErrorRe  = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(FATAL|PANIC|CRITICAL|ERROR|ERR)(?:$|[\s\]|:),])`)
-	logsMarkerWarnRe   = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(WARNING|WARN)(?:$|[\s\]|:),])`)
-	logsMarkerInfoRe   = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(INFO|NOTICE)(?:$|[\s\]|:),])`)
-	logsMarkerDebugRe  = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(DEBUG|TRACE)(?:$|[\s\]|:),])`)
-	logsStackJavaRe    = regexp.MustCompile(`^(?:\s+at\s+\S+|Caused by:\s+|\s+\.\.\.\s+\d+\s+more)`)
-	logsStackPythonRe  = regexp.MustCompile(`^(?:Traceback \(most recent call last\):|\s+File ".*", line \d+)`)
-	logsStackGoRe      = regexp.MustCompile(`^(?:goroutine \d+ \[|\s+\S+\.go:\d+|created by \S+)`)
-	logsStackNodeRe    = regexp.MustCompile(`^\s+at\s+.*(?::\d+:\d+|\(native\))`)
-	logsStackIndentRe  = regexp.MustCompile(`^(?:\t+|\s{2,})\S`)
+	logsAnsiRe        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	logsDockerTSRe    = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s(.*)$`)
+	logsKVLevelRe     = regexp.MustCompile(`(?i)\b(?:level|lvl|severity)=["']?(fatal|panic|crit(?:ical)?|err(?:or)?|warn(?:ing)?|info|notice|debug|trace)["']?`)
+	logsSyslogPriRe   = regexp.MustCompile(`^<([0-7])>`)
+	logsMarkerErrorRe = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(FATAL|PANIC|CRITICAL|ERROR|ERR)(?:$|[\s\]|:),])`)
+	logsMarkerWarnRe  = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(WARNING|WARN)(?:$|[\s\]|:),])`)
+	logsMarkerInfoRe  = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(INFO|NOTICE)(?:$|[\s\]|:),])`)
+	logsMarkerDebugRe = regexp.MustCompile(`(?i)(?:^|[\s\[|:(])(DEBUG|TRACE)(?:$|[\s\]|:),])`)
+	logsStackJavaRe   = regexp.MustCompile(`^(?:\s+at\s+\S+|Caused by:\s+|\s+\.\.\.\s+\d+\s+more)`)
+	logsStackPythonRe = regexp.MustCompile(`^(?:Traceback \(most recent call last\):|\s+File ".*", line \d+)`)
+	logsStackGoRe     = regexp.MustCompile(`^(?:goroutine \d+ \[|\s+\S+\.go:\d+|created by \S+)`)
+	logsStackNodeRe   = regexp.MustCompile(`^\s+at\s+.*(?::\d+:\d+|\(native\))`)
+	logsStackIndentRe = regexp.MustCompile(`^(?:\t+|\s{2,})\S`)
 )
 
 func logsStripANSI(s string) string {

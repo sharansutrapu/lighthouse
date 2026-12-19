@@ -369,7 +369,9 @@ func (am *AlertManager) deliverGroup(containerName string, triggers []TriggeredR
 		log.Printf("[Alerts] Failed to fetch setting: %v", err)
 	}
 	var teams []db.Team
-	db.GormDB.Find(&teams)
+	if err := db.GormDB.Find(&teams).Error; err != nil {
+		log.Printf("[Alerts] Failed to fetch teams: %v", err)
+	}
 
 	targets := buildTargets(containerName, triggers, deliverable, setting, teams)
 	outcomes := am.sendAll(containerName, node, triggers, targets)

@@ -27,6 +27,26 @@ func TestSeedDefaults_AlertRuleEnabledFlagsAreHonoured(t *testing.T) {
 	}
 }
 
+func TestSeedDefaults_RoleTemplates(t *testing.T) {
+	require.NoError(t, InitDB(":memory:"))
+
+	var admin, observer RoleTemplate
+	require.NoError(t, GormDB.Where("name = ?", "Full Admin").First(&admin).Error)
+	require.NoError(t, GormDB.Where("name = ?", "Read-Only Observer").First(&observer).Error)
+
+	for name, granted := range map[string]bool{
+		"start": admin.CanStart, "stop": admin.CanStop, "restart": admin.CanRestart, "delete": admin.CanDelete, "shell": admin.CanShell,
+		"health": admin.CanViewSystemHealth, "scans": admin.CanRunScans, "deploy create": admin.CanCreateDeployments,
+		"deploy edit": admin.CanEditDeployments, "deploy delete": admin.CanDeleteDeployments,
+	} {
+		assert.True(t, granted, "Full Admin must be able to %s", name)
+	}
+	assert.False(t, admin.IsRestrictedAccess, "the column default must not turn an unrestricted template into a restricted one")
+	assert.False(t, observer.IsRestrictedAccess)
+	assert.False(t, observer.CanStart || observer.CanStop || observer.CanRestart || observer.CanDelete || observer.CanShell ||
+		observer.CanCreateDeployments || observer.CanEditDeployments || observer.CanDeleteDeployments || observer.CanRunScans)
+}
+
 func TestRegisterAlertRuleSeeds_FeaturesShipTheirOwnDefaults(t *testing.T) {
 	prev := extraAlertRuleSeeds
 	t.Cleanup(func() { extraAlertRuleSeeds = prev })

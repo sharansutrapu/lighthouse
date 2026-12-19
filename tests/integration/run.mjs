@@ -39,7 +39,13 @@ async function run(name, command, args, environment = {}) {
     pending = lines.pop();
     for (const line of lines) {
       if (!line.trim()) continue;
-      const event = JSON.parse(line);
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        process.stdout.write(`${line}\n`);
+        continue;
+      }
       if (event.Test && event.Action === 'pass') testCounts.passed++;
       if (event.Test && event.Action === 'fail') testCounts.failed++;
       if (event.Test && event.Action === 'skip') testCounts.skipped++;

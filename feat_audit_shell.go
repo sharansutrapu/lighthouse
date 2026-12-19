@@ -51,9 +51,9 @@ type ShellSession struct {
 
 // ShellRecording holds the gzip-compressed asciicast v2 stream for a session.
 type ShellRecording struct {
-	SessionID string    `gorm:"primaryKey;size:64"`
-	Encoding  string    `gorm:"size:16"` // "gzip"
-	Data      []byte    `gorm:"type:blob"`
+	SessionID string `gorm:"primaryKey;size:64"`
+	Encoding  string `gorm:"size:16"` // "gzip"
+	Data      []byte
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

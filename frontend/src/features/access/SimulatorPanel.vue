@@ -11,7 +11,7 @@
       <div class="acc-form-grid">
         <div class="acc-field acc-span">
           <label for="sim-user">Start from an account (optional)</label>
-          <select id="sim-user" v-model="fromUserId" class="acc-input" @change="startFromUser">
+          <select id="sim-user" v-model="fromUserId" class="acc-input" :disabled="loading" @change="startFromUser">
             <option value="">None: start from scratch</option>
             <option v-for="u in users" :key="u.id" :value="u.id">{{ u.username }}{{ u.team ? ` (team ${u.team})` : '' }}</option>
           </select>
@@ -210,6 +210,7 @@ const loading = ref(false);
 const error = ref('');
 const result = ref(null);
 const baseline = ref(null);
+let startSeq = 0;
 
 const textProblem = computed(() => validatePatternText(text.value));
 const patternCount = computed(() => splitPatterns(text.value).length);
@@ -253,15 +254,20 @@ const simulate = async () => {
 // Loading an account fills the form and simulates its current setting, which
 // later runs are compared with.
 const startFromUser = async () => {
+  const seq = ++startSeq;
   baseline.value = null;
   const user = users.value.find((u) => u.id === Number(fromUserId.value));
-  if (!user) return;
+  if (!user) {
+    loading.value = false;
+    return;
+  }
   text.value = user.allowed_containers || '';
   restricted.value = !!user.is_restricted_access;
   teamId.value = user.team_id || '';
   loading.value = true;
   error.value = '';
   const outcome = await run();
+  if (seq !== startSeq) return;
   loading.value = false;
   if (outcome) {
     baseline.value = outcome;
@@ -270,6 +276,8 @@ const startFromUser = async () => {
 };
 
 const reset = () => {
+  startSeq++;
+  loading.value = false;
   text.value = '';
   restricted.value = true;
   teamId.value = '';

@@ -69,9 +69,9 @@ func applyPendingRestoreAtStart(dbPath string) {
 	applied, err := backup.ApplyPending(dbPath, time.Now())
 	switch {
 	case err != nil:
-		log.Printf("[Restore] A staged restore could not be applied and was left in place (starting on the current database): %v", err)
+		log.Printf("[Restore] A staged restore could not be applied and was left in place (starting on the current database): %q", err.Error())
 	case applied != nil:
-		log.Printf("[Restore] Applied the staged restore of %s; the previous database was kept beside it as %s.pre-restore-*", applied.BackupKey, dbPath)
+		log.Printf("[Restore] Applied the staged restore of %q; the previous database was kept beside it as %q", applied.BackupKey, dbPath+".pre-restore-*")
 	}
 }
 

@@ -293,8 +293,10 @@ const ruleDescription = (d) => rules.value.find((r) => r.id === d.rule_id)?.desc
 
 let poll = null;
 let alive = true;
+let loadSeq = 0;
 
 const load = async ({ silent = false } = {}) => {
+  const seq = ++loadSeq;
   if (silent) refreshing.value = true;
   else loading.value = true;
   refreshContainers();
@@ -302,7 +304,7 @@ const load = async ({ silent = false } = {}) => {
   if (severity.value) params.set('severity', severity.value);
   if (status.value !== 'all') params.set('status', status.value);
   const res = await api(`/api/detections?${params.toString()}`);
-  if (!alive) return;
+  if (!alive || seq !== loadSeq) return;
   if (res.ok) {
     detections.value = res.data.detections || [];
     total.value = res.data.total || detections.value.length;
@@ -323,7 +325,7 @@ const loadRules = async () => {
 
 const ack = async (d) => {
   acking.value = d.id;
-  const res = await api(`/api/detections/${d.id}/ack`, { method: 'POST' });
+  const res = await api(`/api/detections/${encodeURIComponent(d.id)}/ack`, { method: 'POST' });
   acking.value = 0;
   if (res.ok) {
     detections.value = detections.value.map((x) => (x.id === d.id ? res.data : x));
@@ -363,7 +365,7 @@ const saveSettings = async () => {
   settingsSaving.value = false;
   if (res.ok) {
     allowText.value = (res.data.registry_allowlist || []).join('\n');
-    showToast('Saved', entries.length ? `${plural(entries.length, 'registry')} allowed.` : 'The registry rule is off.', 'success');
+    showToast('Saved', entries.length ? `${plural(entries.length, 'registry', 'registries')} allowed.` : 'The registry rule is off.', 'success');
   } else {
     settingsError.value = res.error;
   }

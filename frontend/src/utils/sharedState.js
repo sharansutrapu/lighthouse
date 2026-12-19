@@ -1,6 +1,6 @@
 import { reactive } from 'vue';
-import { secureStorage } from './storage';
-import { apiFetch } from './apiFetch';
+import { secureStorage } from './storage.js';
+import { apiFetch } from './apiFetch.js';
 
 // This module holds the single reactive `sharedState` object used across the
 // whole app (current user, theme, sidebar state, global toast, server-side
@@ -99,13 +99,17 @@ export function initThemeListener() {
   return () => mediaQuery.removeEventListener('change', handleChange);
 }
 
-// showToast displays a global toast notification for 4 seconds.
+// showToast displays a global toast notification for 4 seconds. A newer toast
+// restarts the timer so an earlier one cannot hide it prematurely.
+let toastTimer = null;
 export const showToast = (title, message, type = 'success') => {
   sharedState.toast.title = title;
   sharedState.toast.message = message;
   sharedState.toast.type = type;
   sharedState.toast.visible = true;
-  setTimeout(() => {
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
     sharedState.toast.visible = false;
   }, 4000);
 };
@@ -116,9 +120,7 @@ export const fetchCurrentUser = async () => {
   const token = secureStorage.getItem('token');
   if (!token) return { status: 'missing', user: null };
   try {
-    const res = await apiFetch('/api/user/me', {
-      headers: { Authorization: `Bearer ${token}` }
-    });
+    const res = await apiFetch('/api/user/me');
     if (res.ok) {
       sharedState.currentUser = await res.json();
       return { status: 'ok', user: sharedState.currentUser };
@@ -142,9 +144,7 @@ export const fetchSystemStats = async () => {
   const token = secureStorage.getItem('token');
   if (!token) return;
   try {
-    const res = await apiFetch('/api/system/stats', {
-      headers: { Authorization: `Bearer ${token}` }
-    });
+    const res = await apiFetch('/api/system/stats');
     if (res.ok) {
       if (sharedState.isBackendDisconnected) {
         sharedState.isBackendDisconnected = false;
@@ -206,9 +206,10 @@ export function userCanShell(user) {
 
 // formatBytes renders a byte count as a human-readable string (e.g. "1.5MB").
 export function formatBytes(bytes) {
-  if (!bytes || bytes <= 0 || isNaN(bytes)) return '0B';
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0B';
   const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + sizes[i];
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(Math.max(Math.floor(Math.log(n) / Math.log(k)), 0), sizes.length - 1);
+  return parseFloat((n / Math.pow(k, i)).toFixed(2)) + sizes[i];
 }

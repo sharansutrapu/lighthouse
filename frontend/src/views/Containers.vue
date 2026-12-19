@@ -34,6 +34,7 @@
               :key="f.value"
               class="filter-pill"
               :class="{ active: stateFilter === f.value }"
+              :aria-pressed="stateFilter === f.value"
               @click="stateFilter = f.value"
             >
               {{ f.label }}
@@ -57,6 +58,7 @@
             <input
               type="text"
               v-model="searchQuery"
+              aria-label="Filter containers by name or image"
               placeholder="Filter by name or image..."
             />
           </div>
@@ -122,7 +124,7 @@ import ContainerTable from "../components/ContainerTable.vue";
 import ContainerCreateModal from "../components/ContainerCreateModal.vue";
 import { useContainers } from "../composables/useContainers";
 import { sharedState, showToast } from "../utils/sharedState";
-import { apiFetch } from "../utils/apiFetch";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
 import { indexUpdateCheckItems } from "../features/updates/updates.js";
 
 const stateFilter = ref("all");
@@ -139,7 +141,8 @@ const loadCachedUpdates = async () => {
   try {
     const res = await apiFetch("/api/updates/check");
     if (res.ok) {
-      updateResults.value = await res.json();
+      const data = await res.json();
+      updateResults.value = Array.isArray(data) ? data : [];
     }
   } catch {
     // non-fatal background load
@@ -147,11 +150,13 @@ const loadCachedUpdates = async () => {
 };
 
 const checkUpdates = async () => {
+  if (checkingUpdates.value) return;
   checkingUpdates.value = true;
   try {
     const res = await apiFetch("/api/updates/check?remote=true");
     if (res.ok) {
-      updateResults.value = await res.json();
+      const data = await res.json();
+      updateResults.value = Array.isArray(data) ? data : [];
       const updatesAvailable = updateResults.value.filter((u) => u.update_available);
       if (updatesAvailable.length > 0) {
         showToast("Updates available", `${updatesAvailable.length} container(s) have upstream image updates available.`, "warning");
@@ -159,10 +164,10 @@ const checkUpdates = async () => {
         showToast("Up to date", "All checked containers are running the latest digest.", "success");
       }
     } else {
-      showToast("Check updates failed", `Server returned HTTP ${res.status}`, "error");
+      showToast("Check updates failed", await getAPIError(res, `Server returned HTTP ${res.status}`), "error");
     }
-  } catch (err) {
-    showToast("Check updates failed", err.message, "error");
+  } catch {
+    showToast("Check updates failed", "The server could not be reached.", "error");
   } finally {
     checkingUpdates.value = false;
   }

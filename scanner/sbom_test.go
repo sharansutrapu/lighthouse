@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -16,6 +17,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"lighthouse/db"
 )
+
+func TestClip_NeverSplitsAMultiByteCharacter(t *testing.T) {
+	assert.Equal(t, "abc", clip("abc", 5))
+	assert.Equal(t, "ab", clip("abcd", 2))
+	got := clip("aé", 2) // é is two bytes; cutting at 2 would split it
+	assert.Equal(t, "a", got)
+	assert.True(t, utf8.ValidString(got))
+	assert.Equal(t, "aé…", truncateText("aéz", 3))
+}
 
 func TestParseCycloneDX_Fixture(t *testing.T) {
 	pkgs, truncated, err := ParseCycloneDX([]byte(loadFixture(t, "cyclonedx_sample.json")))

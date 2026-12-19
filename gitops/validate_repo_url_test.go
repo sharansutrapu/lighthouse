@@ -41,6 +41,16 @@ func TestValidateRepoURL(t *testing.T) {
 		{name: "whitespace-only", raw: "   ", wantErr: true, errSub: "must use"},
 		{name: "scheme allow-listed but case-mismatched", raw: "HTTPS://github.com/org/repo.git", wantErr: true, errSub: "must use"},
 
+		// ── Hostile path: SSRF host spellings ───────────────────────────
+		{name: "loopback ip", raw: "https://127.0.0.1/repo.git", wantErr: true, errSub: "not permitted"},
+		{name: "link-local metadata ip", raw: "http://169.254.169.254/latest", wantErr: true, errSub: "not permitted"},
+		{name: "localhost with trailing dot", raw: "https://localhost./repo.git", wantErr: true, errSub: "not permitted"},
+		{name: "decimal ipv4", raw: "http://2130706433/repo.git", wantErr: true, errSub: "dotted-decimal"},
+		{name: "hex ipv4", raw: "http://0x7f.0.0.1/repo.git", wantErr: true, errSub: "dotted-decimal"},
+		{name: "octal ipv4", raw: "http://0177.0.0.1/repo.git", wantErr: true, errSub: "dotted-decimal"},
+		{name: "host starting with dash", raw: "ssh://-oProxyCommand=evil/repo.git", wantErr: true, errSub: "not permitted"},
+		{name: "hostname with numeric label is fine", raw: "https://0x1.example.com/repo.git", wantErr: false},
+
 		// ── Edge: empty ─────────────────────────────────────────────────
 		{name: "empty string", raw: "", wantErr: true, errSub: "required"},
 	}

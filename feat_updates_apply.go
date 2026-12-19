@@ -253,7 +253,8 @@ func updatesPullImageWithAuth(ctx context.Context, cli *client.Client, imageRef 
 		var registries []db.Registry
 		_ = db.GormDB.Find(&registries).Error
 		if reg := updatesMatchRegistry(imageRef, registries); reg != nil && reg.Username != "" {
-			authConfig := registry.AuthConfig{
+			// The registry credential travels only in the pull request header.
+			authConfig := registry.AuthConfig{ // #nosec G117
 				Username:      reg.Username,
 				Password:      reg.Password,
 				ServerAddress: reg.URL,
@@ -268,8 +269,22 @@ func updatesPullImageWithAuth(ctx context.Context, cli *client.Client, imageRef 
 		return err
 	}
 	defer reader.Close()
-	_, _ = io.Copy(io.Discard, reader)
-	return nil
+	// A pull that fails after it started reports the failure inside the stream.
+	dec := json.NewDecoder(reader)
+	for {
+		var msg struct {
+			Error string `json:"error"`
+		}
+		if err := dec.Decode(&msg); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if msg.Error != "" {
+			return errors.New(msg.Error)
+		}
+	}
 }
 
 func runContainerUpdate(oc OpContext) (OpResult, error) {
@@ -401,7 +416,7 @@ func runContainerUpdate(oc OpContext) (OpResult, error) {
 	var gateSummary *updatesGateSummary
 	if pol.RequireScan && !(oc.Claims.IsAdmin && oc.Params["ignore_gate"] == "true") {
 		gateCtx, gateCancel := context.WithTimeout(context.WithoutCancel(oc.Ctx), 3*time.Minute)
-		gs := updatesEvaluateGate(gateCtx, imageName, imageName, newDigest, true, true)
+		gs := updatesGateForPulled(gateCtx, oc.Cli, imageName, newImg.ID)
 		gateCancel()
 		gateSummary = &gs
 		if !gs.Allowed {
@@ -737,7 +752,11 @@ func runStackUpdate(oc OpContext) (OpResult, error) {
 		pol := resolveUpdatePolicy(name, stack.Name, ctr.Labels, policies)
 		if pol.RequireScan && !(oc.Claims.IsAdmin && oc.Params["ignore_gate"] == "true") {
 			gateCtx, gateCancel := context.WithTimeout(context.WithoutCancel(oc.Ctx), 3*time.Minute)
-			gs := updatesEvaluateGate(gateCtx, ctr.Image, ctr.Image, "", true, true)
+			pulledID := ""
+			if img, imgErr := oc.Cli.ImageInspect(gateCtx, ctr.Image); imgErr == nil {
+				pulledID = img.ID
+			}
+			gs := updatesGateForPulled(gateCtx, oc.Cli, ctr.Image, pulledID)
 			gateCancel()
 			if !gs.Allowed {
 				msg := "Vulnerability gate blocked stack update for " + name

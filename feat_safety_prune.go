@@ -759,7 +759,7 @@ func pruneOperationPreflight(oc OpContext) []Finding {
 	}
 	plan, err := scanForPrune(oc, sel)
 	if err != nil {
-		return []Finding{blockFinding("prune_scan_failed", pruneScanFailure(err).Error()+", so the preview cannot be checked.")}
+		return []Finding{blockFinding("prune_scan_failed", upperFirst(pruneScanFailure(err).Error())+", so the preview cannot be checked.")}
 	}
 	if code, message := pruneTokenProblem(tok, sel, plan); code != "" {
 		return []Finding{blockFinding(code, message)}
@@ -796,7 +796,7 @@ func pruneScanFailure(err error) error {
 	if errors.Is(err, errPruneBusy) {
 		return err
 	}
-	return errors.New("Docker could not report what a clean-up would remove")
+	return errors.New("docker could not report what a clean-up would remove")
 }
 
 func pruneOperationPlan(oc OpContext) (string, error) {

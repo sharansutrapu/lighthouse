@@ -28,7 +28,10 @@
       Docker daemon is unreachable from this hub/node; resolved container lists may be incomplete.
     </div>
 
-    <div v-if="errorMsg" class="error-box">{{ errorMsg }}</div>
+    <div v-if="errorMsg" class="error-box" role="alert">
+      {{ errorMsg }}
+      <button type="button" class="page-btn" :disabled="loading" @click="loadAll">Try again</button>
+    </div>
 
     <!-- Snapshot Diff Panel -->
     <section class="page-panel diff-panel">
@@ -50,7 +53,10 @@
         </div>
       </div>
 
-      <div v-if="diffError" class="muted-xs">{{ diffError }}</div>
+      <div v-if="diffError" class="muted-xs" role="alert">{{ diffError }}</div>
+      <div v-else-if="!diffResult && !loading && !loadingDiff" class="muted-xs">
+        No snapshot has been taken yet. Use “Capture Snapshot” to store the current access as a baseline.
+      </div>
       <div v-else-if="diffResult" class="diff-summary">
         <div class="diff-badges">
           <span class="diff-pill">Baseline #{{ diffResult.baseline_snapshot_id }} ({{ formatDate(diffResult.baseline_at) }})</span>
@@ -88,12 +94,12 @@
         <table class="premium-table">
           <thead>
             <tr>
-              <th>User</th>
-              <th>Role / Team</th>
-              <th>Effective Actions</th>
-              <th>Patterns &amp; Containers</th>
-              <th>PATs</th>
-              <th>Last Login</th>
+              <th scope="col">User</th>
+              <th scope="col">Role / Team</th>
+              <th scope="col">Effective Actions</th>
+              <th scope="col">Patterns &amp; Containers</th>
+              <th scope="col">PATs</th>
+              <th scope="col">Last Login</th>
             </tr>
           </thead>
           <tbody v-if="report.users.length > 0">
@@ -118,8 +124,9 @@
                       :key="act"
                       class="perm-chip"
                       :class="{ enabled: allowed }"
+                      :title="allowed ? 'Allowed' : 'Not allowed'"
                     >
-                      {{ act }}
+                      {{ allowed ? '✓' : '✕' }} {{ act }}
                     </span>
                   </div>
                 </td>
@@ -130,6 +137,7 @@
                   <button
                     type="button"
                     class="expand-btn"
+                    :aria-expanded="!!expanded[u.user_id]"
                     @click="toggleExpand(u.user_id)"
                   >
                     {{ expanded[u.user_id] ? 'Hide' : 'Show' }} {{ u.resolved_container_count }} container(s)
@@ -184,18 +192,19 @@ const snapshots = ref([]);
 const selectedSnapshot = ref('');
 const diffResult = ref(null);
 const diffError = ref('');
-const loading = ref(false);
+const loading = ref(true);
 const loadingDiff = ref(false);
 const capturing = ref(false);
 const exporting = ref(false);
 const errorMsg = ref('');
 const expanded = reactive({});
+let diffSeq = 0;
 
 const diffStats = computed(() => summarizeAccessDiff(diffResult.value));
 
 function formatDate(ts) {
-  if (!ts) return '—';
-  return new Date(ts).toLocaleString();
+  const date = ts ? new Date(ts) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : '—';
 }
 
 function toggleExpand(userId) {
@@ -208,7 +217,14 @@ async function fetchReport() {
     errorMsg.value = error;
     return;
   }
-  report.value = { users: data?.users || [], docker_unavailable: Boolean(data?.docker_unavailable) };
+  report.value = {
+    users: (data?.users || []).map((u) => ({
+      ...u,
+      effective_patterns: u.effective_patterns || [],
+      resolved_containers: u.resolved_containers || [],
+    })),
+    docker_unavailable: Boolean(data?.docker_unavailable),
+  };
 }
 
 async function fetchSnapshots() {
@@ -219,10 +235,12 @@ async function fetchSnapshots() {
 }
 
 async function loadDiff() {
+  const mine = ++diffSeq;
   loadingDiff.value = true;
   diffError.value = '';
   const qs = selectedSnapshot.value ? `?since=${encodeURIComponent(selectedSnapshot.value)}` : '';
   const { ok, data, error } = await api(`/api/admin/access-review/diff${qs}`);
+  if (mine !== diffSeq) return;
   loadingDiff.value = false;
   if (!ok) {
     diffResult.value = null;
@@ -233,6 +251,7 @@ async function loadDiff() {
 }
 
 async function captureSnapshot() {
+  if (capturing.value) return;
   capturing.value = true;
   const { ok, error } = await api('/api/admin/access-review/snapshots', { method: 'POST' });
   capturing.value = false;
@@ -246,6 +265,7 @@ async function captureSnapshot() {
 }
 
 async function exportCSV() {
+  if (exporting.value) return;
   exporting.value = true;
   try {
     const res = await apiFetch('/api/admin/access-review/export?format=csv');
@@ -261,8 +281,10 @@ async function exportCSV() {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast('Exported', 'Access review exported as CSV.', 'success');
+  } catch {
+    showToast('Error', 'Export failed. The server is unreachable.', 'error');
   } finally {
     exporting.value = false;
   }
@@ -293,6 +315,11 @@ onMounted(loadAll);
 }
 
 .error-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   margin-bottom: 1rem;
   padding: 0.75rem 1rem;
   border-radius: 10px;
@@ -320,11 +347,13 @@ onMounted(loadAll);
 
 .diff-controls {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
 }
 
 .filter-select {
+  max-width: 100%;
   padding: 0.45rem 0.7rem;
   border-radius: 10px;
   border: 1px solid var(--border);

@@ -18,7 +18,7 @@
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
-          <input type="text" v-model="searchQuery" placeholder="Search stacks..." />
+          <input type="text" v-model="searchQuery" aria-label="Search stacks" placeholder="Search stacks..." />
         </div>
         <button class="btn btn-secondary" @click="fetchStacks" :disabled="loading">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" :class="{ spinning: loading }">
@@ -27,7 +27,7 @@
           </svg>
           Refresh
         </button>
-        <button class="btn btn-primary" @click="openCreateModal">
+        <button v-if="canCreate" class="btn btn-primary" @click="openCreateModal">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
             <line x1="12" y1="5" x2="12" y2="19"></line>
             <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -41,8 +41,14 @@
     <div class="content-wrapper">
       <!-- Stacks Overview Cards / Table -->
       <div v-if="!selectedStack" class="stacks-list-container">
-        <div v-if="loading && stacks.length === 0" class="loading-state">
+        <div v-if="loading && stacks.length === 0" class="loading-state" role="status" aria-label="Loading stacks">
           <div class="spinner"></div>
+        </div>
+
+        <div v-else-if="loadError && stacks.length === 0" class="empty-state-card glass-panel text-center" role="alert">
+          <h3>Could not load stacks</h3>
+          <p>{{ loadError }}</p>
+          <button class="btn btn-secondary" style="margin-top: 1rem;" @click="fetchStacks">Retry</button>
         </div>
 
         <div v-else-if="filteredStacks.length > 0" class="stacks-grid">
@@ -50,7 +56,12 @@
             v-for="stk in filteredStacks"
             :key="stk.id"
             class="stack-card glass-panel"
+            role="button"
+            tabindex="0"
+            :aria-label="`Open stack ${stk.name}`"
             @click="selectStack(stk)"
+            @keydown.enter.self.prevent="selectStack(stk)"
+            @keydown.space.self.prevent="selectStack(stk)"
           >
             <div class="stack-card-header">
               <div class="stack-card-title">
@@ -73,7 +84,7 @@
             </div>
 
             <div class="stack-card-preview">
-              <pre class="yaml-preview"><code>{{ stk.compose_content.slice(0, 180) }}...</code></pre>
+              <pre class="yaml-preview"><code>{{ previewOf(stk) }}</code></pre>
             </div>
 
             <div class="stack-card-footer" @click.stop>
@@ -84,23 +95,28 @@
                   </svg>
                   .env configured
                 </span>
+                <span v-if="stk.service_count" class="stack-updated">{{ stk.running_count }}/{{ stk.service_count }} running</span>
               </div>
               <div class="footer-actions">
                 <button
+                  v-if="canDeploy"
                   class="action-btn success"
                   @click.stop="deployStack(stk)"
                   title="Deploy / Up"
-                  :disabled="actionInProgress === stk.id"
+                  :aria-label="`Deploy stack ${stk.name}`"
+                  :disabled="!!actionInProgress"
                 >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                     <polygon points="5 3 19 12 5 21 5 3"></polygon>
                   </svg>
                 </button>
                 <button
+                  v-if="canStop"
                   class="action-btn warning"
                   @click.stop="stopStack(stk)"
                   title="Stop"
-                  :disabled="actionInProgress === stk.id"
+                  :aria-label="`Stop stack ${stk.name}`"
+                  :disabled="!!actionInProgress"
                 >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                     <rect x="6" y="6" width="12" height="12"></rect>
@@ -110,6 +126,7 @@
                   class="action-btn primary"
                   @click.stop="selectStack(stk)"
                   title="Open Editor"
+                  :aria-label="`Open editor for ${stk.name}`"
                 >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path d="M12 20h9"></path>
@@ -117,9 +134,12 @@
                   </svg>
                 </button>
                 <button
+                  v-if="canDelete"
                   class="action-btn danger"
                   @click.stop="confirmDeleteStack(stk)"
                   title="Delete Stack"
+                  :aria-label="`Delete stack ${stk.name}`"
+                  :disabled="!!actionInProgress"
                 >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                     <polyline points="3 6 5 6 21 6"></polyline>
@@ -129,6 +149,11 @@
               </div>
             </div>
           </div>
+        </div>
+
+        <div v-else-if="stacks.length > 0" class="empty-state-card glass-panel text-center">
+          <h3>No matching stacks</h3>
+          <p>No stack name matches "{{ searchQuery }}".</p>
         </div>
 
         <div v-else class="empty-state-card glass-panel text-center">
@@ -141,7 +166,7 @@
           </div>
           <h3>No Stacks Created Yet</h3>
           <p>Compose multi-container applications visually or paste an existing docker-compose.yml file.</p>
-          <button class="btn btn-primary" style="margin-top: 1rem;" @click="openCreateModal">
+          <button v-if="canCreate" class="btn btn-primary" style="margin-top: 1rem;" @click="openCreateModal">
             Create Your First Stack
           </button>
         </div>
@@ -151,7 +176,7 @@
       <div v-else class="stack-studio-editor animate-fade-in">
         <div class="editor-top-bar glass">
           <div class="bar-left">
-            <button class="btn-icon" @click="selectedStack = null" title="Back to Stacks">
+            <button class="btn-icon" @click="closeEditor" title="Back to Stacks" aria-label="Back to Stacks">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5">
                 <line x1="19" y1="12" x2="5" y2="12"></line>
                 <polyline points="12 19 5 12 12 5"></polyline>
@@ -163,17 +188,22 @@
                 <span class="pulse-dot"></span>
                 {{ selectedStack.status || 'draft' }}
               </div>
+              <span v-if="isDirty" class="unsaved-badge" role="status">{{ t('stacks.unsavedChanges') }}</span>
             </div>
           </div>
 
-          <div class="bar-tabs">
+          <div class="bar-tabs" role="tablist">
             <button
+              role="tab"
+              :aria-selected="activeEditorTab === 'compose'"
               :class="['editor-tab', { active: activeEditorTab === 'compose' }]"
               @click="activeEditorTab = 'compose'"
             >
               docker-compose.yml
             </button>
             <button
+              role="tab"
+              :aria-selected="activeEditorTab === 'env'"
               :class="['editor-tab', { active: activeEditorTab === 'env' }]"
               @click="activeEditorTab = 'env'"
             >
@@ -184,8 +214,16 @@
           <div class="bar-actions">
             <button
               class="btn btn-secondary"
-              @click="saveStack"
-              :disabled="saving"
+              @click="validateCompose"
+              :disabled="validating || saving || !!actionInProgress"
+            >
+              {{ validating ? t('stacks.validating') : t('stacks.validate') }}
+            </button>
+            <button
+              v-if="canEdit"
+              class="btn btn-secondary"
+              @click="saveStack()"
+              :disabled="saving || !isDirty || !!actionInProgress"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                 <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
@@ -195,19 +233,21 @@
               {{ saving ? 'Saving...' : 'Save' }}
             </button>
             <button
+              v-if="canDeploy"
               class="btn btn-success"
               @click="deployStack(selectedStack)"
-              :disabled="actionInProgress === selectedStack.id"
+              :disabled="saving || !!actionInProgress"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                 <polygon points="5 3 19 12 5 21 5 3"></polygon>
               </svg>
-              Deploy Stack
+              {{ isDirty && canEdit ? t('stacks.saveAndDeploy') : 'Deploy Stack' }}
             </button>
             <button
+              v-if="canStop"
               class="btn btn-warning"
               @click="stopStack(selectedStack)"
-              :disabled="actionInProgress === selectedStack.id"
+              :disabled="saving || !!actionInProgress"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                 <rect x="6" y="6" width="12" height="12"></rect>
@@ -215,9 +255,10 @@
               Stop
             </button>
             <button
+              v-if="canRestart"
               class="btn btn-secondary"
               @click="restartStack(selectedStack)"
-              :disabled="actionInProgress === selectedStack.id"
+              :disabled="saving || !!actionInProgress"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                 <polyline points="23 4 23 10 17 10"></polyline>
@@ -226,9 +267,10 @@
               Restart
             </button>
             <button
+              v-if="canDelete"
               class="btn btn-danger"
               @click="downStack(selectedStack)"
-              :disabled="actionInProgress === selectedStack.id"
+              :disabled="saving || !!actionInProgress"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                 <polyline points="3 6 5 6 21 6"></polyline>
@@ -239,11 +281,18 @@
           </div>
         </div>
 
+        <div v-if="validation.message" :class="['validation-banner', validation.valid ? 'ok' : 'bad']" :role="validation.valid ? 'status' : 'alert'">
+          <strong>{{ validation.valid ? t('stacks.validationPassed') : t('stacks.validationFailed') }}</strong>
+          <pre v-if="!validation.valid">{{ validation.message }}</pre>
+        </div>
+
         <div class="editor-body">
           <div v-show="activeEditorTab === 'compose'" class="code-editor-wrapper">
             <textarea
               v-model="selectedStack.compose_content"
               class="code-textarea"
+              aria-label="docker-compose.yml"
+              :readonly="!canEdit"
               placeholder="# Enter docker-compose.yml here...&#10;version: '3.8'&#10;services:&#10;  app:&#10;    image: nginx:alpine&#10;    ports:&#10;      - '8080:80'"
               spellcheck="false"
             ></textarea>
@@ -252,35 +301,57 @@
             <textarea
               v-model="selectedStack.env_content"
               class="code-textarea env-theme"
+              aria-label=".env"
+              :readonly="!canEdit"
               placeholder="# KEY=VALUE environment pairs&#10;PORT=3000&#10;NODE_ENV=production"
               spellcheck="false"
             ></textarea>
           </div>
+        </div>
+        <div class="stack-services" aria-label="Services">
+          <h4>{{ t('stacks.servicesTitle') }}</h4>
+          <p v-if="servicesLoading && stackContainers.length === 0" class="stack-updated">Loading...</p>
+          <p v-else-if="stackContainers.length === 0" class="stack-updated">{{ t('stacks.noServices') }}</p>
+          <ul v-else class="services-list">
+            <li v-for="ctr in stackContainers" :key="ctr.id">
+              <span :class="['status-pill mini', ctr.state === 'running' ? 'running' : 'stopped']">{{ ctr.state }}</span>
+              <span class="service-name">{{ ctr.service || ctr.name }}</span>
+              <span class="stack-updated">{{ ctr.name }} · {{ ctr.status }}</span>
+            </li>
+          </ul>
         </div>
         <FeatureSlot name="stack-detail" :context="{ stack: selectedStack }" />
       </div>
     </div>
 
     <!-- Create Stack Modal -->
-    <div v-if="createModalOpen" class="modal-overlay" @click.self="createModalOpen = false">
-      <div class="modal-content shadow-2xl stack-modal">
+    <div v-if="createModalOpen" class="modal-overlay" @click.self="closeCreateModal">
+      <div ref="createRef" class="modal-content shadow-2xl stack-modal" role="dialog" aria-modal="true" aria-labelledby="stack-create-title">
         <div class="modal-header">
-          <h3>Create New Stack</h3>
-          <button class="close-btn" @click="createModalOpen = false">✕</button>
+          <h3 id="stack-create-title">Create New Stack</h3>
+          <button class="close-btn" aria-label="Close" @click="closeCreateModal">✕</button>
         </div>
+        <form @submit.prevent="submitCreateStack">
         <div class="modal-body">
           <div class="form-group">
-            <label>Stack Name *</label>
+            <label for="stack-name">Stack Name *</label>
             <input
+              id="stack-name"
               type="text"
               v-model="newStackName"
               placeholder="e.g. web-app, monitoring, redis-cluster"
               class="form-input"
+              autocomplete="off"
+              maxlength="64"
+              required
             />
+            <small v-if="createError" class="form-error" role="alert">{{ createError }}</small>
+            <small v-else class="stack-updated">Lowercase letters, digits, "-" or "_"; max 64 characters.</small>
           </div>
           <div class="form-group">
-            <label>Template or Initial Compose File</label>
+            <label for="stack-compose">Template or Initial Compose File</label>
             <textarea
+              id="stack-compose"
               v-model="newStackCompose"
               rows="10"
               class="form-input code-font"
@@ -289,30 +360,54 @@
           </div>
         </div>
         <div class="modal-actions">
-          <button class="modal-btn cancel" @click="createModalOpen = false">Cancel</button>
-          <button class="modal-btn confirm primary" @click="submitCreateStack" :disabled="!newStackName.trim()">
-            Create Stack
+          <button type="button" class="modal-btn cancel" :disabled="creating" @click="closeCreateModal">Cancel</button>
+          <button type="submit" class="modal-btn confirm primary" :disabled="creating || !newStackName.trim()">
+            {{ creating ? 'Creating...' : 'Create Stack' }}
+          </button>
+        </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Delete Stack Modal -->
+    <div v-if="deleteTarget" class="modal-overlay" @click.self="closeDelete">
+      <div ref="deleteRef" class="modal-content shadow-2xl stack-modal" role="dialog" aria-modal="true" aria-labelledby="stack-delete-title">
+        <div class="modal-header">
+          <h3 id="stack-delete-title">Delete Stack</h3>
+          <button class="close-btn" aria-label="Close" :disabled="deleting" @click="closeDelete">✕</button>
+        </div>
+        <div class="modal-body">
+          <p>Delete stack "{{ deleteTarget.name }}"? This removes the stack definition.</p>
+          <label class="checkbox-label" style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+            <input type="checkbox" v-model="deleteAlsoDown" :disabled="deleting" />
+            {{ t('stacks.deleteAlsoDown') }}
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button class="modal-btn cancel" :disabled="deleting" @click="closeDelete">Cancel</button>
+          <button class="modal-btn confirm error" :disabled="deleting" @click="executeDelete">
+            {{ deleting ? 'Deleting...' : 'Delete' }}
           </button>
         </div>
       </div>
     </div>
 
     <!-- Live Execution / Deploy Console Modal -->
-    <div v-if="executionModal.open" class="modal-overlay" @click.self="executionModal.open = false">
-      <div class="modal-content shadow-2xl console-modal">
+    <div v-if="executionModal.open" class="modal-overlay" @click.self="closeExecution">
+      <div ref="executionRef" class="modal-content shadow-2xl console-modal" role="dialog" aria-modal="true" aria-labelledby="stack-exec-title">
         <div class="modal-header">
           <div class="console-title">
             <span class="status-indicator" :class="executionModal.status"></span>
-            <h3>{{ executionModal.title }}</h3>
+            <h3 id="stack-exec-title">{{ executionModal.title }}</h3>
           </div>
-          <button class="close-btn" @click="executionModal.open = false">✕</button>
+          <button class="close-btn" aria-label="Close" @click="closeExecution">✕</button>
         </div>
         <div class="modal-body console-body">
           <pre class="terminal-output"><code>{{ executionModal.output }}</code></pre>
           <FeatureSlot name="stack-run-error" :context="{ explanation: executionModal.explanation }" />
         </div>
         <div class="modal-actions">
-          <button class="modal-btn confirm primary" @click="executionModal.open = false">Close</button>
+          <button class="modal-btn confirm primary" @click="closeExecution">Close</button>
         </div>
       </div>
     </div>
@@ -320,19 +415,34 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from "vue";
-import { apiFetch } from "../utils/apiFetch";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
+import { sharedState, showToast, userCanStop, userCanRestart } from "../utils/sharedState";
+import { confirmDialog } from "../components/ui/useConfirm.js";
+import { useModalA11y } from "../composables/useModalA11y";
+import { t } from "../i18n/index.js";
 import FeatureSlot from "../features/FeatureSlot.vue";
+
+const STACK_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 const stacks = ref([]);
 const loading = ref(false);
+const loadError = ref("");
 const saving = ref(false);
+const validating = ref(false);
+const validation = ref({ valid: false, message: "" });
 const searchQuery = ref("");
 const selectedStack = ref(null);
+const savedContent = ref({ compose: "", env: "" });
 const activeEditorTab = ref("compose");
 const actionInProgress = ref(null);
+const stackContainers = ref([]);
+const servicesLoading = ref(false);
 
 const createModalOpen = ref(false);
+const creating = ref(false);
+const createError = ref("");
 const newStackName = ref("");
 const newStackCompose = ref(`version: '3.8'
 services:
@@ -343,22 +453,53 @@ services:
     restart: unless-stopped
 `);
 
+const deleteTarget = ref(null);
+const deleteAlsoDown = ref(false);
+const deleting = ref(false);
+
 const executionModal = ref({
   open: false,
   title: "",
   output: "",
-  status: "idle"
+  status: "idle",
+  explanation: null
+});
+
+const createRef = ref(null);
+const deleteRef = ref(null);
+const executionRef = ref(null);
+let disposed = false;
+let fetchSeq = 0;
+let servicesSeq = 0;
+
+// Each action mirrors the server-side permission checks (the backend remains
+// the authority); controls the caller cannot use are hidden.
+const currentUser = computed(() => sharedState.currentUser);
+const isAdmin = computed(() => currentUser.value?.is_admin === true);
+const canCreate = computed(() => isAdmin.value || currentUser.value?.can_create_deployments === true);
+const canEdit = computed(() => isAdmin.value || currentUser.value?.can_edit_deployments === true);
+const canDeploy = computed(() => canCreate.value);
+const canDelete = computed(() => isAdmin.value || currentUser.value?.can_delete_deployments === true);
+const canStop = computed(() => userCanStop(currentUser.value));
+const canRestart = computed(() => userCanRestart(currentUser.value));
+
+const isDirty = computed(() => {
+  const stk = selectedStack.value;
+  if (!stk) return false;
+  return (stk.compose_content || "") !== savedContent.value.compose || (stk.env_content || "") !== savedContent.value.env;
 });
 
 const filteredStacks = computed(() => {
   if (!searchQuery.value) return stacks.value;
   const q = searchQuery.value.toLowerCase();
-  return stacks.value.filter((s) => s.name.toLowerCase().includes(q));
+  return stacks.value.filter((s) => (s.name || "").toLowerCase().includes(q));
 });
 
 const formatDate = (d) => {
-  if (!d) return "Just now";
-  return new Date(d).toLocaleDateString(undefined, {
+  const date = d ? new Date(d) : null;
+  if (!date) return "just now";
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -366,33 +507,89 @@ const formatDate = (d) => {
   });
 };
 
+const previewOf = (stk) => {
+  const content = stk.compose_content || "";
+  return content.length > 180 ? `${content.slice(0, 180)}…` : content;
+};
+
 const fetchStacks = async () => {
+  const seq = ++fetchSeq;
   loading.value = true;
   try {
     const res = await apiFetch("/api/stacks");
+    if (seq !== fetchSeq || disposed) return;
     if (res.ok) {
-      stacks.value = await res.json();
+      const data = await res.json();
+      if (seq !== fetchSeq || disposed) return;
+      stacks.value = Array.isArray(data) ? data : [];
+      loadError.value = "";
+    } else {
+      loadError.value = await getAPIError(res, `Failed to load stacks (HTTP ${res.status}).`);
     }
   } catch (err) {
-    console.error("Failed to load stacks:", err);
+    if (seq !== fetchSeq || disposed) return;
+    loadError.value = "Failed to load stacks. The server could not be reached.";
   } finally {
-    loading.value = false;
+    if (seq === fetchSeq) loading.value = false;
+  }
+};
+
+// loadServices lists the live containers of the open stack (GET /api/stacks/:id).
+const loadServices = async (id) => {
+  const seq = ++servicesSeq;
+  servicesLoading.value = true;
+  try {
+    const res = await apiFetch(`/api/stacks/${encodeURIComponent(id)}`);
+    if (seq !== servicesSeq || disposed) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (seq !== servicesSeq || disposed) return;
+      stackContainers.value = Array.isArray(data?.containers) ? data.containers : [];
+    } else {
+      stackContainers.value = [];
+    }
+  } catch {
+    if (seq === servicesSeq) stackContainers.value = [];
+  } finally {
+    if (seq === servicesSeq) servicesLoading.value = false;
   }
 };
 
 const openCreateModal = () => {
   newStackName.value = "";
+  createError.value = "";
   createModalOpen.value = true;
 };
 
+const closeCreateModal = () => {
+  if (creating.value) return;
+  createModalOpen.value = false;
+};
+
+const openEditor = (stk) => {
+  selectedStack.value = { ...stk, compose_content: stk.compose_content || "", env_content: stk.env_content || "" };
+  savedContent.value = { compose: selectedStack.value.compose_content, env: selectedStack.value.env_content };
+  activeEditorTab.value = "compose";
+  validation.value = { valid: false, message: "" };
+  stackContainers.value = [];
+  loadServices(stk.id);
+};
+
 const submitCreateStack = async () => {
-  if (!newStackName.value.trim()) return;
+  if (creating.value) return;
+  const name = newStackName.value.trim().toLowerCase();
+  if (!STACK_NAME_RE.test(name)) {
+    createError.value = "Name must be 1-64 lowercase letters, digits, '-' or '_', starting with a letter or digit.";
+    return;
+  }
+  createError.value = "";
+  creating.value = true;
   try {
     const res = await apiFetch("/api/stacks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: newStackName.value.trim(),
+        name,
         compose_content: newStackCompose.value,
         env_content: ""
       })
@@ -400,101 +597,228 @@ const submitCreateStack = async () => {
     if (res.ok) {
       const created = await res.json();
       createModalOpen.value = false;
+      showToast("Stack created", `${created.name || name} was created.`, "success");
       await fetchStacks();
-      selectedStack.value = created;
+      openEditor(created);
     } else {
-      const err = await res.json();
-      alert("Error creating stack: " + (err.error || res.statusText));
+      createError.value = await getAPIError(res, res.statusText || "Failed to create stack.");
     }
   } catch (err) {
-    alert("Request failed: " + err.message);
+    createError.value = "Request failed. The server could not be reached.";
+  } finally {
+    creating.value = false;
   }
 };
 
 const selectStack = (stk) => {
-  selectedStack.value = { ...stk };
-  activeEditorTab.value = "compose";
+  openEditor(stk);
 };
 
+const closeEditor = async () => {
+  if (isDirty.value) {
+    const discard = await confirmDialog({
+      title: t("stacks.unsavedChanges"),
+      message: "Discard your unsaved changes to this stack?",
+      confirmText: "Discard",
+      variant: "warning"
+    });
+    if (!discard) return;
+  }
+  selectedStack.value = null;
+  stackContainers.value = [];
+};
+
+// saveStack persists the editor content; resolves true when it was saved.
 const saveStack = async () => {
-  if (!selectedStack.value) return;
+  const stk = selectedStack.value;
+  if (!stk || saving.value || !canEdit.value) return false;
   saving.value = true;
+  const sent = { compose: stk.compose_content || "", env: stk.env_content || "" };
   try {
-    const res = await apiFetch(`/api/stacks/${selectedStack.value.id}`, {
+    const res = await apiFetch(`/api/stacks/${encodeURIComponent(stk.id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        compose_content: selectedStack.value.compose_content,
-        env_content: selectedStack.value.env_content
-      })
+      body: JSON.stringify({ compose_content: sent.compose, env_content: sent.env })
     });
-    if (res.ok) {
-      const updated = await res.json();
-      selectedStack.value = updated;
-      await fetchStacks();
+    if (!res.ok) {
+      showToast("Save failed", await getAPIError(res, "Failed saving stack."), "error");
+      return false;
     }
+    const updated = await res.json().catch(() => ({}));
+    savedContent.value = sent;
+    if (selectedStack.value?.id === stk.id) {
+      selectedStack.value = { ...selectedStack.value, status: updated.status || selectedStack.value.status, updated_at: updated.updated_at || selectedStack.value.updated_at };
+    }
+    showToast("Stack saved", `${stk.name} was saved.`, "success");
+    await fetchStacks();
+    return true;
   } catch (err) {
-    alert("Failed saving stack: " + err.message);
+    showToast("Save failed", "The server could not be reached.", "error");
+    return false;
   } finally {
     saving.value = false;
   }
 };
 
+const validateCompose = async () => {
+  const stk = selectedStack.value;
+  if (!stk || validating.value) return;
+  validating.value = true;
+  validation.value = { valid: false, message: "" };
+  try {
+    const res = await apiFetch("/api/stacks/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ compose_content: stk.compose_content || "" })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.valid) {
+      validation.value = { valid: true, message: data.message || t("stacks.validationPassed") };
+    } else {
+      validation.value = { valid: false, message: data.error || res.statusText || t("stacks.validationFailed") };
+    }
+  } catch (err) {
+    validation.value = { valid: false, message: "The server could not be reached." };
+  } finally {
+    validating.value = false;
+  }
+};
+
 const runAction = async (stk, action) => {
+  if (actionInProgress.value) return;
+  const editing = selectedStack.value?.id === stk.id;
+  if (action === "deploy" && editing && isDirty.value && canEdit.value) {
+    if (!(await saveStack())) return;
+  }
   actionInProgress.value = stk.id;
   executionModal.value = {
     open: true,
     title: `Running docker compose ${action} on ${stk.name}...`,
     output: "Executing compose command on host...\n",
-    status: "running"
+    status: "running",
+    explanation: null
   };
 
   try {
-    const res = await apiFetch(`/api/stacks/${stk.id}/${action}`, { method: "POST" });
-    const data = await res.json();
+    const res = await apiFetch(`/api/stacks/${encodeURIComponent(stk.id)}/${action}`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (disposed) return;
     if (res.ok) {
       executionModal.value.status = "success";
       executionModal.value.title = `Stack ${action.toUpperCase()} Succeeded`;
       executionModal.value.output = data.output || `docker compose ${action} completed successfully.`;
-      if (selectedStack.value && selectedStack.value.id === stk.id) {
-        selectedStack.value.status = data.status || stk.status;
+      if (editing && selectedStack.value) {
+        selectedStack.value.status = data.status || selectedStack.value.status;
       }
-      await fetchStacks();
     } else {
       executionModal.value.status = "error";
       executionModal.value.title = `Stack ${action.toUpperCase()} Failed`;
-      executionModal.value.output = data.output || data.error || "Execution failed";
+      let output = data.output || data.error || res.statusText || "Execution failed";
+      if (data.approval_id) output += `\nApproval request #${data.approval_id} was created.`;
+      executionModal.value.output = output;
       executionModal.value.explanation = data.explanation || null;
     }
+    await fetchStacks();
+    if (selectedStack.value?.id === stk.id) {
+      const fresh = stacks.value.find((s) => s.id === stk.id);
+      if (fresh) selectedStack.value.status = fresh.status;
+      loadServices(stk.id);
+    }
   } catch (err) {
+    if (disposed) return;
     executionModal.value.status = "error";
     executionModal.value.title = `Action Failed`;
-    executionModal.value.output = err.message;
+    executionModal.value.output = "The server could not be reached.";
   } finally {
     actionInProgress.value = null;
   }
 };
 
+const closeExecution = () => {
+  executionModal.value.open = false;
+};
+
 const deployStack = (stk) => runAction(stk, "deploy");
 const stopStack = (stk) => runAction(stk, "stop");
 const restartStack = (stk) => runAction(stk, "restart");
-const downStack = (stk) => runAction(stk, "down");
+const downStack = async (stk) => {
+  const confirmed = await confirmDialog({
+    title: "Take down stack",
+    message: `Run docker compose down for "${stk.name}"? Its containers and networks are removed; volumes are kept.`,
+    confirmText: "Take down",
+    variant: "danger"
+  });
+  if (confirmed) runAction(stk, "down");
+};
 
-const confirmDeleteStack = async (stk) => {
-  if (!confirm(`Are you sure you want to delete stack "${stk.name}"? This removes the stack definition.`)) return;
+const confirmDeleteStack = (stk) => {
+  deleteAlsoDown.value = false;
+  deleteTarget.value = stk;
+};
+
+const closeDelete = () => {
+  if (deleting.value) return;
+  deleteTarget.value = null;
+};
+
+const executeDelete = async () => {
+  const stk = deleteTarget.value;
+  if (!stk || deleting.value) return;
+  deleting.value = true;
   try {
-    const res = await apiFetch(`/api/stacks/${stk.id}`, { method: "DELETE" });
+    const query = deleteAlsoDown.value ? "?down=true" : "";
+    const res = await apiFetch(`/api/stacks/${encodeURIComponent(stk.id)}${query}`, { method: "DELETE" });
     if (res.ok) {
+      showToast("Stack deleted", `${stk.name} was deleted.`, "success");
       if (selectedStack.value?.id === stk.id) selectedStack.value = null;
+      deleteTarget.value = null;
       await fetchStacks();
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast("Delete failed", data.output ? `${data.error || "Delete failed"}\n${data.output}` : data.error || "Failed to delete stack.", "error");
     }
   } catch (err) {
-    alert("Delete failed: " + err.message);
+    showToast("Delete failed", "The server could not be reached.", "error");
+  } finally {
+    deleting.value = false;
   }
 };
 
+watch(
+  () => [selectedStack.value?.compose_content, selectedStack.value?.env_content],
+  () => {
+    if (validation.value.message) validation.value = { valid: false, message: "" };
+  }
+);
+
+const warnBeforeUnload = (event) => {
+  if (!isDirty.value) return;
+  event.preventDefault();
+  event.returnValue = "";
+};
+
+onBeforeRouteLeave(async () => {
+  if (!isDirty.value) return true;
+  return confirmDialog({
+    title: t("stacks.unsavedChanges"),
+    message: "Leave this page and discard your unsaved changes?",
+    confirmText: "Discard",
+    variant: "warning"
+  });
+});
+
+useModalA11y(createModalOpen, createRef, closeCreateModal);
+useModalA11y(() => !!deleteTarget.value, deleteRef, closeDelete);
+useModalA11y(() => executionModal.value.open, executionRef, closeExecution);
+
 onMounted(() => {
+  window.addEventListener("beforeunload", warnBeforeUnload);
   fetchStacks();
+});
+
+onUnmounted(() => {
+  disposed = true;
+  window.removeEventListener("beforeunload", warnBeforeUnload);
 });
 </script>
 
@@ -789,5 +1113,116 @@ onMounted(() => {
 .form-input.code-font {
   font-family: ui-monospace, monospace;
   font-size: 0.8rem;
+}
+
+.form-error {
+  display: block;
+  margin-top: 0.35rem;
+  color: #ef4444;
+}
+
+.status-pill.partial {
+  background: rgba(245, 158, 11, 0.15);
+  color: #f59e0b;
+}
+
+.status-pill.failed {
+  background: rgba(239, 68, 68, 0.15);
+  color: #ef4444;
+}
+
+.unsaved-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.15rem 0.5rem;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}
+
+.validation-banner {
+  padding: 0.6rem 1.25rem;
+  font-size: 0.85rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.validation-banner.ok {
+  background: rgba(16, 185, 129, 0.12);
+  color: #10b981;
+}
+
+.validation-banner.bad {
+  background: rgba(239, 68, 68, 0.12);
+  color: #ef4444;
+}
+
+.validation-banner pre {
+  margin: 0.35rem 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 0.8rem;
+}
+
+.stack-services {
+  padding: 0.75rem 1.25rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.stack-services h4 {
+  margin: 0 0 0.5rem;
+  font-size: 0.85rem;
+}
+
+.services-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.services-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.service-name {
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+
+.editor-top-bar {
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.bar-actions {
+  flex-wrap: wrap;
+}
+
+.editor-body {
+  min-height: 0;
+}
+
+@media (max-width: 720px) {
+  .stack-studio-editor {
+    height: auto;
+    min-height: calc(100vh - 140px);
+  }
+
+  .code-textarea {
+    min-height: 50vh;
+  }
+
+  .header-actions {
+    flex-wrap: wrap;
+  }
 }
 </style>

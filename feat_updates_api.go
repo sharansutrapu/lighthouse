@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"lighthouse/db"
@@ -34,6 +35,19 @@ func registerUpdatesFeatureRoutes(r *echo.Group, cli *client.Client) {
 	r.POST("/updates/approvals/:id/deny", handlePOSTDenyUpdate())
 	r.GET("/updates/runs", handleGETUpdateRuns())
 	r.POST("/updates/rollback", handlePOSTUpdateRollback(cli))
+}
+
+const updatesDecisionNoteMax = 400 // matches the size of UpdateApproval.DecisionNote
+
+// updatesDecisionNote trims a reviewer note to the column width, ellipsis
+// included, so it can never overflow a varchar(400) on PostgreSQL.
+func updatesDecisionNote(raw string) string {
+	note := strings.TrimSpace(raw)
+	runes := []rune(note)
+	if len(runes) <= updatesDecisionNoteMax {
+		return note
+	}
+	return string(runes[:updatesDecisionNoteMax-1]) + "…"
 }
 
 func updatesClaims(c echo.Context) (*UserClaims, bool) {
@@ -84,9 +98,15 @@ func handlePOSTCheckUpdates(cli *client.Client) echo.HandlerFunc {
 		defer cancel()
 
 		var views []updateCandidateView
+		subject := strings.TrimSpace(req.Subject)
+		// A full check queries every registry; repeated clicks reuse the result
+		// of the one that just ran instead of hammering them.
+		if remote && subject == "" && !updatesClaimFullCheck(updatesNow()) {
+			remote = false
+		}
 		if remote {
 			eng := getSharedUpdatesEngine(cli)
-			cands, err := eng.CheckSubject(ctx, strings.TrimSpace(req.Subject), false)
+			cands, err := eng.CheckSubject(ctx, subject, false)
 			if err != nil {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed checking updates: " + err.Error()})
 			}
@@ -114,6 +134,24 @@ func handlePOSTCheckUpdates(cli *client.Client) echo.HandlerFunc {
 			"candidates":        views,
 		})
 	}
+}
+
+const updatesFullCheckGap = 30 * time.Second
+
+var (
+	updatesFullCheckMu   sync.Mutex
+	updatesLastFullCheck time.Time
+)
+
+// updatesClaimFullCheck reports whether a full live check may start now.
+func updatesClaimFullCheck(now time.Time) bool {
+	updatesFullCheckMu.Lock()
+	defer updatesFullCheckMu.Unlock()
+	if now.Sub(updatesLastFullCheck) < updatesFullCheckGap {
+		return false
+	}
+	updatesLastFullCheck = now
+	return true
 }
 
 func visibleUpdateCandidates(claims *UserClaims, status string, limit int) []updateCandidateView {
@@ -359,7 +397,7 @@ func handlePOSTRequestUpdateApproval() echo.HandlerFunc {
 			Status:           updatesApprovalPending,
 			RequestedByID:    claims.ID,
 			RequestedBy:      claims.Username,
-			DecisionNote:     truncate(strings.TrimSpace(req.Note), 400),
+			DecisionNote:     updatesDecisionNote(req.Note),
 			CreatedAt:        updatesNow(),
 		}
 		if err := db.GormDB.Create(&app).Error; err != nil {
@@ -437,7 +475,7 @@ func handlePOSTApproveUpdate(cli *client.Client) echo.HandlerFunc {
 			"status":        status,
 			"decided_by_id": claims.ID,
 			"decided_by":    claims.Username,
-			"decision_note": truncate(strings.TrimSpace(req.Note), 400),
+			"decision_note": updatesDecisionNote(req.Note),
 			"decided_at":    &now,
 			"run_id":        runID,
 		}).Error
@@ -481,7 +519,7 @@ func handlePOSTDenyUpdate() echo.HandlerFunc {
 			"status":        updatesApprovalDenied,
 			"decided_by_id": claims.ID,
 			"decided_by":    claims.Username,
-			"decision_note": truncate(strings.TrimSpace(req.Note), 400),
+			"decision_note": updatesDecisionNote(req.Note),
 			"decided_at":    &now,
 		}).Error
 		if app.CandidateID > 0 {
@@ -572,6 +610,9 @@ func mcpListUpdateCandidatesHandler() server.ToolHandlerFunc {
 		}
 		status := strings.TrimSpace(getMCPStringParam(request, "status"))
 		limit := min(getMCPIntParam(request, "limit", 20), 50)
+		if limit < 1 {
+			limit = 20
+		}
 		views := visibleUpdateCandidates(caller, status, limit)
 		b, _ := json.MarshalIndent(views, "", "  ")
 		return mcp.NewToolResultText(string(b)), nil

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sort"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"lighthouse/db"
 
 	"github.com/moby/moby/client"
+	"gorm.io/gorm"
 )
 
 const (
@@ -202,21 +204,23 @@ func metricsAggregateRawToRollups(scope, bucket string, rows []metricsRawRow) []
 }
 
 func metricsUpsertRollups(rollups []StatRollup) error {
-	for _, r := range rollups {
-		var existing StatRollup
-		err := db.GormDB.
-			Where("scope = ? AND subject = ? AND node_id = ? AND bucket = ? AND bucket_start = ?",
-				r.Scope, r.Subject, r.NodeID, r.Bucket, r.BucketStart).
-			Limit(1).Find(&existing).Error
-		if err != nil {
-			return err
-		}
-		if existing.ID == 0 {
-			if err := db.GormDB.Create(&r).Error; err != nil {
+	return db.GormDB.Transaction(func(tx *gorm.DB) error {
+		for _, r := range rollups {
+			var existing StatRollup
+			err := tx.
+				Where("scope = ? AND subject = ? AND node_id = ? AND bucket = ? AND bucket_start = ?",
+					r.Scope, r.Subject, r.NodeID, r.Bucket, r.BucketStart).
+				Limit(1).Find(&existing).Error
+			if err != nil {
 				return err
 			}
-		} else {
-			if err := db.GormDB.Model(&StatRollup{}).Where("id = ?", existing.ID).Updates(map[string]interface{}{
+			if existing.ID == 0 {
+				if err := tx.Create(&r).Error; err != nil {
+					return err
+				}
+				continue
+			}
+			if err := tx.Model(&StatRollup{}).Where("id = ?", existing.ID).Updates(map[string]interface{}{
 				"cpu_avg":         r.CPUAvg,
 				"cpu_max":         r.CPUMax,
 				"mem_avg":         r.MemAvg,
@@ -230,9 +234,33 @@ func metricsUpsertRollups(rollups []StatRollup) error {
 				return err
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
+
+// metricsRollupMaxRawRows bounds the raw rows loaded per rollup cycle.
+const metricsRollupMaxRawRows = 200000
+
+// metricsLoadRawRows pages raw stat rows since the given time into normalized rows.
+func metricsLoadRawRows[T any](since time.Time, convert func(T) metricsRawRow) ([]metricsRawRow, error) {
+	var rows []metricsRawRow
+	var batch []T
+	res := db.GormDB.Where("timestamp >= ?", since).FindInBatches(&batch, 10000, func(_ *gorm.DB, _ int) error {
+		for _, s := range batch {
+			rows = append(rows, convert(s))
+		}
+		if len(rows) >= metricsRollupMaxRawRows {
+			return errMetricsRollupRowCap
+		}
+		return nil
+	})
+	if res.Error != nil && !errors.Is(res.Error, errMetricsRollupRowCap) {
+		return nil, res.Error
+	}
+	return rows, nil
+}
+
+var errMetricsRollupRowCap = errors.New("rollup raw row cap reached")
 
 // metricsRunRollupsCycle builds 5m and 1h rollups from recent raw Stat and
 // SystemStat rows and prunes expired rollup buckets.
@@ -240,53 +268,54 @@ func metricsRunRollupsCycle(now time.Time) {
 	if db.GormDB == nil {
 		return
 	}
-	// Process the last 2 hours of raw data so completed and active buckets stay fresh.
-	since := now.UTC().Add(-2 * time.Hour)
+	// Start at the previous whole hour so every 1h bucket we rewrite is fully
+	// covered by raw rows; a partial window would overwrite it with partial data.
+	since := now.UTC().Truncate(time.Hour).Add(-time.Hour)
 
-	var sysStats []db.SystemStat
-	if err := db.GormDB.Where("timestamp >= ?", since).Order("timestamp ASC").Limit(5000).Find(&sysStats).Error; err == nil && len(sysStats) > 0 {
-		rows := make([]metricsRawRow, 0, len(sysStats))
-		for _, s := range sysStats {
-			rows = append(rows, metricsRawRow{
-				Subject:        "__HOST__",
-				NodeID:         s.NodeID,
-				Timestamp:      s.Timestamp,
-				CPU:            s.CPU,
-				Memory:         s.Memory,
-				NetRxBytes:     s.NetRxBytes,
-				NetTxBytes:     s.NetTxBytes,
-				DiskReadBytes:  s.DiskReadBytes,
-				DiskWriteBytes: s.DiskWriteBytes,
-			})
+	sysRows, err := metricsLoadRawRows(since, func(s db.SystemStat) metricsRawRow {
+		return metricsRawRow{
+			Subject:        "__HOST__",
+			NodeID:         s.NodeID,
+			Timestamp:      s.Timestamp,
+			CPU:            s.CPU,
+			Memory:         s.Memory,
+			NetRxBytes:     s.NetRxBytes,
+			NetTxBytes:     s.NetTxBytes,
+			DiskReadBytes:  s.DiskReadBytes,
+			DiskWriteBytes: s.DiskWriteBytes,
 		}
-		if err := metricsUpsertRollups(metricsAggregateRawToRollups("system", metricsRollupBucket5m, rows)); err != nil {
+	})
+	if err != nil {
+		log.Printf("[Metrics] system rollup load error: %v", err)
+	} else if len(sysRows) > 0 {
+		if err := metricsUpsertRollups(metricsAggregateRawToRollups("system", metricsRollupBucket5m, sysRows)); err != nil {
 			log.Printf("[Metrics] system 5m rollup error: %v", err)
 		}
-		if err := metricsUpsertRollups(metricsAggregateRawToRollups("system", metricsRollupBucket1h, rows)); err != nil {
+		if err := metricsUpsertRollups(metricsAggregateRawToRollups("system", metricsRollupBucket1h, sysRows)); err != nil {
 			log.Printf("[Metrics] system 1h rollup error: %v", err)
 		}
 	}
 
-	var ctrStats []db.Stat
-	if err := db.GormDB.Where("timestamp >= ?", since).Order("timestamp ASC").Limit(25000).Find(&ctrStats).Error; err == nil && len(ctrStats) > 0 {
-		rows := make([]metricsRawRow, 0, len(ctrStats))
-		for _, s := range ctrStats {
-			rows = append(rows, metricsRawRow{
-				Subject:        s.ContainerID,
-				NodeID:         s.NodeID,
-				Timestamp:      s.Timestamp,
-				CPU:            s.CPU,
-				Memory:         s.Memory,
-				NetRxBytes:     s.NetRxBytes,
-				NetTxBytes:     s.NetTxBytes,
-				DiskReadBytes:  s.DiskReadBytes,
-				DiskWriteBytes: s.DiskWriteBytes,
-			})
+	ctrRows, err := metricsLoadRawRows(since, func(s db.Stat) metricsRawRow {
+		return metricsRawRow{
+			Subject:        s.ContainerID,
+			NodeID:         s.NodeID,
+			Timestamp:      s.Timestamp,
+			CPU:            s.CPU,
+			Memory:         s.Memory,
+			NetRxBytes:     s.NetRxBytes,
+			NetTxBytes:     s.NetTxBytes,
+			DiskReadBytes:  s.DiskReadBytes,
+			DiskWriteBytes: s.DiskWriteBytes,
 		}
-		if err := metricsUpsertRollups(metricsAggregateRawToRollups("container", metricsRollupBucket5m, rows)); err != nil {
+	})
+	if err != nil {
+		log.Printf("[Metrics] container rollup load error: %v", err)
+	} else if len(ctrRows) > 0 {
+		if err := metricsUpsertRollups(metricsAggregateRawToRollups("container", metricsRollupBucket5m, ctrRows)); err != nil {
 			log.Printf("[Metrics] container 5m rollup error: %v", err)
 		}
-		if err := metricsUpsertRollups(metricsAggregateRawToRollups("container", metricsRollupBucket1h, rows)); err != nil {
+		if err := metricsUpsertRollups(metricsAggregateRawToRollups("container", metricsRollupBucket1h, ctrRows)); err != nil {
 			log.Printf("[Metrics] container 1h rollup error: %v", err)
 		}
 	}
@@ -341,7 +370,7 @@ func metricsQueryContainerHistory(longID, nodeID string, hasNodeFilter bool, fro
 		} else if window > 0 {
 			q = q.Where("bucket_start >= ?", effectiveFrom)
 		}
-		if err := q.Order("bucket_start DESC").Limit(500).Find(&rollups).Error; err == nil && len(rollups) > 0 {
+		if err := q.Order("bucket_start DESC").		Limit(5000).Find(&rollups).Error; err == nil && len(rollups) > 0 {
 			durSec := metricsBucketDuration(bucket).Seconds()
 			results := make([]map[string]interface{}, 0, len(rollups))
 			for _, r := range rollups {
@@ -424,7 +453,7 @@ func metricsQuerySystemHistory(nodeFilter string, hasNodeFilter bool, isLocalNod
 		} else {
 			q = q.Where("bucket_start >= ?", since)
 		}
-		if err := q.Order("bucket_start DESC").Limit(2000).Find(&rollups).Error; err == nil && len(rollups) > 0 {
+		if err := q.Order("bucket_start DESC").		Limit(5000).Find(&rollups).Error; err == nil && len(rollups) > 0 {
 			durSec := metricsBucketDuration(bucket).Seconds()
 			history := make([]map[string]interface{}, 0, len(rollups))
 			for _, r := range rollups {

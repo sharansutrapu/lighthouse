@@ -1,5 +1,5 @@
 <template>
-  <div v-if="operation && operation.params.length" class="au-stack">
+  <div v-if="operation && operation.params && operation.params.length" class="au-stack">
     <div v-for="p in operation.params" :key="p.name" class="au-field">
       <template v-if="p.type === 'container' && mode === 'rule' && containerTrigger">
         <fieldset class="au-fieldset">
@@ -66,7 +66,7 @@
 <script setup>
 // The typed parameter form of an operation. In a rule a text value may hold the
 // {{container}}, {{node}} and {{reason}} placeholders; a schedule has fixed values.
-import { reactive } from 'vue';
+import { reactive, watch } from 'vue';
 
 const props = defineProps({
   operation: { type: Object, default: null },
@@ -79,6 +79,11 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue']);
 
 const forced = reactive({});
+
+// A remembered choice belongs to one operation's parameter.
+watch(() => props.operation?.id, () => {
+  for (const key of Object.keys(forced)) delete forced[key];
+});
 
 const set = (name, value) => emit('update:modelValue', { ...props.modelValue, [name]: value });
 

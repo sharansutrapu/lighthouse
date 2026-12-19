@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -23,7 +24,21 @@ const (
 	metricsHostSampleInterval      = 5 * time.Minute
 	metricsHostSampleRetentionDays = 90
 	metricsForecastWarnDays        = 7.0
+	metricsForecastMaxFitPoints    = 300
 )
+
+// metricsRecentHostSamples returns the newest `limit` samples since `since`,
+// in chronological order.
+func metricsRecentHostSamples(since time.Time, limit int) ([]HostSample, error) {
+	var samples []HostSample
+	if err := db.GormDB.Where("time >= ?", since).Order("time DESC").Limit(limit).Find(&samples).Error; err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(samples)-1; i < j; i, j = i+1, j-1 {
+		samples[i], samples[j] = samples[j], samples[i]
+	}
+	return samples, nil
+}
 
 // HostSample stores periodic host filesystem and Docker disk-usage snapshots
 // every 5 minutes for capacity forecasting.
@@ -236,7 +251,7 @@ func metricsBuildContainerAdvice(id, name, image string, memLimit int64, nanoCPU
 	case memLimit > 0 && float64(suggestedMemBytes) <= 0.70*float64(memLimit):
 		adv.Status = "overprovisioned"
 		adv.FreedRAMBytes = memLimit - suggestedMemBytes
-		adv.Recommendation = fmt.Sprintf("p99 %s over 30 days, limit %s -> suggest %d MB",
+		adv.Recommendation = fmt.Sprintf("p99 %s over the sampled period, limit %s -> suggest %d MB",
 			metricsFormatMBorGB(memP99), metricsFormatMBorGB(memLimit), suggestedMemMB)
 	default:
 		adv.Status = "optimal"
@@ -306,15 +321,26 @@ func metricsComputeDiskForecast(samples []HostSample) metricsDiskForecastResult 
 		}
 	}
 
+	// Theil-Sen is O(n^2); evenly thin long series (keeping first and last).
+	fit := samples
+	if len(fit) > metricsForecastMaxFitPoints {
+		thinned := make([]HostSample, 0, metricsForecastMaxFitPoints)
+		step := float64(len(samples)-1) / float64(metricsForecastMaxFitPoints-1)
+		for k := 0; k < metricsForecastMaxFitPoints; k++ {
+			thinned = append(thinned, samples[int(math.Round(float64(k)*step))])
+		}
+		fit = thinned
+	}
+
 	// Theil-Sen median slope (bytes per day)
 	var slopes []float64
-	for i := 0; i < len(samples); i++ {
-		for j := i + 1; j < len(samples); j++ {
-			dtDays := samples[j].Time.Sub(samples[i].Time).Hours() / 24.0
+	for i := 0; i < len(fit); i++ {
+		for j := i + 1; j < len(fit); j++ {
+			dtDays := fit[j].Time.Sub(fit[i].Time).Hours() / 24.0
 			if dtDays <= 0 {
 				continue
 			}
-			slopes = append(slopes, float64(samples[j].FsUsedBytes-samples[i].FsUsedBytes)/dtDays)
+			slopes = append(slopes, float64(fit[j].FsUsedBytes-fit[i].FsUsedBytes)/dtDays)
 		}
 	}
 	if len(slopes) == 0 {
@@ -395,12 +421,14 @@ func metricsCollectHostSample(ctx context.Context, cli *client.Client) {
 			}
 		}
 	}
-	db.GormDB.Create(&sample)
+	if err := db.GormDB.Create(&sample).Error; err != nil {
+		log.Printf("metrics: failed to store host sample: %v", err)
+		return
+	}
 
 	// Evaluate forecast and raise/resolve attention item.
-	var recent []HostSample
 	since := time.Now().UTC().AddDate(0, 0, -14)
-	if err := db.GormDB.Where("time >= ?", since).Order("time ASC").Limit(4000).Find(&recent).Error; err == nil {
+	if recent, err := metricsRecentHostSamples(since, 4500); err == nil {
 		fc := metricsComputeDiskForecast(recent)
 		attKey := "capacity:forecast:disk"
 		if fc.DaysUntilFull != nil && *fc.DaysUntilFull < metricsForecastWarnDays {
@@ -488,13 +516,15 @@ func metricsLoadContainerAdviceList(ctx context.Context, cli *client.Client, cla
 			}
 		}
 
+		// Newest samples first so the cap trims the oldest data, then reversed
+		// to chronological order for leak detection.
 		var stats []db.Stat
-		db.GormDB.Where("container_id = ? AND timestamp >= ?", ctr.ID, since).Order("timestamp ASC").Limit(2000).Find(&stats)
+		db.GormDB.Where("container_id = ? AND timestamp >= ?", ctr.ID, since).Order("timestamp DESC").Limit(2000).Find(&stats)
 		cpuSamples := make([]float64, 0, len(stats))
 		memSamples := make([]int64, 0, len(stats))
-		for _, s := range stats {
-			cpuSamples = append(cpuSamples, s.CPU)
-			memSamples = append(memSamples, s.Memory)
+		for i := len(stats) - 1; i >= 0; i-- {
+			cpuSamples = append(cpuSamples, stats[i].CPU)
+			memSamples = append(memSamples, stats[i].Memory)
 		}
 
 		out = append(out, metricsBuildContainerAdvice(ctr.ID, name, ctr.Image, memLimit, nanoCPUs, oomKilled, cpuSamples, memSamples))
@@ -525,9 +555,10 @@ func handleGETMetricsCapacityForecast() echo.HandlerFunc {
 		if !metricsCanViewSystemCapacity(claims) {
 			return jsonError(c, http.StatusForbidden, "System health access required")
 		}
-		var samples []HostSample
-		since := time.Now().UTC().AddDate(0, 0, -30)
-		db.GormDB.Where("time >= ?", since).Order("time ASC").Limit(5000).Find(&samples)
+		samples, err := metricsRecentHostSamples(time.Now().UTC().AddDate(0, 0, -30), 5000)
+		if err != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to load host samples")
+		}
 		fc := metricsComputeDiskForecast(samples)
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"forecast": fc,
@@ -566,9 +597,7 @@ func handleGETMetricsCapacitySummary(cli *client.Client) echo.HandlerFunc {
 			}
 		}
 
-		var samples []HostSample
-		since := time.Now().UTC().AddDate(0, 0, -30)
-		db.GormDB.Where("time >= ?", since).Order("time ASC").Limit(5000).Find(&samples)
+		samples, _ := metricsRecentHostSamples(time.Now().UTC().AddDate(0, 0, -30), 5000)
 		fc := metricsComputeDiskForecast(samples)
 
 		return c.JSON(http.StatusOK, map[string]interface{}{
@@ -595,9 +624,7 @@ func mcpGetCapacityAdviceHandler(cli *client.Client) server.ToolHandlerFunc {
 		}
 		payload := map[string]interface{}{"containers": advice}
 		if metricsCanViewSystemCapacity(caller) {
-			var samples []HostSample
-			since := time.Now().UTC().AddDate(0, 0, -30)
-			db.GormDB.Where("time >= ?", since).Order("time ASC").Limit(5000).Find(&samples)
+			samples, _ := metricsRecentHostSamples(time.Now().UTC().AddDate(0, 0, -30), 5000)
 			payload["forecast"] = metricsComputeDiskForecast(samples)
 		}
 		b, _ := json.Marshal(payload)

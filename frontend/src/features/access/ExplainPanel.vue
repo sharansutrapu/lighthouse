@@ -39,6 +39,7 @@
             maxlength="255"
             autocomplete="off"
             placeholder="Container name or ID"
+            @keydown.enter.prevent="explain"
           />
           <datalist id="ex-container-options">
             <option v-for="name in containerNames" :key="name" :value="name"></option>
@@ -154,6 +155,7 @@ import {
   reasonClass,
   decidingReason,
   explainHeadline,
+  normalizeExplanation,
   defaultOpenCapabilities,
   patternSourceLabel,
 } from './helpers.js';
@@ -228,7 +230,7 @@ const loadContainers = async () => {
 };
 
 const explain = async () => {
-  if (!canExplain.value) return;
+  if (!canExplain.value || loading.value) return;
   loading.value = true;
   error.value = '';
   const params = new URLSearchParams({ user_id: String(selectedUser.value.id), container: containerRef.value.trim() });
@@ -240,9 +242,10 @@ const explain = async () => {
     error.value = res.error;
     return;
   }
-  result.value = res.data;
+  // The server sends null for an empty list (for example no warnings).
+  result.value = normalizeExplanation(res.data);
   for (const key of Object.keys(openCaps)) delete openCaps[key];
-  Object.assign(openCaps, defaultOpenCapabilities(res.data.capabilities));
+  Object.assign(openCaps, defaultOpenCapabilities(result.value.capabilities));
 };
 
 onMounted(() => {

@@ -12,6 +12,7 @@ import (
 
 	"lighthouse/alerts"
 	"lighthouse/db"
+	"lighthouse/scanner"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -306,6 +307,7 @@ func (e *postureEngine) collectImages(ctx context.Context, uses []imageUse, now 
 	}
 
 	images = make([]ImageFacts, len(order))
+	suppressions, _ := scanner.LoadSuppressions(now)
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, postureInspectJobs)
 	for i, ref := range order {
@@ -320,7 +322,7 @@ func (e *postureEngine) collectImages(ctx context.Context, uses []imageUse, now 
 			if img, err := e.cli.ImageInspect(ictx, ref); err == nil {
 				created, _ = time.Parse(time.RFC3339Nano, img.Created)
 			}
-			scan, at := postureLatestScan(ref)
+			scan, at := postureLatestScan(ref, suppressions)
 			images[i] = buildImageFacts(ref, created, scan, at, users[ref], now)
 		}(i, ref)
 	}
@@ -338,14 +340,15 @@ type scanCacheKey struct {
 }
 
 var (
-	postureScanCache     sync.Map // scanCacheKey -> postureScanCounts
+	postureScanCache     sync.Map // scanCacheKey -> postureScanDoc
 	postureScanCacheSize atomic.Int32
 )
 
 // postureLatestScan returns the counts of the newest stored scan of an image
 // reference (matching "nginx", "nginx:latest" and "docker.io/library/nginx:latest"
-// alike), or nil when the image was never scanned.
-func postureLatestScan(ref string) (*postureScanCounts, time.Time) {
+// alike), or nil when the image was never scanned. Findings hidden by an active
+// suppression in set do not count.
+func postureLatestScan(ref string, set *scanner.SuppressionSet) (*postureScanCounts, time.Time) {
 	canonical := canonicalImageRef(ref)
 	candidates := []string{ref, canonical, strings.TrimPrefix(canonical, "docker.io/library/"), strings.TrimPrefix(canonical, "docker.io/")}
 	var row db.ImageScanResult
@@ -354,15 +357,16 @@ func postureLatestScan(ref string) (*postureScanCounts, time.Time) {
 	}
 	key := scanCacheKey{id: row.ID, at: row.CreatedAt.UnixNano(), size: len(row.Result)}
 	if cached, ok := postureScanCache.Load(key); ok {
-		counts := cached.(postureScanCounts)
+		counts := cached.(postureScanDoc).counts(set, row.Image)
 		return &counts, row.CreatedAt
 	}
-	counts := parseScanCounts(row.Result)
+	doc := parseScanDoc(row.Result)
 	if postureScanCacheSize.Add(1) > 1000 {
 		postureScanCache.Range(func(k, _ interface{}) bool { postureScanCache.Delete(k); return true })
 		postureScanCacheSize.Store(1)
 	}
-	postureScanCache.Store(key, counts)
+	postureScanCache.Store(key, doc)
+	counts := doc.counts(set, row.Image)
 	return &counts, row.CreatedAt
 }
 

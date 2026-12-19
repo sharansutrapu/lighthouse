@@ -442,7 +442,15 @@ func writeAuditEvent(nodeID, username, action, resource, status, message string,
 	}
 	ensureFleetSchema()
 	entry := db.AuditLog{NodeID: nodeID, Username: username, Action: action, Resource: resource, Status: status, Message: message, Timestamp: when}
-	if err := db.GormDB.Create(&entry).Error; err != nil {
+	// The audit subsystem's hook keeps the tamper-evident hash chain intact; a
+	// raw insert would leave a row that breaks it.
+	var err error
+	if db.AuditWriterHook != nil {
+		err = db.AuditWriterHook(&entry)
+	} else {
+		err = db.GormDB.Create(&entry).Error
+	}
+	if err != nil {
 		log.Printf("[Hub] failed to write audit log: %v", err)
 		return
 	}

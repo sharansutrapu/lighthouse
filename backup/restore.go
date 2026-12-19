@@ -286,24 +286,35 @@ func ApplyPending(live string, now time.Time) (*PendingRestore, error) {
 		for _, ext := range []string{"-wal", "-shm"} {
 			if _, err := os.Stat(live + ext); err == nil {
 				if err := os.Rename(live+ext, previous+ext); err != nil {
-					_ = os.Rename(previous, live)
+					putBack(live, previous)
 					return nil, fmt.Errorf("moving %s aside: %w", live+ext, err)
 				}
 			}
 		}
+	} else {
+		// Orphaned journal files of a database that is gone must not meet the new one.
+		_ = os.Remove(live + "-wal")
+		_ = os.Remove(live + "-shm")
 	}
 	if err := os.Rename(staged, live); err != nil {
 		if previous != "" {
-			_ = os.Rename(previous, live)
-			for _, ext := range []string{"-wal", "-shm"} {
-				_ = os.Rename(previous+ext, live+ext)
-			}
+			putBack(live, previous)
 		}
 		return nil, fmt.Errorf("putting the restored database in place: %w", err)
 	}
 	_ = os.Remove(marker)
 	prunePreRestore(live, preRestoreKeep)
 	return p, nil
+}
+
+// putBack undoes the move of a database (and its -wal and -shm files) aside.
+func putBack(live, previous string) {
+	_ = os.Rename(previous, live)
+	for _, ext := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(previous + ext); err == nil {
+			_ = os.Rename(previous+ext, live+ext)
+		}
+	}
 }
 
 // prunePreRestore deletes all but the newest keep database copies a restore

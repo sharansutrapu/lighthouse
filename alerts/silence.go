@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 	"time"
@@ -248,6 +249,7 @@ func activeSilences(now time.Time) []AlertSilence {
 	now = now.UTC()
 	var out []AlertSilence
 	if err := db.GormDB.Where("starts_at <= ? AND ends_at > ?", now, now).Order("id").Limit(maxActiveSilences).Find(&out).Error; err != nil {
+		log.Printf("[Alerts] could not load the active silences, alerts are not silenced this time: %v", err)
 		return nil
 	}
 	for i := range out {
@@ -272,5 +274,7 @@ func findSilence(silences []AlertSilence, rule *AlertRule, container, nodeID str
 
 // pruneSilences deletes silences that ended before cutoff.
 func pruneSilences(cutoff time.Time) {
-	db.GormDB.Where("ends_at < ?", cutoff.UTC()).Delete(&AlertSilence{})
+	if err := db.GormDB.Where("ends_at < ?", cutoff.UTC()).Delete(&AlertSilence{}).Error; err != nil {
+		log.Printf("[Alerts] retention: pruning silences failed: %v", err)
+	}
 }

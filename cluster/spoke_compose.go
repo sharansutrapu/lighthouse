@@ -54,7 +54,7 @@ var (
 	composeLookPath = exec.LookPath
 	// composeExec runs one docker invocation in dir. Tests replace it.
 	composeExec = func(ctx context.Context, dir string, args []string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd := exec.CommandContext(ctx, "docker", args...) // #nosec G204 -- fixed binary; project name is validated and the rest of args is built by the caller
 		cmd.Dir = dir
 		return cmd.CombinedOutput()
 	}

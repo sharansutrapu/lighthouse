@@ -69,11 +69,12 @@
             class="ux-toggle-chip"
             :aria-expanded="columnsMenuOpen"
             aria-haspopup="true"
-            @click="columnsMenuOpen = !columnsMenuOpen"
+            @click.stop="columnsMenuOpen = !columnsMenuOpen"
+            @keydown.esc="columnsMenuOpen = false"
           >
             {{ t('containers.columns') }} ▾
           </button>
-          <div v-if="columnsMenuOpen" class="ux-col-menu" role="menu">
+          <div v-if="columnsMenuOpen" class="ux-col-menu" role="group" aria-label="Visible columns" @click.stop @keydown.esc="columnsMenuOpen = false">
             <label class="ux-col-option">
               <input type="checkbox" v-model="prefs.columns.created" />
               <span>Created</span>
@@ -238,8 +239,8 @@
               </td>
               <td data-label="Image">
                 <div class="image-cell">
-                  <span class="image-name">{{ c.image.split(":")[0] }}</span>
-                  <span class="image-tag">{{ c.image.split(":")[1] || "latest" }}</span>
+                  <span class="image-name">{{ splitImageRef(c.image).name }}</span>
+                  <span class="image-tag">{{ splitImageRef(c.image).tag }}</span>
                   <div v-if="rowUpdateBadge(c).visible" class="update-row-meta" @click.stop>
                     <span :class="['update-badge', rowUpdateBadge(c).tone]">
                       {{ rowUpdateBadge(c).label }}
@@ -296,7 +297,7 @@
                   ]"
                 >
                   <span class="pulse-dot" aria-hidden="true"></span>
-                  {{ c.state.toUpperCase() }}
+                  {{ (c.state || "unknown").toUpperCase() }}
                 </div>
               </td>
               <td class="text-right" data-label="Actions">
@@ -412,8 +413,8 @@
     <!-- Unified Action Confirmation Modal -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showConfirm" class="modal-overlay" role="presentation" @click.self="showConfirm = false">
-          <div class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="ctr-confirm-title">
+        <div v-if="showConfirm" class="modal-overlay" role="presentation" @click.self="showConfirm = false" @keydown="confirmModalA11y.onKeydown">
+          <div ref="confirmDialogRef" class="modal-content shadow-2xl" role="alertdialog" aria-modal="true" aria-labelledby="ctr-confirm-title" tabindex="-1">
             <div :class="['modal-icon', actionClass]" aria-hidden="true">
               <svg v-if="pendingAction === 'start'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
               <svg v-else-if="pendingAction === 'stop'" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.5"><rect x="6" y="6" width="12" height="12"></rect></svg>
@@ -430,7 +431,7 @@
             <div class="modal-divider"></div>
             <div class="modal-actions">
               <button type="button" @click="showConfirm = false" class="modal-btn cancel">Cancel</button>
-              <button type="button" @click="executeAction" :class="['modal-btn confirm', actionClass]">Confirm {{ pendingAction }}</button>
+              <button type="button" @click="executeAction" :disabled="isActionLoading" :class="['modal-btn confirm', actionClass]">Confirm {{ pendingAction }}</button>
             </div>
           </div>
         </div>
@@ -452,8 +453,8 @@
     <!-- Dry-Run Update Confirm Modal -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="updateModal.open" class="modal-overlay" role="presentation" @click.self="updateModal.open = false">
-          <div class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="ctr-update-title" style="max-width: 520px; text-align: left;">
+        <div v-if="updateModal.open" class="modal-overlay" role="presentation" @click.self="closeUpdateModal" @keydown="updateModalA11y.onKeydown">
+          <div ref="updateDialogRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="ctr-update-title" tabindex="-1" style="max-width: 520px; text-align: left;">
             <h3 id="ctr-update-title" style="margin: 0 0 0.4rem;">Confirm Image Update: {{ updateModal.container?.name }}</h3>
             <p class="update-modal-sub">{{ updateModal.container?.image }}</p>
             <div v-if="updateModal.loading" class="update-modal-box">Running dry-run preflight check…</div>
@@ -468,7 +469,7 @@
             </template>
             <div class="modal-divider"></div>
             <div class="modal-actions">
-              <button type="button" @click="updateModal.open = false" class="modal-btn cancel">Cancel</button>
+              <button type="button" @click="closeUpdateModal" class="modal-btn cancel" :disabled="updateModal.applying">Cancel</button>
               <button
                 v-if="updateModal.canForce && sharedState.currentUser?.is_admin"
                 type="button"
@@ -495,13 +496,15 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useContainers } from '../composables/useContainers';
 import AppIcon from './AppIcon.vue';
 import { sharedState, showToast, userCanStart, userCanStop, userCanRestart, userCanDelete, userCanShell } from '../utils/sharedState';
 import { api } from '../features/_shared/api.js';
 import { updateBadgeMeta } from '../features/updates/updates.js';
 import { useConfirm } from './ui/useConfirm.js';
+import { useModalA11y } from './ui/useModalA11y.js';
+import { splitImageRef } from './ui/imageRef.js';
 import { t } from '../i18n/index.js';
 import {
   containerKey,
@@ -560,6 +563,11 @@ const { confirm } = useConfirm();
 const storage = typeof window !== 'undefined' ? window.localStorage : null;
 const prefs = reactive(loadTablePrefs(storage, props.prefsKey));
 const columnsMenuOpen = ref(false);
+const closeColumnsMenu = () => {
+  columnsMenuOpen.value = false;
+};
+onMounted(() => document.addEventListener('click', closeColumnsMenu));
+onUnmounted(() => document.removeEventListener('click', closeColumnsMenu));
 const collapsedStacks = ref(new Set());
 const selectedKeys = ref(new Set());
 const bulkRunning = ref(false);
@@ -611,6 +619,9 @@ const rowUpdate = (c) => {
 
 const rowUpdateBadge = (c) => updateBadgeMeta(rowUpdate(c));
 
+const confirmDialogRef = ref(null);
+const updateDialogRef = ref(null);
+
 const updateModal = reactive({
   open: false,
   loading: false,
@@ -622,6 +633,13 @@ const updateModal = reactive({
   error: '',
   canForce: false,
 });
+
+const closeUpdateModal = () => {
+  if (updateModal.applying) return;
+  updateModal.open = false;
+};
+const confirmModalA11y = useModalA11y(showConfirm, confirmDialogRef, { onClose: () => { showConfirm.value = false; }, initialFocus: '.modal-btn.cancel' });
+const updateModalA11y = useModalA11y(() => updateModal.open, updateDialogRef, { onClose: closeUpdateModal, initialFocus: '.modal-btn.cancel' });
 
 const openUpdateModal = async (c) => {
   const info = rowUpdate(c);
@@ -690,8 +708,8 @@ const displayContainers = computed(() => {
   if (props.searchQuery) {
     const q = props.searchQuery.toLowerCase();
     list = list.filter((c) =>
-      c.name.toLowerCase().includes(q) ||
-      c.image.toLowerCase().includes(q) ||
+      (c.name || '').toLowerCase().includes(q) ||
+      (c.image || '').toLowerCase().includes(q) ||
       extractIPAddress(c).toLowerCase().includes(q),
     );
   }
@@ -768,7 +786,7 @@ const runBulkOperation = async (action) => {
         method: 'POST',
         body: { params, dry_run: true },
       });
-      const summary = res.data?.plan || res.data?.run?.message || `${action} ${c.name}`;
+      const summary = res.data?.plan || res.data?.run?.message || (res.ok ? `${action} ${c.name}` : `${c.name}: ${res.error}`);
       dryRunLines.push(summary);
     }
   } finally {
@@ -819,8 +837,7 @@ const runBulkOperation = async (action) => {
 
 const isHubMode = computed(() => sharedState.deploymentMode === 'hub');
 const columnCount = computed(() => {
-  let count = 5; // select, container, image, status, state, actions -> 6 base!
-  count += 1; // actions always shown now
+  let count = 6; // select, container, image, status, state, actions
   if (isHubMode.value) count += 1;
   if (prefs.columns.created) count += 1;
   if (prefs.columns.health) count += 1;
@@ -1386,6 +1403,13 @@ const openContainer = (container) => {
 
   .premium-table thead {
     display: none;
+  }
+
+  .premium-table,
+  .premium-table tbody {
+    display: block;
+    width: 100%;
+    min-width: 0; /* overrides the global .premium-table min-width: 800px floor */
   }
 
   .premium-table tbody tr {

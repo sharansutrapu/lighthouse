@@ -1,8 +1,15 @@
 <template>
-  <AccessModal :title="`Ownership of ${name}`" @close="emit('close')">
+  <AccessModal :title="`Ownership of ${name}`" :busy="busy" @close="emit('close')">
     <div v-if="loading" class="acc-state" role="status">
       <div class="acc-spinner"></div>
       Loading…
+    </div>
+
+    <div v-else-if="loadFailed">
+      <div class="acc-banner acc-error" role="alert">{{ error }}</div>
+      <div class="acc-modal-actions">
+        <button type="button" class="acc-btn" @click="emit('close')">Close</button>
+      </div>
     </div>
 
     <form v-else novalidate @submit.prevent="save">
@@ -88,6 +95,7 @@ const teams = ref([]);
 const current = ref(null);
 const hadOverride = ref(false);
 const loading = ref(true);
+const loadFailed = ref(false);
 const busy = ref(false);
 const error = ref('');
 
@@ -109,12 +117,15 @@ onMounted(async () => {
     Object.assign(form, assigned);
     hadOverride.value = !!(assigned.projectId || assigned.environment || assigned.ownerTeamId);
   } else if (!ownership.ok) {
+    // Saving without knowing the current overrides could erase them.
+    loadFailed.value = true;
     error.value = ownership.error;
   }
   loading.value = false;
 });
 
 const send = async (fields, doneMessage) => {
+  if (busy.value) return;
   busy.value = true;
   error.value = '';
   const res = await api('/api/resources/assignment', {

@@ -7,7 +7,6 @@ import (
 
 	"lighthouse/cluster"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/client"
 )
@@ -38,20 +37,26 @@ func RegisterNetworkRoutes(r *echo.Group, cli *client.Client) {
 
 	// DELETE /networks/:id removes one network.
 	r.DELETE("/networks/:id", func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDelete {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "You do not have permission to delete or prune resources."})
+		userClaims, ok := resourceDeleteCaller(c)
+		if !ok {
+			return nil
 		}
 
 		id := c.Param("id")
-		nodeID := c.QueryParam("node_id")
-		if LighthouseMode == "hub" && nodeID != "" && nodeID != NodeID {
+		nodeID, remote := resourceTargetNode(c)
+		ctx, cancel := context.WithTimeout(c.Request().Context(), resourceOpTimeout)
+		defer cancel()
+
+		if aerr := requireVisibleResource(ctx, cli, userClaims, nodeID, func(scope *resourceScope, node string) bool {
+			return scope.networkVisible(node, id, id)
+		}); aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
+		}
+
+		if remote {
 			if !cluster.SpokeSupports(nodeID, "resources") {
 				return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Spoke upgrade required for remote resource management"})
 			}
-			ctx, cancel := context.WithTimeout(c.Request().Context(), 90*time.Second)
-			defer cancel()
 			data, err := cluster.CallSpoke(ctx, nodeID, "network_remove", map[string]string{"id": id})
 			if err != nil {
 				return c.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -59,8 +64,8 @@ func RegisterNetworkRoutes(r *echo.Group, cli *client.Client) {
 			logAudit(userClaims.ID, userClaims.Username, "DELETE", "Network:"+id, "Success", "Deleted network on "+nodeID)
 			return c.JSONBlob(http.StatusOK, data)
 		}
-		kept := prepareBinNetwork(c.Request().Context(), cli, id)
-		_, err := cli.NetworkRemove(context.Background(), id, client.NetworkRemoveOptions{})
+		kept := prepareBinNetwork(ctx, cli, id)
+		_, err := cli.NetworkRemove(ctx, id, client.NetworkRemoveOptions{})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
@@ -73,24 +78,26 @@ func RegisterNetworkRoutes(r *echo.Group, cli *client.Client) {
 
 	// POST /networks/prune removes all networks not used by at least one container.
 	r.POST("/networks/prune", func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDelete {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "You do not have permission to delete or prune resources."})
+		userClaims, ok := resourcePruneCaller(c)
+		if !ok {
+			return nil
 		}
 
 		var req struct {
 			RemoveContainers bool `json:"remove_containers"`
 		}
-		_ = c.Bind(&req)
+		if err := c.Bind(&req); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid prune request"})
+		}
 
-		nodeID := c.QueryParam("node_id")
-		if LighthouseMode == "hub" && nodeID != "" && nodeID != NodeID {
+		ctx, cancel := context.WithTimeout(c.Request().Context(), resourceOpTimeout)
+		defer cancel()
+
+		nodeID, remote := resourceTargetNode(c)
+		if remote {
 			if !cluster.SpokeSupports(nodeID, "resources") {
 				return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Spoke upgrade required for remote resource management"})
 			}
-			ctx, cancel := context.WithTimeout(c.Request().Context(), 90*time.Second)
-			defer cancel()
 			data, err := cluster.CallSpoke(ctx, nodeID, "network_prune", req)
 			if err != nil {
 				return c.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -99,24 +106,9 @@ func RegisterNetworkRoutes(r *echo.Group, cli *client.Client) {
 			return c.JSONBlob(http.StatusOK, data)
 		}
 
-		warning := ""
-		if req.RemoveContainers {
-			// First, prune containers to release any held resources
-			cli.ContainerPrune(context.Background(), client.ContainerPruneOptions{})
-		} else {
-			// Check if there are stopped containers that might be holding onto resources
-			stoppedFilters := make(client.Filters)
-			stoppedFilters.Add("status", "exited", "created")
-			stopped, _ := cli.ContainerList(context.Background(), client.ContainerListOptions{
-				All:     true,
-				Filters: stoppedFilters,
-			})
-			if len(stopped.Items) > 0 {
-				warning = "Stopped containers detected. Some resources may not have been pruned."
-			}
-		}
+		warning := releaseStoppedContainers(ctx, cli, userClaims, req.RemoveContainers)
 
-		res, err := cli.NetworkPrune(context.Background(), client.NetworkPruneOptions{})
+		res, err := cli.NetworkPrune(ctx, client.NetworkPruneOptions{})
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}

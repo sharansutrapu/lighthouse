@@ -28,7 +28,7 @@
           </svg>
           Pull Image
         </button>
-        <button class="btn btn-primary" @click="openAddModal">
+        <button v-if="isAdmin" class="btn btn-primary" @click="openAddModal">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
             <line x1="12" y1="5" x2="12" y2="19"></line>
             <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -39,8 +39,14 @@
     </div>
 
     <div class="content-wrapper">
-      <div v-if="loading && registries.length === 0" class="loading-state">
+      <div v-if="loading && registries.length === 0" class="loading-state" role="status" aria-label="Loading registries">
         <div class="spinner"></div>
+      </div>
+
+      <div v-else-if="loadError && registries.length === 0" class="empty-state-card glass-panel text-center" role="alert">
+        <h3>Could not load registries</h3>
+        <p>{{ loadError }}</p>
+        <button class="btn btn-secondary" style="margin-top: 1rem;" @click="fetchRegistries">Retry</button>
       </div>
 
       <div v-else-if="registries.length > 0" class="registries-grid">
@@ -86,7 +92,7 @@
             <button class="btn btn-sm btn-secondary" @click="pullFromRegistry(reg)">
               Pull Image
             </button>
-            <button class="action-btn danger" @click="deleteRegistry(reg)" title="Delete Registry">
+            <button v-if="isAdmin" class="action-btn danger" @click="requestDelete(reg)" title="Delete Registry" :aria-label="`Delete registry ${reg.name}`">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
                 <polyline points="3 6 5 6 21 6"></polyline>
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -106,24 +112,25 @@
           </svg>
         </div>
         <h3>No Registries Configured</h3>
-        <p>Add credentials for private Docker registries to pull private images seamlessly from LightHouse.</p>
-        <button class="btn btn-primary" style="margin-top: 1rem;" @click="openAddModal">
+        <p>{{ isAdmin ? 'Add credentials for private Docker registries to pull private images seamlessly from LightHouse.' : 'An administrator can add credentials for private Docker registries.' }}</p>
+        <button v-if="isAdmin" class="btn btn-primary" style="margin-top: 1rem;" @click="openAddModal">
           Add Private Registry
         </button>
       </div>
     </div>
 
     <!-- Add Registry Modal -->
-    <div v-if="addModalOpen" class="modal-overlay" @click.self="addModalOpen = false">
-      <div class="modal-content shadow-2xl form-modal">
+    <div v-if="addModalOpen" class="modal-overlay" @click.self="closeAddModal">
+      <div ref="addRef" class="modal-content shadow-2xl form-modal" role="dialog" aria-modal="true" aria-labelledby="reg-add-title">
         <div class="modal-header">
-          <h3>Add Private Registry</h3>
-          <button class="close-btn" @click="addModalOpen = false">✕</button>
+          <h3 id="reg-add-title">Add Private Registry</h3>
+          <button class="close-btn" aria-label="Close" @click="closeAddModal">✕</button>
         </div>
+        <form @submit.prevent="submitAddRegistry">
         <div class="modal-body">
           <div class="form-group">
-            <label>Provider Preset</label>
-            <select class="form-input" @change="applyPreset($event.target.value)">
+            <label for="reg-preset">Provider Preset</label>
+            <select id="reg-preset" class="form-input" @change="applyPreset($event.target.value)">
               <option value="custom">Custom Registry</option>
               <option value="dockerhub">Docker Hub (registry-1.docker.io)</option>
               <option value="ghcr">GitHub Container Registry (ghcr.io)</option>
@@ -132,20 +139,20 @@
             </select>
           </div>
           <div class="form-group">
-            <label>Registry Name *</label>
-            <input type="text" v-model="form.name" placeholder="e.g. My GitHub Packages" class="form-input" />
+            <label for="reg-name">Registry Name *</label>
+            <input id="reg-name" type="text" v-model="form.name" placeholder="e.g. My GitHub Packages" class="form-input" autocomplete="off" required />
           </div>
           <div class="form-group">
-            <label>Registry URL / Host *</label>
-            <input type="text" v-model="form.url" placeholder="e.g. ghcr.io or my-harbor.internal" class="form-input" />
+            <label for="reg-url">Registry URL / Host *</label>
+            <input id="reg-url" type="text" v-model="form.url" placeholder="e.g. ghcr.io or my-harbor.internal" class="form-input" autocomplete="off" required />
           </div>
           <div class="form-group">
-            <label>Username / Access Key</label>
-            <input type="text" v-model="form.username" placeholder="e.g. octocat" class="form-input" />
+            <label for="reg-username">Username / Access Key</label>
+            <input id="reg-username" type="text" v-model="form.username" placeholder="e.g. octocat" class="form-input" autocomplete="off" />
           </div>
           <div class="form-group">
-            <label>Password / Personal Access Token *</label>
-            <input type="password" v-model="form.password" placeholder="••••••••••••" class="form-input" />
+            <label for="reg-password">Password / Personal Access Token</label>
+            <input id="reg-password" type="password" v-model="form.password" placeholder="••••••••••••" class="form-input" autocomplete="new-password" />
           </div>
           <div class="form-group">
             <label class="checkbox-label" style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
@@ -153,27 +160,49 @@
               Use as Default Registry
             </label>
           </div>
+          <p v-if="formError" class="text-mute" role="alert" style="color: var(--danger, #ef4444);">{{ formError }}</p>
         </div>
         <div class="modal-actions">
-          <button class="modal-btn cancel" @click="addModalOpen = false">Cancel</button>
-          <button class="modal-btn confirm primary" @click="submitAddRegistry" :disabled="!form.name || !form.url">
-            Save Registry
+          <button type="button" class="modal-btn cancel" :disabled="saving" @click="closeAddModal">Cancel</button>
+          <button type="submit" class="modal-btn confirm primary" :disabled="saving || !form.name.trim() || !form.url.trim()">
+            {{ saving ? 'Saving...' : 'Save Registry' }}
+          </button>
+        </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Delete Registry Modal -->
+    <div v-if="deleteTarget" class="modal-overlay" @click.self="closeDelete">
+      <div ref="deleteRef" class="modal-content shadow-2xl form-modal" role="dialog" aria-modal="true" aria-labelledby="reg-del-title">
+        <div class="modal-header">
+          <h3 id="reg-del-title">Remove Registry</h3>
+          <button class="close-btn" aria-label="Close" :disabled="deleting" @click="closeDelete">✕</button>
+        </div>
+        <div class="modal-body">
+          <p>Remove registry "{{ deleteTarget.name }}"? Saved credentials will be deleted.</p>
+        </div>
+        <div class="modal-actions">
+          <button class="modal-btn cancel" :disabled="deleting" @click="closeDelete">Cancel</button>
+          <button class="modal-btn confirm error" :disabled="deleting" @click="confirmDelete">
+            {{ deleting ? 'Removing...' : 'Remove' }}
           </button>
         </div>
       </div>
     </div>
 
     <!-- Authenticated Pull Modal -->
-    <div v-if="pullModalOpen" class="modal-overlay" @click.self="pullModalOpen = false">
-      <div class="modal-content shadow-2xl form-modal">
+    <div v-if="pullModalOpen" class="modal-overlay" @click.self="closePullModal">
+      <div ref="pullRef" class="modal-content shadow-2xl form-modal" role="dialog" aria-modal="true" aria-labelledby="reg-pull-title">
         <div class="modal-header">
-          <h3>Authenticated Image Pull</h3>
-          <button class="close-btn" @click="pullModalOpen = false">✕</button>
+          <h3 id="reg-pull-title">Authenticated Image Pull</h3>
+          <button class="close-btn" aria-label="Close" @click="closePullModal">✕</button>
         </div>
+        <form @submit.prevent="executePull">
         <div class="modal-body">
           <div class="form-group">
-            <label>Target Registry Vault</label>
-            <select class="form-input" v-model="pullForm.registry_id">
+            <label for="pull-registry">Target Registry Vault</label>
+            <select id="pull-registry" class="form-input" v-model="pullForm.registry_id" :disabled="pulling">
               <option value="">Default Registry</option>
               <option v-for="r in registries" :key="r.id" :value="r.id">
                 {{ r.name }} ({{ r.url }})
@@ -181,39 +210,59 @@
             </select>
           </div>
           <div class="form-group">
-            <label>Image Tag *</label>
+            <label for="pull-image">Image Tag *</label>
             <input
+              id="pull-image"
               type="text"
               v-model="pullForm.image"
               placeholder="e.g. ghcr.io/org/repo:v1.2.0 or redis:alpine"
               class="form-input"
+              autocomplete="off"
+              :disabled="pulling"
             />
           </div>
-          <div v-if="pullOutput" class="pull-output-box">
+          <div v-if="pullOutput" class="pull-output-box" aria-live="polite">
             <pre><code>{{ pullOutput }}</code></pre>
           </div>
         </div>
         <div class="modal-actions">
-          <button class="modal-btn cancel" @click="pullModalOpen = false" :disabled="pulling">Cancel</button>
-          <button class="modal-btn confirm primary" @click="executePull" :disabled="pulling || !pullForm.image.trim()">
+          <button type="button" class="modal-btn cancel" @click="closePullModal" :disabled="pulling">Cancel</button>
+          <button type="submit" class="modal-btn confirm primary" :disabled="pulling || !pullForm.image.trim()">
             {{ pulling ? 'Pulling from Registry...' : 'Pull Image' }}
           </button>
         </div>
+        </form>
       </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
-import { apiFetch } from "../utils/apiFetch";
+import { ref, computed, onMounted, onUnmounted } from "vue";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
+import { sharedState, showToast } from "../utils/sharedState";
+import { summarizePullStream } from "../utils/pullHelpers";
+import { useModalA11y } from "../composables/useModalA11y";
 
 const registries = ref([]);
 const loading = ref(false);
+const loadError = ref("");
 const addModalOpen = ref(false);
 const pullModalOpen = ref(false);
 const pulling = ref(false);
 const pullOutput = ref("");
+const saving = ref(false);
+const formError = ref("");
+const deleteTarget = ref(null);
+const deleting = ref(false);
+const addRef = ref(null);
+const deleteRef = ref(null);
+const pullRef = ref(null);
+let disposed = false;
+let fetchSeq = 0;
+
+// Registry changes are admin-only on the server; hide the controls for others.
+const isAdmin = computed(() => sharedState.currentUser?.is_admin === true);
 
 const form = ref({
   name: "",
@@ -229,16 +278,24 @@ const pullForm = ref({
 });
 
 const fetchRegistries = async () => {
+  const seq = ++fetchSeq;
   loading.value = true;
   try {
     const res = await apiFetch("/api/registries");
+    if (seq !== fetchSeq || disposed) return;
     if (res.ok) {
-      registries.value = await res.json();
+      const data = await res.json();
+      if (seq !== fetchSeq || disposed) return;
+      registries.value = Array.isArray(data) ? data : [];
+      loadError.value = "";
+    } else {
+      loadError.value = await getAPIError(res, `Failed to load registries (HTTP ${res.status}).`);
     }
   } catch (err) {
-    console.error("Failed to load registries:", err);
+    if (seq !== fetchSeq || disposed) return;
+    loadError.value = "Failed to load registries. The server could not be reached.";
   } finally {
-    loading.value = false;
+    if (seq === fetchSeq) loading.value = false;
   }
 };
 
@@ -250,7 +307,13 @@ const openAddModal = () => {
     password: "",
     is_default: false
   };
+  formError.value = "";
   addModalOpen.value = true;
+};
+
+const closeAddModal = () => {
+  if (saving.value) return;
+  addModalOpen.value = false;
 };
 
 const applyPreset = (preset) => {
@@ -262,7 +325,7 @@ const applyPreset = (preset) => {
     form.value.url = "ghcr.io";
   } else if (preset === "ecr") {
     form.value.name = "AWS ECR";
-    form.value.url = ".dkr.ecr.us-east-1.amazonaws.com";
+    form.value.url = "ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com";
   } else if (preset === "harbor") {
     form.value.name = "Harbor";
     form.value.url = "https://harbor.internal";
@@ -270,33 +333,61 @@ const applyPreset = (preset) => {
 };
 
 const submitAddRegistry = async () => {
+  if (saving.value) return;
+  const payload = { ...form.value, name: form.value.name.trim(), url: form.value.url.trim() };
+  if (!payload.name || !payload.url) return;
+  if (payload.url.includes("ACCOUNT_ID")) {
+    formError.value = "Replace ACCOUNT_ID with your AWS account ID (and adjust the region if needed).";
+    return;
+  }
+  formError.value = "";
+  saving.value = true;
   try {
     const res = await apiFetch("/api/registries", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form.value)
+      body: JSON.stringify(payload)
     });
     if (res.ok) {
       addModalOpen.value = false;
+      showToast("Registry added", `${payload.name} was saved.`, "success");
       await fetchRegistries();
     } else {
-      const err = await res.json();
-      alert("Error: " + (err.error || res.statusText));
+      formError.value = await getAPIError(res, res.statusText || "Failed to save registry.");
     }
   } catch (err) {
-    alert("Request failed: " + err.message);
+    formError.value = "Request failed. The server could not be reached.";
+  } finally {
+    saving.value = false;
   }
 };
 
-const deleteRegistry = async (reg) => {
-  if (!confirm(`Remove registry "${reg.name}"? Saved credentials will be deleted.`)) return;
+const requestDelete = (reg) => {
+  deleteTarget.value = reg;
+};
+
+const closeDelete = () => {
+  if (deleting.value) return;
+  deleteTarget.value = null;
+};
+
+const confirmDelete = async () => {
+  const reg = deleteTarget.value;
+  if (!reg || deleting.value) return;
+  deleting.value = true;
   try {
-    const res = await apiFetch(`/api/registries/${reg.id}`, { method: "DELETE" });
+    const res = await apiFetch(`/api/registries/${encodeURIComponent(reg.id)}`, { method: "DELETE" });
     if (res.ok) {
+      showToast("Registry removed", `${reg.name} was deleted.`, "success");
+      deleteTarget.value = null;
       await fetchRegistries();
+    } else {
+      showToast("Delete failed", await getAPIError(res, "Failed to delete registry."), "error");
     }
   } catch (err) {
-    alert("Delete failed: " + err.message);
+    showToast("Delete failed", "The server could not be reached.", "error");
+  } finally {
+    deleting.value = false;
   }
 };
 
@@ -306,6 +397,11 @@ const openPullModal = () => {
   pullModalOpen.value = true;
 };
 
+const closePullModal = () => {
+  if (pulling.value) return;
+  pullModalOpen.value = false;
+};
+
 const pullFromRegistry = (reg) => {
   pullForm.value = { image: "", registry_id: reg.id };
   pullOutput.value = "";
@@ -313,7 +409,7 @@ const pullFromRegistry = (reg) => {
 };
 
 const executePull = async () => {
-  if (!pullForm.value.image.trim()) return;
+  if (pulling.value || !pullForm.value.image.trim()) return;
   pulling.value = true;
   pullOutput.value = "Contacting registry and initiating image pull...\n";
   try {
@@ -325,21 +421,35 @@ const executePull = async () => {
         registry_id: pullForm.value.registry_id ? Number(pullForm.value.registry_id) : 0
       })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
-      pullOutput.value = (data.output || "Image pulled successfully.") + "\nStatus: Complete";
+      const summary = summarizePullStream(data.details ?? data.output);
+      if (summary.error) {
+        pullOutput.value = `Pull failed: ${summary.error}`;
+      } else {
+        pullOutput.value = `${summary.text || data.message || "Image pulled successfully."}\nStatus: Complete`;
+        showToast("Image pulled", pullForm.value.image.trim(), "success");
+      }
     } else {
-      pullOutput.value = "Pull failed: " + (data.output || data.error || res.statusText);
+      pullOutput.value = "Pull failed: " + (data.error || data.output || res.statusText);
     }
   } catch (err) {
-    pullOutput.value = "Error: " + err.message;
+    pullOutput.value = "Error: the server could not be reached.";
   } finally {
     pulling.value = false;
   }
 };
 
+useModalA11y(addModalOpen, addRef, closeAddModal);
+useModalA11y(() => !!deleteTarget.value, deleteRef, closeDelete);
+useModalA11y(pullModalOpen, pullRef, closePullModal);
+
 onMounted(() => {
   fetchRegistries();
+});
+
+onUnmounted(() => {
+  disposed = true;
 });
 </script>
 

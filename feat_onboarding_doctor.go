@@ -17,8 +17,8 @@ import (
 
 	"lighthouse/db"
 
-	"github.com/moby/moby/client"
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
 )
 
 // DoctorStatus represents the health outcome of a single doctor check.
@@ -131,9 +131,9 @@ func init() {
 		Run: func(ctx context.Context, cli *client.Client) DoctorResult {
 			res := DoctorResult{ID: "vault_key", Category: "security", Title: "Secrets Vault Status"}
 			sum := vaultSummary()
-			if init, ok := sum["initialized"].(bool); ok && init {
+			if enabled, ok := sum["enabled"].(bool); ok && enabled {
 				res.Status = DoctorPass
-				res.Detail = fmt.Sprintf("Vault initialized (key source: %v)", sum["key_source"])
+				res.Detail = fmt.Sprintf("Vault initialized (key source: %v)", sum["source"])
 				return res
 			}
 			res.Status = DoctorWarn
@@ -179,7 +179,7 @@ func init() {
 		Run: func(ctx context.Context, cli *client.Client) DoctorResult {
 			res := DoctorResult{ID: "disk_space", Category: "storage", Title: "Data Directory Free Disk Space"}
 			dir := onboardingDataDir()
-			free, err := onboardingFreeBytes(dir)
+			free, err := onboardingFreeBytesFn(dir)
 			if err != nil {
 				res.Status = DoctorWarn
 				res.Detail = fmt.Sprintf("Unable to inspect free space for %s: %v", dir, err)
@@ -246,12 +246,7 @@ func init() {
 			}
 			var s db.Setting
 			_ = db.GormDB.First(&s).Error
-			configured := strings.TrimSpace(s.SlackWebhookUrl) != "" ||
-				strings.TrimSpace(s.MSTeamsWebhookUrl) != "" ||
-				strings.TrimSpace(s.GChatWebhookUrl) != "" ||
-				strings.TrimSpace(s.GenericWebhookUrl) != "" ||
-				strings.TrimSpace(s.SmtpHost) != ""
-			if configured {
+			if alertChannelConfigured(s) {
 				res.Status = DoctorPass
 				res.Detail = "At least one alert notification channel is configured"
 				return res
@@ -299,6 +294,10 @@ func init() {
 		},
 	})
 }
+
+// onboardingFreeBytesFn reads the free space of a directory; tests replace it
+// to exercise the low-disk thresholds.
+var onboardingFreeBytesFn = onboardingFreeBytes
 
 func onboardingDataDir() string {
 	dbPath := strings.TrimSpace(os.Getenv("DB_PATH"))
@@ -361,30 +360,10 @@ func doctorSummaryCounts(results []DoctorResult) map[string]int {
 	return counts
 }
 
-// onboardingDoctorAttentionItems returns attention-style summaries for any
-// failing or warning doctor checks (keyed as doctor:<id>).
-func onboardingDoctorAttentionItems(ctx context.Context, cli *client.Client) []map[string]interface{} {
-	results := runDoctorChecks(ctx, cli)
-	var items []map[string]interface{}
-	for _, r := range results {
-		if r.Status != DoctorFail && r.Status != DoctorWarn {
-			continue
-		}
-		items = append(items, map[string]interface{}{
-			"id":       "doctor:" + r.ID,
-			"severity": string(r.Status),
-			"title":    r.Title,
-			"detail":   r.Detail,
-			"fix_hint": r.FixHint,
-		})
-	}
-	return items
-}
-
 func handleGETAdminDoctor(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveAdmin(c); !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		results := runDoctorChecks(c.Request().Context(), cli)
 		return c.JSON(http.StatusOK, map[string]interface{}{
@@ -424,7 +403,7 @@ func handleGETAdminSupportBundle(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 
 		ctx := c.Request().Context()

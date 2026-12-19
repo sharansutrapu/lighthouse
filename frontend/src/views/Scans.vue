@@ -16,6 +16,7 @@
           <input
             type="text"
             v-model="searchQuery"
+            aria-label="Search containers or images"
             placeholder="Search containers or images..."
           />
         </div>
@@ -66,7 +67,7 @@
       <article v-for="c in sortedContainers" :key="`${c.node_id || sharedState.localNodeId || 'local'}:${c.id}`" class="scan-card shadow-lg" :class="{ 'is-platform': c.is_platform }">
         <div class="card-header">
           <h3>
-            {{ c.name.replace(/^\//, '') }}
+            {{ displayName(c) }}
             <span v-if="c.is_platform" class="platform-badge" style="font-size: 0.6rem; padding: 0.1rem 0.3rem; margin-left: 0.3rem;">⚡ PLATFORM</span>
           </h3>
           <span :class="['status-badge', c.state]">{{ c.state }}</span>
@@ -116,7 +117,7 @@
               </span>
             </div>
             <div class="scan-meta-line">
-              <span>Last Scanned: {{ new Date(scanResults[c.id].createdAt).toLocaleString() }}</span>
+              <span>Last Scanned: {{ formatScanTime(scanResults[c.id].createdAt) }}</span>
               <span v-if="!scanResults[c.id].error && scanResults[c.id].fixable > 0">
                 · {{ scanResults[c.id].fixable }} fixable
               </span>
@@ -158,10 +159,10 @@
     <Teleport to="body">
       <Transition name="fade">
         <div v-if="showModal && activeScan" class="modal-overlay" @click.self="closeModal">
-          <div class="modal-content shadow-2xl details-modal" style="max-width: 880px; max-height: 88vh; overflow-y: auto;">
+          <div ref="detailsRef" class="modal-content shadow-2xl details-modal" style="max-width: 880px; max-height: 88vh; overflow-y: auto;" role="dialog" aria-modal="true" aria-labelledby="scan-details-title">
             <div class="modal-header details-header">
               <div>
-                <h3>Scan Results: {{ activeContainerName }}</h3>
+                <h3 id="scan-details-title">Scan Results: {{ activeContainerName }}</h3>
                 <p v-if="activeContainer" class="mono details-image">{{ activeContainer.image }}</p>
               </div>
               <span v-if="activeScanSummary" class="details-count">
@@ -226,7 +227,7 @@
                   >
                     Suppressed
                   </span>
-                  <a v-if="f.url" :href="f.url" target="_blank" rel="noopener noreferrer" class="vuln-id">{{ f.id }}</a>
+                  <a v-if="safeHref(f.url)" :href="safeHref(f.url)" target="_blank" rel="noopener noreferrer" class="vuln-id">{{ f.id }}</a>
                   <span v-else class="vuln-id" style="text-decoration: none; cursor: default;">{{ f.id }}</span>
                   <span class="vuln-pkg">{{ f.pkg }}</span>
                   <span v-if="f.target" class="vuln-target">{{ f.target }}</span>
@@ -265,9 +266,9 @@
     <Teleport to="body">
       <Transition name="fade">
         <div v-if="showExportModal" class="modal-overlay" @click.self="showExportModal = false">
-          <div class="modal-content shadow-2xl" style="max-width: 540px; max-height: 85vh; overflow-y: auto;">
+          <div ref="exportRef" class="modal-content shadow-2xl" style="max-width: 540px; max-height: 85vh; overflow-y: auto;" role="dialog" aria-modal="true" aria-labelledby="scan-export-title">
             <div class="modal-header">
-              <h3>Export Vulnerability Reports</h3>
+              <h3 id="scan-export-title">Export Vulnerability Reports</h3>
             </div>
 
             <section class="export-section">
@@ -286,10 +287,10 @@
                 </label>
               </div>
               <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
-                <button class="page-btn primary sm" :disabled="reportDownloading" @click="downloadReport('csv')">
+                <button class="page-btn primary sm" :disabled="!!reportDownloading" @click="downloadReport('csv')">
                   {{ reportDownloading === 'csv' ? 'Downloading…' : 'Download CSV' }}
                 </button>
-                <button class="page-btn glass sm" :disabled="reportDownloading" @click="downloadReport('json')">
+                <button class="page-btn glass sm" :disabled="!!reportDownloading" @click="downloadReport('json')">
                   {{ reportDownloading === 'json' ? 'Downloading…' : 'Download JSON' }}
                 </button>
               </div>
@@ -315,7 +316,7 @@
                     @change="toggleSelection(c)"
                     style="cursor: pointer; transform: scale(1.15); accent-color: var(--accent);"
                   />
-                  <span style="font-weight: 600;">{{ c.name.replace(/^\//, '') }}</span>
+                  <span style="font-weight: 600;">{{ displayName(c) }}</span>
                   <span class="mono" style="font-size: 0.7rem; color: var(--text-mute); margin-left: auto;">
                     {{ scanResults[c.id].total }} Vulns
                   </span>
@@ -362,11 +363,12 @@
 // Vulnerability scanning page: shows the most recent Trivy scan result per
 // container with EPSS/KEV enrichment, priority scoring, scan history/diff,
 // suppressions management, and CSV/JSON report export.
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { useContainers } from '../composables/useContainers';
-import { apiFetch } from '../utils/apiFetch';
-import { secureStorage } from '../utils/storage';
+import { apiFetch, getAPIError } from '../utils/apiFetch';
 import { showToast, sharedState } from '../utils/sharedState';
+import { confirmDialog } from '../components/ui/useConfirm.js';
+import { useModalA11y } from '../composables/useModalA11y';
 import {
   parseScanResult,
   flattenFindings,
@@ -383,6 +385,14 @@ import SuppressDialog from '../features/supply/SuppressDialog.vue';
 import SuppressionsModal from '../features/supply/SuppressionsModal.vue';
 
 const { containers, loading, fetchContainers } = useContainers();
+
+const displayName = (c) => (c?.name || c?.id || '').replace(/^\//, '');
+// Vulnerability reference links come from scanner data; only web URLs are linked.
+const safeHref = (url) => (typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '');
+const formatScanTime = (value) => {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : 'Unknown';
+};
 
 const isAdmin = computed(() => Boolean(sharedState.currentUser?.is_admin));
 const canRunScans = computed(() => Boolean(sharedState.currentUser?.is_admin || sharedState.currentUser?.can_run_scans));
@@ -405,7 +415,7 @@ const sortedContainers = computed(() => {
   return [...list].sort((a, b) => {
     if (a.is_platform && !b.is_platform) return -1;
     if (!a.is_platform && b.is_platform) return 1;
-    return a.name.localeCompare(b.name);
+    return (a.name || '').localeCompare(b.name || '');
   });
 });
 
@@ -413,6 +423,13 @@ const scanning = ref({});
 const scanResults = ref({});
 const isScanningAll = ref(false);
 const selectedScans = ref(new Set());
+const detailsRef = ref(null);
+const exportRef = ref(null);
+const pollTimers = new Map();
+// Containers whose stored scan has already been fetched; the container list
+// refreshes every few seconds and must not re-request every scan each time.
+const loadedScanIds = new Set();
+let disposed = false;
 
 const isAllSelected = computed(() => {
   if (containers.value.length === 0) return false;
@@ -457,7 +474,7 @@ const exportSelected = () => {
   const dataToExport = containers.value
     .filter(c => selectedScans.value.has(c.id) && scanResults.value[c.id])
     .map(c => ({
-      container: c.name.replace(/^\//, ''),
+      container: displayName(c),
       image: c.image,
       scan_date: scanResults.value[c.id].createdAt,
       results: (scanResults.value[c.id].data?.Results || [])
@@ -555,28 +572,46 @@ const openSuppress = (finding) => {
 };
 
 const scanAll = async () => {
-  isScanningAll.value = true;
-  showToast('Scan All Started', `Initiated vulnerability scans for ${scannableContainers.value.length} containers`, 'info');
-
-  const promises = scannableContainers.value.map(c => {
-    if (!scanning.value[c.id]) {
-      return triggerScan(c);
-    }
-    return Promise.resolve();
+  if (isScanningAll.value) return;
+  const targets = scannableContainers.value.filter((c) => c.image && !scanning.value[c.id]);
+  if (targets.length === 0) return;
+  const confirmed = await confirmDialog({
+    title: 'Scan all containers',
+    message: `Start vulnerability scans for ${targets.length} container${targets.length === 1 ? '' : 's'}? Scans run a few at a time and can take several minutes.`,
+    confirmText: 'Scan all',
+    variant: 'warning',
   });
+  if (!confirmed) return;
 
-  await Promise.all(promises);
+  isScanningAll.value = true;
+  showToast('Scan All Started', `Initiated vulnerability scans for ${targets.length} containers`, 'info');
+
+  const outcomes = [];
+  const queue = [...targets];
+  const worker = async () => {
+    while (queue.length > 0 && !disposed) {
+      outcomes.push(await triggerScan(queue.shift(), { quiet: true }));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, targets.length) }, worker));
+  if (disposed) return;
   isScanningAll.value = false;
-  showToast('Scan All Complete', 'Finished launching vulnerability scans for all containers.', 'success');
+
+  const completed = outcomes.filter((o) => o === 'complete').length;
+  const problems = outcomes.length - completed;
+  showToast(
+    problems ? 'Scan All Finished With Issues' : 'Scan All Complete',
+    problems ? `${completed} of ${outcomes.length} scans completed; ${problems} failed or timed out.` : `All ${completed} scans completed.`,
+    problems ? 'warning' : 'success',
+  );
 };
 
 const loadScanForContainer = async (c, oldDate = null) => {
   try {
-    const token = secureStorage.getItem('token');
     const res = await apiFetch(
       `/api/images/scans?image=${encodeURIComponent(c.image)}&enrich=1&include_suppressed=1`,
-      { headers: { Authorization: `Bearer ${token}` } },
     );
+    if (disposed) return false;
     if (res.ok) {
       const text = await res.text();
       if (text && text.trim() !== '') {
@@ -596,73 +631,86 @@ const loadScanForContainer = async (c, oldDate = null) => {
       }
     }
   } catch (err) {
-    console.warn(`No scan found for ${c.image}:`, err);
+    // No stored scan (or an unreadable one) simply leaves the card as "No scan run yet".
   }
   return false;
 };
 
-const loadAllScanHistories = async () => {
-  const promises = scannableContainers.value.map(async (c) => {
-    if (c.image) {
+const loadAllScanHistories = async (force = false) => {
+  const promises = scannableContainers.value
+    .filter((c) => c.image && (force || !loadedScanIds.has(c.id)))
+    .map(async (c) => {
+      loadedScanIds.add(c.id);
       await loadScanForContainer(c);
-    }
-  });
+    });
   await Promise.all(promises);
 };
 
 const onSuppressionChanged = async () => {
-  await loadAllScanHistories();
+  await loadAllScanHistories(true);
 };
 
-const triggerScan = async (c) => {
+// waitForScan polls (every 10s, up to 5 minutes) until a scan newer than
+// oldDate is stored for the container.
+const waitForScan = (c, oldDate) => new Promise((resolve) => {
+  let attempts = 0;
+  const poll = async () => {
+    pollTimers.delete(c.id);
+    if (disposed) return resolve(false);
+    const loaded = await loadScanForContainer(c, oldDate);
+    if (disposed) return resolve(false);
+    if (loaded) return resolve(true);
+    attempts += 1;
+    if (attempts >= 30) return resolve(false);
+    pollTimers.set(c.id, setTimeout(poll, 10000));
+  };
+  pollTimers.set(c.id, setTimeout(poll, 10000));
+});
+
+// triggerScan starts a scan and resolves with 'complete', 'timeout',
+// 'failed' or 'skipped'. `quiet` suppresses per-container toasts (Scan All
+// reports one summary).
+const triggerScan = async (c, { quiet = false } = {}) => {
   if (c.capabilities?.scan === false) {
-    showToast('Remote workload', `Scanning on ${c.node_id} is not available yet.`, 'info');
-    return;
+    if (!quiet) showToast('Remote workload', `Scanning on ${c.node_id} is not available yet.`, 'info');
+    return 'skipped';
   }
-  const oldDate = scanResults.value[c.id] ? new Date(scanResults.value[c.id].createdAt) : new Date(0);
+  if (scanning.value[c.id]) return 'skipped';
+  const previous = scanResults.value[c.id];
+  const oldDate = previous ? new Date(previous.createdAt) : new Date(0);
 
   scanning.value[c.id] = true;
-  scanResults.value[c.id] = null;
   try {
-    const token = secureStorage.getItem('token');
-    const res = await apiFetch(`/api/containers/${c.id}/scan?image=${encodeURIComponent(c.image)}`, {
+    const res = await apiFetch(`/api/containers/${encodeURIComponent(c.id)}/scan?image=${encodeURIComponent(c.image)}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
     });
 
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || 'Scan failed');
+      throw new Error(await getAPIError(res, 'Scan failed'));
     }
 
-    showToast('Scan Started', `Vulnerability scan initiated for ${c.name.replace(/^\//, '')}`, 'success');
+    if (!quiet) showToast('Scan Started', `Vulnerability scan initiated for ${displayName(c)}`, 'success');
 
-    let attempts = 0;
-    const timer = setInterval(async () => {
-      const loaded = await loadScanForContainer(c, oldDate);
-      if (loaded) {
-        clearInterval(timer);
-        scanning.value[c.id] = false;
-        showToast('Scan Complete', `Found ${scanResults.value[c.id].total} vulnerabilities in ${c.name.replace(/^\//, '')}`, 'success');
-      } else {
-        attempts++;
-        if (attempts > 30) {
-          clearInterval(timer);
-          scanning.value[c.id] = false;
-          showToast('Timeout', 'Scan is taking too long.', 'warning');
-        }
-      }
-    }, 10000);
+    const loaded = await waitForScan(c, oldDate);
+    if (disposed) return 'skipped';
+    if (loaded) {
+      if (!quiet) showToast('Scan Complete', `Found ${scanResults.value[c.id]?.total ?? 0} vulnerabilities in ${displayName(c)}`, 'success');
+      return 'complete';
+    }
+    if (!quiet) showToast('Timeout', 'Scan is taking too long.', 'warning');
+    return 'timeout';
   } catch (err) {
-    showToast('Scan Failed', err.message, 'error');
-    scanning.value[c.id] = false;
+    if (!quiet) showToast('Scan Failed', err.message, 'error');
+    return 'failed';
+  } finally {
+    if (!disposed) scanning.value[c.id] = false;
   }
 };
 
 const viewDetails = (c) => {
   if (!scanResults.value[c.id]) return;
   activeContainerId.value = c.id;
-  activeContainerName.value = c.name.replace(/^\//, '');
+  activeContainerName.value = displayName(c);
   detailsQuery.value = '';
   fixableOnly.value = false;
   showSuppressed.value = false;
@@ -674,14 +722,27 @@ const closeModal = () => {
   activeContainerId.value = null;
 };
 
+const closeExportModal = () => {
+  showExportModal.value = false;
+};
+
 watch(containers, (newVal) => {
   if (newVal && newVal.length > 0) {
     loadAllScanHistories();
   }
 }, { immediate: true });
 
+useModalA11y(() => showModal.value && !!activeScan.value, detailsRef, closeModal);
+useModalA11y(showExportModal, exportRef, closeExportModal);
+
 onMounted(() => {
   fetchContainers();
+});
+
+onUnmounted(() => {
+  disposed = true;
+  for (const timer of pollTimers.values()) clearTimeout(timer);
+  pollTimers.clear();
 });
 </script>
 

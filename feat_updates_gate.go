@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"time"
 
 	"lighthouse/db"
 	"lighthouse/scanner"
+
+	"github.com/moby/moby/client"
 )
 
 const updatesGateMaxDiffItems = 20
@@ -110,4 +113,29 @@ func marshalGateSummary(gs updatesGateSummary) string {
 		return ""
 	}
 	return string(b)
+}
+
+// updatesScanUsable reports whether a stored scan can decide a gate; a failure
+// marker (stored when a scan errors out) cannot.
+func updatesScanUsable(row *db.ImageScanResult) bool {
+	if row == nil {
+		return false
+	}
+	rep, err := scanner.ParseReport(row.Result)
+	return err == nil && rep.Error == ""
+}
+
+// updatesGateForPulled evaluates the gate on the image that was just pulled
+// under imageName. The newest scan stored for a tag describes the build that
+// ran before the pull, so the pulled image (identified by its image ID, which
+// is what scans are keyed by) is scanned first when it has no scan of its own.
+// A failed earlier scan of that image is retried rather than trusted.
+func updatesGateForPulled(ctx context.Context, cli *client.Client, imageName, newImageID string) updatesGateSummary {
+	id := scanner.NormalizeDigest(newImageID)
+	if cli != nil && id != "" && !updatesScanUsable(updatesFindScanByDigest(id)) {
+		if _, err := scanner.ExecuteAndSaveScan(ctx, cli, imageName); err != nil {
+			log.Printf("[Updates] scan of pulled image %s failed: %v", imageName, err)
+		}
+	}
+	return updatesEvaluateGate(ctx, imageName, imageName, id, true, true)
 }

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/moby/moby/client"
 	"gorm.io/gorm"
@@ -177,10 +178,13 @@ func purlPackageName(typ, namespace, name string) string {
 }
 
 func clip(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // StoreSBOM replaces the stored SBOM of a digest.

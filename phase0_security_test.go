@@ -15,7 +15,7 @@ func TestPhase0Security_ContainerExclusionAndEnvRedaction(t *testing.T) {
 	excludedContainerNames = []string{"secret-internal"}
 	t.Cleanup(func() { excludedContainerNames = origExcluded })
 
-	assert.False(t, inspectContainerExcluded(false, "/lighthouse", "nginx:latest"))
+	assert.True(t, inspectContainerExcluded(false, "/lighthouse", "nginx:latest"), "non-admins never reach the platform container")
 	assert.True(t, inspectContainerExcluded(false, "/secret-internal", "alpine:latest"))
 	assert.False(t, inspectContainerExcluded(false, "/web-1", "nginx:latest"))
 	assert.False(t, inspectContainerExcluded(true, "/lighthouse", "nginx:latest"))

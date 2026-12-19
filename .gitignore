@@ -5,13 +5,14 @@
 *.so
 *.dylib
 bin/
-lighthouse
+/lighthouse
 
 # Test binary, built with 'go test -c'
 *.test
 
 # Output of the go coverage tool, specifically 'go test -coverprofile'
 *.out
+coverage.txt
 
 # Dependency directories (remove the comment below to include it)
 # vendor/

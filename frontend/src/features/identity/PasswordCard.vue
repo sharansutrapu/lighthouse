@@ -16,11 +16,11 @@
         </div>
         <div class="idn-field">
           <label for="idn-new-password">New password</label>
-          <input id="idn-new-password" v-model="next" class="idn-input" type="password" autocomplete="new-password" minlength="8" required />
+          <input id="idn-new-password" v-model="next" class="idn-input" type="password" autocomplete="new-password" minlength="8" maxlength="72" required />
         </div>
         <div class="idn-field">
           <label for="idn-confirm-password">Confirm new password</label>
-          <input id="idn-confirm-password" v-model="confirm" class="idn-input" type="password" autocomplete="new-password" minlength="8" required />
+          <input id="idn-confirm-password" v-model="confirm" class="idn-input" type="password" autocomplete="new-password" minlength="8" maxlength="72" required />
         </div>
       </div>
       <p v-if="error" class="idn-banner error" role="alert">{{ error }}</p>
@@ -51,9 +51,14 @@ const busy = ref(false);
 // submit changes the password. The server ends every session on success, so the
 // stored tokens are dropped and the user signs in again with the new password.
 const submit = async () => {
+  if (busy.value) return;
   error.value = '';
   if (next.value.length < 8) {
     error.value = 'The new password must be at least 8 characters.';
+    return;
+  }
+  if (new TextEncoder().encode(next.value).length > 72) {
+    error.value = 'The new password must be at most 72 bytes long.';
     return;
   }
   if (next.value !== confirm.value) {
@@ -71,6 +76,9 @@ const submit = async () => {
       error.value = await getAPIError(res, 'The password could not be changed.');
       return;
     }
+    current.value = '';
+    next.value = '';
+    confirm.value = '';
     secureStorage.removeItem('token');
     secureStorage.removeItem('refresh_token');
     secureStorage.removeItem('user');

@@ -21,10 +21,11 @@
           <input
             type="text"
             v-model="searchQuery"
+            aria-label="Search images by ID or tag"
             placeholder="Search by ID or Tag..."
           />
         </div>
-        <button class="btn btn-warning" @click="pruneImages" :disabled="isLoading">
+        <button class="btn btn-warning" @click="pruneImages" :disabled="isLoading || confirmModal.show">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="18" height="18">
             <polyline points="3 6 5 6 21 6"></polyline>
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -35,7 +36,7 @@
     </div>
 
     <div class="content-wrapper">
-      <div v-if="isLoading" class="loading-state">
+      <div v-if="isLoading && images.length === 0" class="loading-state" role="status" aria-label="Loading images">
         <div class="spinner"></div>
       </div>
       
@@ -67,9 +68,9 @@
                 <span v-else class="text-mute">—</span>
               </td>
               <td data-label="Size">{{ formatBytes(img.Size) }}</td>
-              <td data-label="Created">{{ new Date(img.Created * 1000).toLocaleString() }}</td>
+              <td data-label="Created">{{ formatDate(img.Created) }}</td>
               <td data-label="Actions" class="text-right">
-                <button class="action-btn danger" @click="requestRemoveImage(img)" data-tooltip="Remove">
+                <button class="action-btn danger" @click="requestRemoveImage(img)" data-tooltip="Remove" :aria-label="`Remove image ${img.Id.replace('sha256:', '').substring(0, 12)}`">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="16" height="16">
                     <polyline points="3 6 5 6 21 6"></polyline>
                     <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -80,7 +81,7 @@
           </tbody>
           <tbody v-else>
             <tr>
-              <td :colspan="isHubMode ? 7 : 6" class="empty-state">No images found.</td>
+              <td :colspan="isHubMode ? 7 : 6" class="empty-state">{{ loadError || 'No images found.' }}</td>
             </tr>
           </tbody>
         </table>
@@ -88,8 +89,8 @@
     </div>
 
     <!-- Confirmation Modal -->
-    <div v-if="confirmModal.show" class="modal-overlay" @click.self="closeConfirm">
-      <div class="modal-content shadow-2xl">
+    <div v-if="confirmModal.show" class="modal-overlay" @click.self="!confirmModal.isProcessing && closeConfirm()">
+      <div ref="confirmRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="images-confirm-title">
         <div :class="['modal-icon', confirmModal.type]">
           <svg v-if="confirmModal.type === 'error'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="24" height="24">
             <polyline points="3 6 5 6 21 6"></polyline>
@@ -102,7 +103,7 @@
           </svg>
         </div>
         <div class="modal-text-center">
-          <h3>{{ confirmModal.title }}</h3>
+          <h3 id="images-confirm-title">{{ confirmModal.title }}</h3>
           <p>{{ confirmModal.message }}</p>
           <div v-if="confirmModal.showRemoveContainers" class="modal-checkbox-wrapper" style="margin-top: 1rem; text-align: left;">
             <label class="checkbox-label" style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
@@ -134,14 +135,20 @@
 <script setup>
 // Docker image management page: list/search images, remove one, or prune all
 // unused ones (with an optional "remove stopped containers first" step).
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { apiFetch } from '../utils/apiFetch';
+import { apiFetch, getAPIError } from '../utils/apiFetch';
 import { formatBytes, sharedState, showToast } from '../utils/sharedState';
+import { pruneReclaimedBytes } from '../utils/pruneHelpers';
 import { useContainers } from '../composables/useContainers';
+import { useModalA11y } from '../composables/useModalA11y';
 
 const images = ref([]);
 const isLoading = ref(true);
+const loadError = ref('');
+const confirmRef = ref(null);
+let disposed = false;
+let fetchSeq = 0;
 const searchQuery = ref('');
 const route = useRoute();
 const router = useRouter();
@@ -196,17 +203,26 @@ watch(() => route.query.node, (node) => {
 
 // fetchImages loads the full image list from the backend.
 const fetchImages = async () => {
+  const seq = ++fetchSeq;
   isLoading.value = true;
   try {
     const res = await apiFetch('/api/images');
+    if (seq !== fetchSeq || disposed) return;
     if (res.ok) {
       const data = await res.json();
+      if (seq !== fetchSeq || disposed) return;
       images.value = Array.isArray(data?.Items) ? data.Items : (Array.isArray(data) ? data : []);
+      loadError.value = '';
+    } else {
+      loadError.value = await getAPIError(res, 'Failed to fetch images.');
+      showToast('Error', loadError.value, 'error');
     }
   } catch (err) {
+    if (seq !== fetchSeq || disposed) return;
+    loadError.value = 'Failed to fetch images. The server could not be reached.';
     showToast('Error', 'Failed to fetch images', 'error');
   } finally {
-    isLoading.value = false;
+    if (seq === fetchSeq) isLoading.value = false;
   }
 };
 
@@ -252,6 +268,7 @@ const closeConfirm = () => {
 // executeConfirm runs the modal's pending action (passing along any
 // checkbox options the user set) then closes it.
 const executeConfirm = async () => {
+  if (confirmModal.value.isProcessing) return;
   if (confirmModal.value.action) {
     confirmModal.value.isProcessing = true;
     try {
@@ -276,8 +293,7 @@ const requestRemoveImage = (image) => {
         showToast('Success', 'Image removed', 'success');
         fetchImages();
       } else {
-        const err = await res.json();
-        showToast('Error', err.error || 'Failed to remove', 'error');
+        showToast('Error', await getAPIError(res, 'Failed to remove'), 'error');
       }
     } catch (err) {
       showToast('Error', 'Connection error', 'error');
@@ -312,17 +328,15 @@ const pruneImages = () => {
           failures.push(`${nodeID || 'local'}: ${data.error || 'prune failed'}`);
           continue;
         }
-        const report = data.Report || data;
-        reclaimed += report.SpaceReclaimed || 0;
+        reclaimed += pruneReclaimedBytes(data);
         if (data.Warning) warnings.push(`${nodeID || 'local'}: ${data.Warning}`);
       }
       if (failures.length > 0) {
         showToast('Prune incomplete', failures.join(' · '), 'error');
       } else {
-        showToast('Success', `Pruned images on ${targets.length} node${targets.length === 1 ? '' : 's'}. Freed ${formatBytes(reclaimed)}`, 'success');
-      }
-      if (warnings.length > 0) {
-        showToast('Warning', warnings.join(' · '), 'warning');
+        const summary = `Pruned images on ${targets.length} node${targets.length === 1 ? '' : 's'}. Freed ${formatBytes(reclaimed)}`;
+        if (warnings.length > 0) showToast('Pruned with warnings', `${summary}. ${warnings.join(' · ')}`, 'warning');
+        else showToast('Success', summary, 'success');
       }
       fetchImages();
     } catch (err) {
@@ -339,6 +353,14 @@ const formatDate = (ts) => {
 
 onMounted(() => {
   fetchImages();
+});
+
+useModalA11y(() => confirmModal.value.show, confirmRef, () => {
+  if (!confirmModal.value.isProcessing) closeConfirm();
+});
+
+onUnmounted(() => {
+  disposed = true;
 });
 </script>
 

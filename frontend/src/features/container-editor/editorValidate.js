@@ -140,7 +140,18 @@ function validateMounts(f, fail) {
 }
 
 function validateNetworks(f, fail) {
-  if (!ownsNetworkNamespace(f.network_mode)) return;
+  if (ownsNetworkNamespace(f.network_mode)) validateNetworkRows(f, fail);
+  f.dns.forEach((d, i) => {
+    if (!isIP(d)) fail(`dns.${i}`, `"${d}" is not a valid IP address.`);
+  });
+  f.extra_hosts.forEach((h, i) => {
+    const [host, ...rest] = h.split(':');
+    const ip = rest.join(':').replace(/^\[|\]$/g, '');
+    if (!HOSTNAME_RE.test(host) || !(isIP(ip) || ip === 'host-gateway')) fail(`extra_hosts.${i}`, `"${h}" must look like name:ip.`);
+  });
+}
+
+function validateNetworkRows(f, fail) {
   const seen = new Set();
   for (const { row: n, index: i } of visibleRows(f.networks, ['name', 'aliases', 'ipv4', 'ipv6'])) {
     const name = n.name.trim();
@@ -156,14 +167,6 @@ function validateNetworks(f, fail) {
       fail(`networks.${i}.name`, 'Aliases and fixed addresses need a user-defined network, not the default bridge.');
     }
   }
-  f.dns.forEach((d, i) => {
-    if (!isIP(d)) fail(`dns.${i}`, `"${d}" is not a valid IP address.`);
-  });
-  f.extra_hosts.forEach((h, i) => {
-    const [host, ...rest] = h.split(':');
-    const ip = rest.join(':').replace(/^\[|\]$/g, '');
-    if (!HOSTNAME_RE.test(host) || !(isIP(ip) || ip === 'host-gateway')) fail(`extra_hosts.${i}`, `"${h}" must look like name:ip.`);
-  });
 }
 
 function validateLabels(f, fail) {

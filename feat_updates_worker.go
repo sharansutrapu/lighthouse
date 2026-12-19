@@ -100,15 +100,16 @@ func updatesWorker(ctx context.Context, cli *client.Client) {
 	}
 	eng := getSharedUpdatesEngine(cli)
 
-	// Small startup jitter so boot doesn't stampede registries.
-	jitter := time.Duration(10+rand.Intn(50)) * time.Second
+	// Small startup jitter so boot doesn't stampede registries; it is not a
+	// security token, so a weak generator is fine.
+	jitter := time.Duration(10+rand.Intn(50)) * time.Second // #nosec G404
 	select {
 	case <-ctx.Done():
 		return
 	case <-time.After(jitter):
 	}
 
-	eng.RunCycle(ctx, true)
+	runUpdatesCycle(ctx, eng)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -124,12 +125,18 @@ func updatesWorker(ctx context.Context, cli *client.Client) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Duration(rand.Intn(30)) * time.Second):
+			case <-time.After(time.Duration(rand.Intn(30)) * time.Second): // #nosec G404
 			}
-			eng.RunCycle(ctx, true)
+			runUpdatesCycle(ctx, eng)
 		case <-prune.C:
 			pruneUpdateTables(eng.now())
 		}
+	}
+}
+
+func runUpdatesCycle(ctx context.Context, eng *updatesEngine) {
+	if _, err := eng.RunCycle(ctx, true); err != nil && ctx.Err() == nil {
+		log.Printf("[Updates] check cycle failed: %v", err)
 	}
 }
 

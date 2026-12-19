@@ -6,10 +6,11 @@ import (
 	"os"
 	"strings"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
-	"github.com/moby/moby/client"
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -96,30 +97,22 @@ func computeSetupStatus(ctx context.Context, cli *client.Client) map[string]inte
 	}
 
 	backupOK := s.BackupEnabled || strings.TrimSpace(s.BackupBucket) != "" || strings.TrimSpace(s.BackupEndpoint) != "" || strings.TrimSpace(s.BackupProvider) != ""
-	alertOK := strings.TrimSpace(s.SlackWebhookUrl) != "" ||
-		strings.TrimSpace(s.MSTeamsWebhookUrl) != "" ||
-		strings.TrimSpace(s.GChatWebhookUrl) != "" ||
-		strings.TrimSpace(s.GenericWebhookUrl) != "" ||
-		strings.TrimSpace(s.SmtpHost) != ""
+	alertOK := alertChannelConfigured(s)
 
 	dismissed := false
 	if db.GormDB != nil {
-		var val string
-		// Check if any setting or dedicated kv exists; reuse AlertRule/Setting?
-		// Keep simple: store in GitProject/Setting? No, check a lightweight SetupState table!
 		var st OnboardingState
 		if err := db.GormDB.Where("key = ?", setupWizardDismissedKey).First(&st).Error; err == nil {
 			dismissed = st.Value == "true"
 		}
-		_ = val
 	}
 
 	steps := []SetupStep{
-		{ID: "admin_account", Title: "Secure Admin Account", Done: adminCount > 0 && pwdChanged, Detail: "Change default admin password", Route: "/settings", Required: true},
+		{ID: "admin_account", Title: "Secure Admin Account", Done: adminCount > 0 && pwdChanged, Detail: "Change default admin password", Route: "/account", Required: true},
 		{ID: "secret_key", Title: "Persistent Signing Key", Done: secretOK, Detail: "Configure SECRET_KEY (>= 32 bytes)", Route: "/doctor", Required: true},
 		{ID: "docker_connected", Title: "Docker Engine Connected", Done: dockerOK, Detail: "Reachable Docker daemon", Route: "/doctor", Required: true},
-		{ID: "alert_channel", Title: "Alert Notification Channel", Done: alertOK, Detail: "Configure Slack, Discord, Email, or ntfy", Route: "/settings", Required: false},
-		{ID: "backup_configured", Title: "Off-host Backups", Done: backupOK, Detail: "Configure backup destination or S3", Route: "/settings", Required: false},
+		{ID: "alert_channel", Title: "Alert Notification Channel", Done: alertOK, Detail: "Configure Slack, Discord, Email, or ntfy", Route: "/admin", Required: false},
+		{ID: "backup_configured", Title: "Off-host Backups", Done: backupOK, Detail: "Configure backup destination or S3", Route: "/admin", Required: false},
 		{ID: "first_workload", Title: "Deploy First Workload", Done: hasContainer || stackCount > 0, Detail: "Run a container or deploy from Catalog", Route: "/catalog", Required: false},
 	}
 
@@ -139,6 +132,24 @@ func computeSetupStatus(ctx context.Context, cli *client.Client) map[string]inte
 	}
 }
 
+// alertChannelConfigured reports whether any alert channel (global webhook/SMTP
+// settings or a native channel such as ntfy/Telegram/Discord/Pushover) is set up.
+func alertChannelConfigured(s db.Setting) bool {
+	if strings.TrimSpace(s.SlackWebhookUrl) != "" ||
+		strings.TrimSpace(s.MSTeamsWebhookUrl) != "" ||
+		strings.TrimSpace(s.GChatWebhookUrl) != "" ||
+		strings.TrimSpace(s.GenericWebhookUrl) != "" ||
+		strings.TrimSpace(s.SmtpHost) != "" {
+		return true
+	}
+	for _, ch := range alerts.NativeChannels() {
+		if alerts.ChannelConfigured(ch.ID) {
+			return true
+		}
+	}
+	return false
+}
+
 // OnboardingState persists lightweight setup wizard flags.
 type OnboardingState struct {
 	Key   string `gorm:"primaryKey;size:128" json:"key"`
@@ -152,7 +163,7 @@ func init() {
 func handleGETSetupStatus(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveCaller(c); !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
 		return c.JSON(http.StatusOK, computeSetupStatus(c.Request().Context(), cli))
 	}
@@ -162,7 +173,7 @@ func handlePOSTSetupDismiss(dismiss bool) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		val := "false"
 		if dismiss {

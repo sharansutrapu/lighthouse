@@ -14,19 +14,21 @@
         </p>
       </div>
       <div class="header-actions" style="display: flex; gap: 0.75rem; align-items: center;">
-        <button class="btn btn-secondary" @click="loadAll" :disabled="loading">Refresh</button>
+        <button type="button" class="btn btn-secondary" @click="loadAll" :disabled="loading">{{ loading ? 'Refreshing…' : 'Refresh' }}</button>
       </div>
     </div>
 
     <div class="content-wrapper">
       <div class="ops-toolbar">
-        <input v-model="search" class="form-input" placeholder="Search operations…" aria-label="Search operations" />
+        <input v-model="search" type="search" class="form-input" placeholder="Search operations…" aria-label="Search operations" />
         <div class="ops-chips">
           <button
             v-for="cat in categories"
             :key="cat"
+            type="button"
             class="ops-chip"
             :class="{ active: category === cat }"
+            :aria-pressed="category === cat"
             @click="category = cat"
           >
             {{ cat }}
@@ -34,12 +36,15 @@
         </div>
       </div>
 
-      <div v-if="error" class="empty-state-card glass-panel text-center">
+      <div v-if="error" class="empty-state-card glass-panel text-center" role="alert">
         <h3>Could not load operations</h3>
         <p>{{ error }}</p>
+        <button type="button" class="btn btn-secondary" :disabled="loading" @click="loadAll">Retry</button>
       </div>
+      <p v-else-if="loading && !operations.length" class="ops-empty" role="status">Loading operations…</p>
+      <p v-else-if="!filtered.length" class="ops-empty">{{ operations.length ? 'No operations match your filters.' : 'No operations are available.' }}</p>
 
-      <div v-else class="ops-grid">
+      <div v-if="!error" class="ops-grid">
         <div v-for="op in filtered" :key="op.id" class="ops-card glass-panel" :class="{ disabled: !op.can_run }">
           <div class="ops-card-head">
             <div>
@@ -67,18 +72,19 @@
               v-model="forms[op.id][p.name]"
               :placeholder="p.help"
               :inputmode="p.type === 'int' ? 'numeric' : undefined"
+              autocomplete="off"
             />
           </div>
 
           <div class="ops-actions">
-            <button class="btn btn-secondary btn-sm" :disabled="!op.can_run || busy === op.id" @click="run(op, true)">Dry run</button>
-            <button class="btn btn-primary btn-sm" :disabled="!op.can_run || busy === op.id" @click="run(op, false)">
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="!op.can_run || !!busy" @click="run(op, true)">Dry run</button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="!op.can_run || !!busy" @click="run(op, false)">
               {{ busy === op.id ? 'Working…' : 'Run' }}
             </button>
             <span v-if="!op.can_run" class="ops-hint">Not permitted for your account</span>
           </div>
 
-          <div v-if="results[op.id]" class="ops-result" :class="results[op.id].status">
+          <div v-if="results[op.id]" class="ops-result" :class="results[op.id].status" role="status">
             <div class="ops-result-head">
               <span class="badge" :class="severityClass(results[op.id].status)">{{ results[op.id].status.replace('_', ' ') }}</span>
               <span class="ops-result-msg">{{ results[op.id].message }}</span>
@@ -91,7 +97,9 @@
             <FeatureSlot name="operation-result" :context="{ explanation: results[op.id].explanation }" />
             <button
               v-if="results[op.id].canForce"
+              type="button"
               class="btn btn-secondary btn-sm"
+              :disabled="!!busy"
               @click="run(op, false, true)"
             >
               Override and run
@@ -112,7 +120,7 @@
               <td><code>{{ r.op_id }}</code><span v-if="r.dry_run" class="badge badge-dim" style="margin-left: 0.4rem;">dry run</span></td>
               <td>{{ r.resource }}</td>
               <td>{{ r.actor_name }}<span v-if="r.actor_kind !== 'user'" class="ops-via"> ({{ r.actor_kind }})</span></td>
-              <td><span class="badge" :class="severityClass(r.status)">{{ r.status.replace('_', ' ') }}</span></td>
+              <td><span class="badge" :class="severityClass(r.status)">{{ (r.status || '').replace('_', ' ') }}</span></td>
               <td>{{ formatDuration(r.duration_ms) }}</td>
             </tr>
           </tbody>
@@ -124,21 +132,23 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue';
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue';
 import { api } from '../_shared/api.js';
 import { timeAgo, formatDuration, severityClass, plural } from '../_shared/format.js';
 import { showToast } from '../../utils/sharedState';
+import { confirmDialog } from '../../components/ui/useConfirm.js';
 import FeatureSlot from '../FeatureSlot.vue';
 
 const operations = ref([]);
 const runs = ref([]);
-const loading = ref(false);
+const loading = ref(true);
 const error = ref('');
 const search = ref('');
 const category = ref('all');
 const busy = ref('');
 const forms = reactive({});
 const results = reactive({});
+let controller = null;
 
 const categories = computed(() => ['all', ...new Set(operations.value.map((o) => o.category))]);
 const filtered = computed(() => {
@@ -151,16 +161,22 @@ const filtered = computed(() => {
 });
 
 const loadAll = async () => {
+  controller?.abort();
+  const mine = (controller = new AbortController());
   loading.value = true;
   error.value = '';
-  const [ops, history] = await Promise.all([api('/api/operations'), api('/api/operations/runs?limit=25')]);
+  const [ops, history] = await Promise.all([
+    api('/api/operations', { signal: mine.signal }),
+    api('/api/operations/runs?limit=25', { signal: mine.signal }),
+  ]);
+  if (mine !== controller) return;
   if (ops.ok) {
     operations.value = ops.data || [];
     for (const op of operations.value) {
-      if (!forms[op.id]) forms[op.id] = Object.fromEntries(op.params.map((p) => [p.name, '']));
+      if (!forms[op.id]) forms[op.id] = Object.fromEntries((op.params || []).map((p) => [p.name, '']));
     }
   } else {
-    error.value = ops.error;
+    error.value = ops.error || 'The operations catalog could not be loaded.';
   }
   if (history.ok) runs.value = history.data || [];
   loading.value = false;
@@ -168,11 +184,30 @@ const loadAll = async () => {
 
 // run executes (or dry-runs) one operation and renders the full outcome,
 // including preflight findings and, for admins, an override path for blocks
-// that policy marked overridable.
+// that policy marked overridable. High-risk runs and overrides ask first.
 const run = async (op, dryRun, force = false) => {
+  if (busy.value) return;
   const params = Object.fromEntries(Object.entries(forms[op.id]).filter(([, v]) => v !== ''));
+  if (!dryRun) {
+    const missing = (op.params || []).filter((p) => p.required && p.type !== 'bool' && !(p.name in params)).map((p) => p.label || p.name);
+    if (missing.length) {
+      results[op.id] = { status: 'failed', message: `Fill in: ${missing.join(', ')}.`, findings: [], canForce: false, explanation: null };
+      return;
+    }
+    if (force || op.risk === 'high') {
+      const ok = await confirmDialog({
+        title: force ? 'Override and run?' : `Run ${op.title}?`,
+        message: force
+          ? `${op.title} was blocked by a preflight check. Running it anyway is audited.`
+          : `${op.title} is a high-risk operation. Consider a dry run first.`,
+        confirmText: force ? 'Override and run' : 'Run',
+        variant: 'danger',
+      });
+      if (!ok || busy.value) return;
+    }
+  }
   busy.value = op.id;
-  const res = await api(`/api/operations/${op.id}/run`, { method: 'POST', body: { params, dry_run: dryRun, force } });
+  const res = await api(`/api/operations/${encodeURIComponent(op.id)}/run`, { method: 'POST', body: { params, dry_run: dryRun, force } });
   busy.value = '';
 
   const report = res.data && res.data.run ? res.data : null;
@@ -186,13 +221,14 @@ const run = async (op, dryRun, force = false) => {
     };
     if (!dryRun && report.run.status === 'succeeded') showToast('Done', report.result?.message || op.title, 'success');
   } else {
-    results[op.id] = { status: 'failed', message: res.error || 'Request failed', findings: [], canForce: false };
+    results[op.id] = { status: 'failed', message: res.error || 'Request failed', findings: [], canForce: false, explanation: null };
   }
   const history = await api('/api/operations/runs?limit=25');
   if (history.ok) runs.value = history.data || [];
 };
 
 onMounted(loadAll);
+onUnmounted(() => controller?.abort());
 </script>
 
 <style scoped>

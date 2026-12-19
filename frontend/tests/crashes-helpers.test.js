@@ -97,6 +97,8 @@ test('formatBytes uses binary units and tolerates junk', () => {
   assert.equal(formatBytes(-4), '—');
   assert.equal(formatBytes(NaN), '—');
   assert.equal(formatBytes(undefined), '—');
+  assert.equal(formatBytes(1024 * 1024 - 1), '1.0 MiB');
+  assert.equal(formatBytes(1023), '1023 B');
 });
 
 test('formatUptime renders seconds and marks unknown values', () => {

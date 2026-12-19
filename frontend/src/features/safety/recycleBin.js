@@ -224,7 +224,7 @@ export async function restoreRecycleBinEntry(apiFn, entry, startAfterRestore = f
   if (!entry || !entry.id) {
     return parseRestoreOutcome({ ok: false, status: 0, data: null, error: 'Missing entry ID.' });
   }
-  const res = await apiFn(`/api/recycle-bin/${entry.id}/restore`, {
+  const res = await apiFn(`/api/recycle-bin/${encodeURIComponent(entry.id)}/restore`, {
     method: 'POST',
     body: restoreBody(entry, startAfterRestore),
   });
@@ -238,7 +238,7 @@ export async function purgeRecycleBinEntry(apiFn, entry) {
   if (!entry || !entry.id) {
     return { ok: false, message: 'Missing entry ID.' };
   }
-  const res = await apiFn(`/api/recycle-bin/${entry.id}`, { method: 'DELETE' });
+  const res = await apiFn(`/api/recycle-bin/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
   if (res && res.ok) {
     return { ok: true, message: (res.data && res.data.message) || 'Entry removed from the recycle bin.' };
   }

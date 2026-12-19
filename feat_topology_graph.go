@@ -6,10 +6,11 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
-	"github.com/labstack/echo/v4"
 )
 
 type TopologyNode struct {
@@ -18,6 +19,10 @@ type TopologyNode struct {
 	Label       string `json:"label"`
 	Status      string `json:"status,omitempty"`
 	HiddenPeers int    `json:"hidden_peers,omitempty"`
+
+	// hiddenIDs are the containers the caller cannot see that use this network
+	// or volume, so a container sharing several is counted once.
+	hiddenIDs map[string]bool
 }
 
 type TopologyEdge struct {
@@ -33,13 +38,13 @@ type TopologyGraph struct {
 }
 
 type BlastRadiusReport struct {
-	TargetID         string   `json:"target_id"`
-	SharedNetworks   []string `json:"shared_networks"`
-	SharedVolumes    []string `json:"shared_volumes"`
-	AffectedPeers    []string `json:"affected_peers"`
-	DependentPeers   []string `json:"dependent_peers"`
-	HiddenPeerCount  int      `json:"hidden_peer_count"`
-	Severity         string   `json:"severity"`
+	TargetID        string   `json:"target_id"`
+	SharedNetworks  []string `json:"shared_networks"`
+	SharedVolumes   []string `json:"shared_volumes"`
+	AffectedPeers   []string `json:"affected_peers"`
+	DependentPeers  []string `json:"dependent_peers"`
+	HiddenPeerCount int      `json:"hidden_peer_count"`
+	Severity        string   `json:"severity"`
 }
 
 func init() {
@@ -52,7 +57,7 @@ func init() {
 		if op.ID != "container.stop" && op.ID != "container.restart" && op.ID != "container.remove" {
 			return nil
 		}
-		if oc.Cli == nil {
+		if oc.Cli == nil || oc.Claims == nil {
 			return nil
 		}
 		cid := strings.TrimSpace(oc.Params["container_id"])
@@ -63,19 +68,22 @@ func init() {
 			return nil
 		}
 		insp, err := oc.Cli.ContainerInspect(oc.Ctx, cid, client.ContainerInspectOptions{})
-		if err != nil || insp.Container.NetworkSettings == nil {
+		if err != nil {
 			return nil
 		}
-		netCount := len(insp.Container.NetworkSettings.Networks)
-		mountCount := len(insp.Container.Mounts)
-		if netCount > 0 && mountCount > 0 {
-			return []Finding{{
-				Severity: SeverityWarn,
-				Code:     "topology.blast_radius",
-				Message:  fmt.Sprintf("Container is attached to %d network(s) and %d mount(s); dependent services may be affected", netCount, mountCount),
-			}}
+		g, err := loadVisibleTopology(oc.Ctx, oc.Cli, oc.Claims)
+		if err != nil {
+			return nil
 		}
-		return nil
+		rep := computeBlastRadius(g, insp.Container.ID)
+		if len(rep.DependentPeers) == 0 && len(rep.AffectedPeers) == 0 && rep.HiddenPeerCount == 0 {
+			return nil
+		}
+		msg := fmt.Sprintf("Blast radius %s: %d container(s) depend on this one, %d share its networks or volumes", rep.Severity, len(rep.DependentPeers), len(rep.AffectedPeers))
+		if rep.HiddenPeerCount > 0 {
+			msg += fmt.Sprintf(", and %d more you cannot see", rep.HiddenPeerCount)
+		}
+		return []Finding{{Severity: SeverityWarn, Code: "topology.blast_radius", Message: msg}}
 	})
 }
 
@@ -83,8 +91,14 @@ func buildTopologyGraph(containers []container.Summary, inspects map[string]clie
 	nodeMap := make(map[string]TopologyNode)
 	var edges []TopologyEdge
 
-	netHiddenCount := make(map[string]int)
-	volHiddenCount := make(map[string]int)
+	netHidden := make(map[string]map[string]bool)
+	volHidden := make(map[string]map[string]bool)
+	addHidden := func(set map[string]map[string]bool, id, ctrID string) {
+		if set[id] == nil {
+			set[id] = map[string]bool{}
+		}
+		set[id][ctrID] = true
+	}
 	netVisible := make(map[string]bool)
 	volVisible := make(map[string]bool)
 
@@ -118,7 +132,7 @@ func buildTopologyGraph(containers []container.Summary, inspects map[string]clie
 					nodeMap[netID] = TopologyNode{ID: netID, Kind: "network", Label: netName}
 					edges = append(edges, TopologyEdge{Source: "ctr:" + ctr.ID, Target: netID, Kind: "network"})
 				} else {
-					netHiddenCount[netID]++
+					addHidden(netHidden, netID, ctr.ID)
 				}
 			}
 		}
@@ -133,7 +147,7 @@ func buildTopologyGraph(containers []container.Summary, inspects map[string]clie
 					nodeMap[volID] = TopologyNode{ID: volID, Kind: "volume", Label: m.Name}
 					edges = append(edges, TopologyEdge{Source: "ctr:" + ctr.ID, Target: volID, Kind: "volume", Label: m.Destination})
 				} else {
-					volHiddenCount[volID]++
+					addHidden(volHidden, volID, ctr.ID)
 				}
 			}
 		}
@@ -141,7 +155,7 @@ func buildTopologyGraph(containers []container.Summary, inspects map[string]clie
 		if vis {
 			for k := range ctr.Labels {
 				if strings.HasPrefix(k, "traefik.http.routers.") && strings.HasSuffix(k, ".rule") {
-					proxyID := "proxy:" + k
+					proxyID := "proxy:" + ctr.ID + ":" + k
 					nodeMap[proxyID] = TopologyNode{ID: proxyID, Kind: "proxy", Label: ctr.Labels[k]}
 					edges = append(edges, TopologyEdge{Source: proxyID, Target: "ctr:" + ctr.ID, Kind: "proxy"})
 				}
@@ -172,12 +186,15 @@ func buildTopologyGraph(containers []container.Summary, inspects map[string]clie
 	}
 
 	for id, n := range nodeMap {
-		if n.Kind == "network" && netHiddenCount[id] > 0 {
-			n.HiddenPeers = netHiddenCount[id]
-			nodeMap[id] = n
+		hidden := netHidden[id]
+		if n.Kind == "volume" {
+			hidden = volHidden[id]
+		} else if n.Kind != "network" {
+			continue
 		}
-		if n.Kind == "volume" && volHiddenCount[id] > 0 {
-			n.HiddenPeers = volHiddenCount[id]
+		if len(hidden) > 0 {
+			n.HiddenPeers = len(hidden)
+			n.hiddenIDs = hidden
 			nodeMap[id] = n
 		}
 	}
@@ -193,6 +210,10 @@ func buildTopologyGraph(containers []container.Summary, inspects map[string]clie
 	return TopologyGraph{Nodes: nodes, Edges: edges}
 }
 
+// topologyDefaultNetworks are the networks every container can end up on; sharing
+// one says nothing about how services are coupled.
+var topologyDefaultNetworks = map[string]bool{"bridge": true, "host": true, "none": true}
+
 func computeBlastRadius(g TopologyGraph, targetCtrID string) BlastRadiusReport {
 	targetNode := "ctr:" + targetCtrID
 	nodeByID := make(map[string]TopologyNode, len(g.Nodes))
@@ -204,7 +225,7 @@ func computeBlastRadius(g TopologyGraph, targetCtrID string) BlastRadiusReport {
 	sharedVols := map[string]bool{}
 	for _, e := range g.Edges {
 		if e.Source == targetNode {
-			if e.Kind == "network" {
+			if e.Kind == "network" && !topologyDefaultNetworks[nodeByID[e.Target].Label] {
 				sharedNets[e.Target] = true
 			}
 			if e.Kind == "volume" {
@@ -227,18 +248,22 @@ func computeBlastRadius(g TopologyGraph, targetCtrID string) BlastRadiusReport {
 		}
 	}
 
-	hiddenCount := 0
+	hiddenSet := map[string]bool{}
 	var netLabels, volLabels, peerLabels, depLabels []string
 	for id := range sharedNets {
 		if n, ok := nodeByID[id]; ok {
 			netLabels = append(netLabels, n.Label)
-			hiddenCount += n.HiddenPeers
+			for h := range n.hiddenIDs {
+				hiddenSet[h] = true
+			}
 		}
 	}
 	for id := range sharedVols {
 		if n, ok := nodeByID[id]; ok {
 			volLabels = append(volLabels, n.Label)
-			hiddenCount += n.HiddenPeers
+			for h := range n.hiddenIDs {
+				hiddenSet[h] = true
+			}
 		}
 	}
 	for id := range peers {
@@ -256,11 +281,14 @@ func computeBlastRadius(g TopologyGraph, targetCtrID string) BlastRadiusReport {
 	sort.Strings(peerLabels)
 	sort.Strings(depLabels)
 
+	// Containers the caller cannot see still go down with the target.
+	hiddenCount := len(hiddenSet)
+	others := len(peerLabels) + hiddenCount
 	sev := "low"
-	if len(depLabels) > 0 || len(volLabels) > 0 {
+	if len(depLabels) > 0 || (len(volLabels) > 0 && others > 0) {
 		sev = "medium"
 	}
-	if len(depLabels) > 1 || (len(peerLabels) > 2 && len(volLabels) > 0) {
+	if len(depLabels) > 1 || (others > 2 && len(volLabels) > 0) {
 		sev = "high"
 	}
 
@@ -286,6 +314,8 @@ func loadVisibleTopology(ctx context.Context, cli *client.Client, user *UserClai
 	if cli == nil {
 		return TopologyGraph{Nodes: []TopologyNode{}, Edges: []TopologyEdge{}}, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	ctrsRes, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return TopologyGraph{}, err
@@ -315,7 +345,7 @@ func handleGETTopology(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
 		g, err := loadVisibleTopology(c.Request().Context(), cli, user)
 		if err != nil {
@@ -329,21 +359,24 @@ func handleGETTopologyImpact(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		user, ok := liveCaller(c)
 		if !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
 		cid := strings.TrimSpace(c.QueryParam("id"))
 		if !isValidContainerID(cid) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid container id"})
 		}
-		if cli != nil {
-			if _, aerr := resolveVisibleContainer(c.Request().Context(), cli, user.ID, user.IsAdmin, true, cid); aerr != nil {
-				return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
-			}
+		if cli == nil {
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "Docker unavailable"})
+		}
+		// Graph nodes are keyed by full container ID; the query may carry a short ID or a name.
+		ref, aerr := resolveVisibleContainer(c.Request().Context(), cli, user.ID, user.IsAdmin, true, cid)
+		if aerr != nil {
+			return c.JSON(aerr.Status, map[string]string{"error": aerr.Message})
 		}
 		g, err := loadVisibleTopology(c.Request().Context(), cli, user)
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to compute blast radius"})
 		}
-		return c.JSON(http.StatusOK, computeBlastRadius(g, cid))
+		return c.JSON(http.StatusOK, computeBlastRadius(g, ref.ID))
 	}
 }

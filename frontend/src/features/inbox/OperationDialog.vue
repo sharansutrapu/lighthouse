@@ -92,6 +92,7 @@ const call = async (dryRun, force) => {
 };
 
 const run = async (force) => {
+  if (busy.value) return;
   phase.value = 'running';
   const summary = await call(false, force);
   phase.value = phaseFor(summary.status);

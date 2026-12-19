@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -116,10 +117,10 @@ func logsParsePageQuery(c echo.Context) (logsPageQuery, error) {
 
 	var err error
 	if q.before, err = logsParseCursor(beforeRaw); err != nil {
-		return q, fmt.Errorf("Invalid 'until' timestamp format")
+		return q, fmt.Errorf("invalid 'until' timestamp format")
 	}
 	if q.after, err = logsParseCursor(afterRaw); err != nil {
-		return q, fmt.Errorf("Invalid 'since' timestamp format")
+		return q, fmt.Errorf("invalid 'since' timestamp format")
 	}
 	if q.before.set && q.after.set && q.after.ts.After(q.before.ts) {
 		return q, fmt.Errorf("'since' must not be after 'until'")
@@ -231,6 +232,10 @@ func logsStreamReader(out io.Reader, isTTY bool, maxBytes int64, onLine func(str
 	if errors.Is(err, errLogsStop) {
 		err = nil
 	} else {
+		// The byte cap can cut a multiplexed frame in half; that is truncation, not failure.
+		if errors.Is(err, io.ErrUnexpectedEOF) && cr.n >= maxBytes {
+			err = nil
+		}
 		lw.Flush()
 	}
 	return cr.n, err
@@ -282,7 +287,7 @@ func logsReadPage(ctx context.Context, cli *client.Client, containerID string, i
 	beforeCountAtTS := 0
 	hasTimeFilter := q.before.set || q.after.set
 
-	_, readErr := logsStreamReader(out, isTTY, logsMaxReadBytes, func(line string) bool {
+	bytesRead, readErr := logsStreamReader(out, isTTY, logsMaxReadBytes, func(line string) bool {
 		if line == "" {
 			return true
 		}
@@ -350,6 +355,9 @@ func logsReadPage(ctx context.Context, cli *client.Client, containerID string, i
 	})
 	if readErr != nil {
 		return nil, false, "", "", readErr
+	}
+	if bytesRead >= logsMaxReadBytes {
+		truncated = true
 	}
 
 	if len(ring) > 0 {
@@ -428,11 +436,42 @@ func logsInspectIsTTY(ctx context.Context, cli *client.Client, id string) (bool,
 	return insp.Container.Config != nil && insp.Container.Config.Tty, nil
 }
 
-// logsHandleBoundedDownload streams up to logsMaxDownloadBytes to the HTTP response.
+// logsLimitedWriter stops a copy with errLogsStop once max bytes were written.
+type logsLimitedWriter struct {
+	w   io.Writer
+	max int64
+	n   int64
+}
+
+func (l *logsLimitedWriter) Write(p []byte) (int, error) {
+	remain := l.max - l.n
+	if remain <= 0 {
+		return 0, errLogsStop
+	}
+	cut := int64(len(p)) > remain
+	if cut {
+		p = p[:remain]
+	}
+	n, err := l.w.Write(p)
+	l.n += int64(n)
+	if err == nil && cut {
+		err = errLogsStop
+	}
+	return n, err
+}
+
+var logsFilenameUnsafeRe = regexp.MustCompile(`[^A-Za-z0-9_.-]`)
+
+// logsHandleBoundedDownload streams up to logsMaxDownloadBytes of demultiplexed
+// log text to the HTTP response.
 func logsHandleBoundedDownload(c echo.Context, cli *client.Client, id string) error {
 	ctx, cancel := context.WithTimeout(c.Request().Context(), logsDownloadTimeout)
 	defer cancel()
 
+	isTTY, err := logsInspectIsTTY(ctx, cli, id)
+	if err != nil {
+		return err
+	}
 	out, err := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -444,10 +483,15 @@ func logsHandleBoundedDownload(c echo.Context, cli *client.Client, id string) er
 	}
 	defer out.Close()
 
-	c.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename=\""+id+"_full.log\"")
-	c.Response().Header().Set(echo.HeaderContentType, "text/plain")
+	name := logsFilenameUnsafeRe.ReplaceAllString(id, "_")
+	c.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename=\""+name+"_full.log\"")
+	c.Response().Header().Set(echo.HeaderContentType, "text/plain; charset=utf-8")
+	c.Response().Header().Set("X-Content-Type-Options", "nosniff")
 	c.Response().WriteHeader(http.StatusOK)
 
-	_, err = io.Copy(c.Response().Writer, io.LimitReader(out, logsMaxDownloadBytes))
+	err = logsCopyDockerStream(&logsLimitedWriter{w: c.Response().Writer, max: logsMaxDownloadBytes}, out, isTTY)
+	if errors.Is(err, errLogsStop) {
+		return nil
+	}
 	return err
 }

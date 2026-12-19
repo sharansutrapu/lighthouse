@@ -1,5 +1,5 @@
 <template>
-  <AutoModal :title="existing ? `Edit window: ${existing.name}` : 'New maintenance window'" @close="emit('close')">
+  <AutoModal :title="existing ? `Edit window: ${existing.name}` : 'New maintenance window'" @close="requestClose">
     <div v-if="serverError" class="au-callout bad" role="alert"><p>{{ serverError }}</p></div>
 
     <div class="au-field">
@@ -109,7 +109,7 @@
     </div>
 
     <template #footer>
-      <button type="button" class="au-btn" :disabled="saving" @click="emit('close')">Cancel</button>
+      <button type="button" class="au-btn" :disabled="saving" @click="requestClose">Cancel</button>
       <button type="button" class="au-btn au-btn-primary" :disabled="saving" @click="save">{{ saving ? 'Saving…' : existing ? 'Save changes' : 'Create window' }}</button>
     </template>
   </AutoModal>
@@ -156,7 +156,13 @@ function choosePreset(id) {
   if (found) form.cron_expr = found.expr;
 }
 
+// A request in flight cannot be called back, so the dialog stays until it ends.
+function requestClose() {
+  if (!saving.value) emit('close');
+}
+
 async function save() {
+  if (saving.value) return;
   attempted.value = true;
   serverError.value = '';
   if (!validation.value.ok) return;

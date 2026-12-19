@@ -10,6 +10,8 @@ import (
 	"github.com/moby/moby/api/types/system"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"lighthouse/scanner"
 )
 
 func TestPostureRuleRegistry(t *testing.T) {
@@ -88,10 +90,7 @@ func TestContainerRules_EachFiresOnItsOwnConfiguration(t *testing.T) {
 			m := hardenedInspect("web", "nginx:1.27")
 			tc.mutate(m)
 			f := factsOf(t, m)
-			var hits []postureHit
-			for _, h := range evaluateContainerRules(&f, postureNow) {
-				hits = append(hits, h)
-			}
+			hits := evaluateContainerRules(&f, postureNow)
 			require.Len(t, hits, 1, "only %s should fire, got %v", tc.id, hitsFor(t, m))
 			assert.Equal(t, tc.id, hits[0].Rule.ID)
 			assert.Contains(t, hits[0].Hit.Detail, tc.detail)
@@ -441,11 +440,19 @@ func TestImageRules(t *testing.T) {
 }
 
 func TestParseScanCounts(t *testing.T) {
-	trivy := `{"Results":[{"Vulnerabilities":[{"Severity":"CRITICAL"},{"Severity":"HIGH"},{"Severity":"high"},{"Severity":"LOW"}]},{"Vulnerabilities":null},{"Vulnerabilities":[{"Severity":"CRITICAL"}]}]}`
-	assert.Equal(t, postureScanCounts{Critical: 2, High: 2}, parseScanCounts(trivy))
-	assert.Equal(t, postureScanCounts{}, parseScanCounts(`{"Results":[]}`))
-	assert.True(t, parseScanCounts(`{"Error":"trivy scan failed"}`).Failed)
-	assert.True(t, parseScanCounts(`not json`).Failed)
+	trivy := `{"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-1","Severity":"CRITICAL"},{"VulnerabilityID":"CVE-2","Severity":"HIGH"},{"VulnerabilityID":"CVE-3","Severity":"high"},{"Severity":"LOW"}]},{"Vulnerabilities":null},{"Vulnerabilities":[{"VulnerabilityID":"CVE-4","Severity":"CRITICAL"}]}]}`
+	assert.Equal(t, postureScanCounts{Critical: 2, High: 2}, parseScanDoc(trivy).counts(nil, "app:1"))
+	assert.Equal(t, postureScanCounts{}, parseScanDoc(`{"Results":[]}`).counts(nil, "app:1"))
+	assert.True(t, parseScanDoc(`{"Error":"trivy scan failed"}`).counts(nil, "app:1").Failed)
+	assert.True(t, parseScanDoc(`not json`).counts(nil, "app:1").Failed)
+
+	set := scanner.NewSuppressionSet([]scanner.VulnSuppression{
+		{VulnID: "CVE-1", Scope: scanner.ScopeImage, Image: "app:1", ExpiresAt: time.Now().Add(time.Hour)},
+		{VulnID: "CVE-3", Scope: scanner.ScopeImage, Image: "other:1", ExpiresAt: time.Now().Add(time.Hour)},
+		{VulnID: "CVE-4", Scope: scanner.ScopeGlobal, ExpiresAt: time.Now().Add(-time.Hour)},
+	}, time.Now())
+	assert.Equal(t, postureScanCounts{Critical: 1, High: 2}, parseScanDoc(trivy).counts(set, "app:1"),
+		"an active image suppression hides its CVE, other images' and expired ones do not")
 }
 
 func TestFixSuggestions(t *testing.T) {

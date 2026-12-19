@@ -32,7 +32,7 @@ Options:
 
 With --provider, credentials come from LIGHTHOUSE_BACKUP_AUTH1 and LIGHTHOUSE_BACKUP_AUTH2
 (access key and secret key, the GCS service-account JSON, or the Azure account name and key).
-An encrypted backup needs the master key: LIGHTHOUSE_MASTER_KEY, MASTER_KEY_FILE or master.key beside the database.`
+An encrypted backup needs the master key: LIGHTHOUSE_MASTER_KEY, MASTER_KEY_FILE or master.key beside the database`
 
 // parseInterspersed parses flags that may come before or after the positional
 // arguments ("restore latest --dry-run").

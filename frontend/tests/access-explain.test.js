@@ -7,6 +7,7 @@ import {
   decidingReason,
   allowedCounts,
   explainHeadline,
+  normalizeExplanation,
   defaultOpenCapabilities,
   patternSourceLabel,
   splitPatterns,
@@ -25,6 +26,19 @@ const capabilities = [
   { capability: 'stop', allowed: false, reasons: [{ status: 'pass' }, { status: 'fail', message: 'ALLOW_STOP is off' }, { status: 'fail', message: 'second' }] },
   { capability: 'shell', allowed: false, reasons: [] },
 ];
+
+test('normalizeExplanation turns the null lists the server sends into empty ones', () => {
+  const data = { user: { username: 'ann' }, container: { name: 'web' }, warnings: null, patterns: null, capabilities: null };
+  const normalized = normalizeExplanation(data);
+  assert.deepEqual(normalized.warnings, []);
+  assert.deepEqual(normalized.patterns, []);
+  assert.deepEqual(normalized.capabilities, []);
+  assert.equal(normalized.user.username, 'ann');
+  assert.equal(explainHeadline(normalized), 'ann can do 0 of 0 things with web');
+  const kept = normalizeExplanation({ warnings: ['x'], patterns: [{}], capabilities });
+  assert.equal(kept.warnings.length, 1);
+  assert.equal(kept.capabilities, capabilities);
+});
 
 test('reason statuses map to glyphs, labels and classes with a safe fallback', () => {
   assert.equal(reasonGlyph('pass'), '✓');

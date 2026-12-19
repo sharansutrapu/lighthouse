@@ -77,6 +77,9 @@ export function isActive(item, path) {
 //   stack-detail               under the Stack Studio editor            ({ stack })
 //   stack-run-error            in the Stack Studio run console          ({ explanation })
 //   operation-result           under an operation's result card         ({ explanation })
+//   alert-history-detail       in an alert history entry's details      ({ entry })
+//   alerts-tab                 an extra tab on the Alerts page          (rendered by AlertsManager)
+//   container-create-policy    in the container create dialog           ({ form })
 export function buildSlots(features) {
   return features
     .flatMap((f) =>

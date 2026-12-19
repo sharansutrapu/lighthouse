@@ -57,14 +57,46 @@ export function canRevokeBreakGlass(user, grant) {
 }
 
 export function quotaPercent(used, max) {
-  if (!max || max <= 0) return 0;
-  return Math.min(100, Math.round((used / max) * 100));
+  const limit = Number(max);
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  const amount = Number(used);
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+  return Math.min(100, Math.round((amount / limit) * 100));
+}
+
+// formatAmount shows whole numbers as they are and fractions with at most two
+// decimals, so a CPU sum such as 0.1 + 0.2 never reads 0.30000000000000004.
+function formatAmount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
 }
 
 export function formatQuotaUsage(used, max, unit = '') {
   const suffix = unit ? ` ${unit}` : '';
-  if (!max || max <= 0) return `${used}${suffix} (unlimited)`;
-  return `${used} / ${max}${suffix}`;
+  if (!max || max <= 0) return `${formatAmount(used)}${suffix} (unlimited)`;
+  return `${formatAmount(used)} / ${formatAmount(max)}${suffix}`;
+}
+
+// buildQuotaBody turns the quota inputs of one team into the PUT body. A cleared
+// input counts as 0 (unlimited); anything negative or not a number is refused.
+export function buildQuotaBody(edit) {
+  const read = (value, whole) => {
+    if (value === '' || value === null || value === undefined) return 0;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || (whole && !Number.isInteger(n))) return null;
+    return n;
+  };
+  const body = {
+    max_containers: read(edit?.max_containers, true),
+    max_memory_mb: read(edit?.max_memory_mb, true),
+    max_cpu_cores: read(edit?.max_cpu_cores, false),
+    max_volumes: read(edit?.max_volumes, true),
+  };
+  if (Object.values(body).some((v) => v === null)) {
+    return { error: 'Quota limits must be zero or positive numbers (whole numbers except CPU cores).' };
+  }
+  return { body };
 }
 
 export function policyDecisionSummary(sim) {
@@ -136,8 +168,8 @@ export function validateBreakGlassRequest(req) {
   if (!String(req.scope || '').trim()) return 'Scope is required (e.g. "all-policy" or rule IDs).';
   if (!String(req.reason || '').trim()) return 'A justification reason is required.';
   const mins = Number(req.duration_minutes);
-  if (!Number.isFinite(mins) || mins < 1 || mins > 480) {
-    return 'Duration must be between 1 and 480 minutes (8 hours max).';
+  if (!Number.isInteger(mins) || mins < 1 || mins > 480) {
+    return 'Duration must be a whole number of minutes between 1 and 480 (8 hours max).';
   }
   return '';
 }

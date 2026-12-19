@@ -8,22 +8,22 @@
     <div class="au-row">
       <div class="au-field">
         <label for="log-rule">Rule</label>
-        <select id="log-rule" v-model="ruleId" class="au-input" @change="load(true)">
+        <select id="log-rule" v-model="ruleId" class="au-input">
           <option value="">All rules</option>
           <option v-for="r in rules" :key="r.id" :value="String(r.id)">{{ r.name }}</option>
         </select>
       </div>
       <div class="au-field">
         <label for="log-decision">Decision</label>
-        <select id="log-decision" v-model="decision" class="au-input" @change="load(true)">
+        <select id="log-decision" v-model="decision" class="au-input">
           <option value="">Any decision</option>
           <option v-for="d in DECISIONS" :key="d" :value="d">{{ decisionInfo(d).label }}</option>
         </select>
       </div>
     </div>
 
-    <p v-if="loading && !rows.length" class="au-dim" role="status">Loading the log…</p>
-    <div v-else-if="error" class="au-callout bad" role="alert">
+    <p v-if="loading && !loaded" class="au-dim" role="status">Loading the log…</p>
+    <div v-else-if="error && !rows.length" class="au-callout bad" role="alert">
       <p>Could not load the log: {{ error }}</p>
       <button type="button" class="au-btn au-btn-sm" style="margin-top: 0.5rem" @click="load(true)">Try again</button>
     </div>
@@ -33,10 +33,11 @@
     </div>
 
     <div v-else class="au-card au-table-wrap">
+      <p v-if="error" class="au-error" role="alert">Could not refresh the log: {{ error }}</p>
       <table class="au-table">
         <caption class="au-help" style="text-align: left">Newest first</caption>
         <thead>
-          <tr><th scope="col">When</th><th scope="col">Rule</th><th scope="col">Container</th><th scope="col">Decision</th><th scope="col">What happened</th><th scope="col"><span class="sr-only">Details</span></th></tr>
+          <tr><th scope="col">When</th><th scope="col">Rule</th><th scope="col">Target</th><th scope="col">Decision</th><th scope="col">What happened</th><th scope="col"><span class="sr-only">Details</span></th></tr>
         </thead>
         <tbody>
           <template v-for="r in rows" :key="r.id">
@@ -87,35 +88,44 @@ const PAGE = 100;
 const rules = ref([]);
 const rows = ref([]);
 const loading = ref(true);
+const loaded = ref(false);
 const error = ref('');
 const more = ref(false);
 const open = ref(0);
 const ruleId = ref(props.initialRuleId ? String(props.initialRuleId) : '');
 const decision = ref('');
 let timer = null;
+let loadSeq = 0;
 
 watch(
   () => props.initialRuleId,
   (id) => {
     ruleId.value = id ? String(id) : '';
-    load(true);
   },
 );
+watch([ruleId, decision], () => {
+  open.value = 0;
+  load(true);
+});
 
 // load fetches the first page, or with fresh=false the page older than the last row.
 async function load(fresh = true) {
+  const mine = ++loadSeq;
   loading.value = true;
   const query = new URLSearchParams({ limit: String(PAGE) });
   if (ruleId.value) query.set('rule_id', ruleId.value);
   if (decision.value) query.set('decision', decision.value);
   if (!fresh && rows.value.length) query.set('before', String(rows.value[rows.value.length - 1].id));
   const res = await api(`/api/automation/log?${query}`);
+  if (mine !== loadSeq) return;
   loading.value = false;
   if (!res.ok) {
     error.value = res.error;
+    if (fresh && !loaded.value) loaded.value = true;
     return;
   }
   error.value = '';
+  loaded.value = true;
   const page = res.data ?? [];
   rows.value = fresh ? page : [...rows.value, ...page];
   more.value = page.length === PAGE;
@@ -133,7 +143,10 @@ onMounted(() => {
     if (!document.hidden && rows.value.length <= PAGE) load(true);
   }, 30000);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  loadSeq += 1;
+});
 </script>
 
 <style scoped>

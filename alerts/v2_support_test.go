@@ -133,8 +133,6 @@ func setGenericWebhook(t *testing.T, url string) {
 	}
 }
 
-func intPtr(n int) *int { return &n }
-
 // dockerBox describes a container the mock Docker daemon knows.
 type dockerBox struct {
 	name     string
@@ -172,7 +170,7 @@ func metricsDocker(t *testing.T, boxes map[string]dockerBox) *client.Client {
 		}
 		return reply(404, map[string]string{"message": "no such container"})
 	}}
-	cli, err := client.NewClientWithOpts(client.WithHTTPClient(&http.Client{Transport: transport}))
+	cli, err := client.New(client.WithHTTPClient(&http.Client{Transport: transport}))
 	if err != nil {
 		t.Fatalf("docker client: %v", err)
 	}

@@ -101,10 +101,20 @@ func oidcFail(c echo.Context, message string) error {
 	return c.Redirect(http.StatusFound, "/login?error="+url.QueryEscape(message))
 }
 
+// oidcCookieSecure reports whether the flow cookie must carry the Secure
+// attribute: the request arrived over https, or the configured public URL is
+// https (a TLS-terminating proxy that does not forward the scheme).
+func oidcCookieSecure(c echo.Context) bool {
+	if requestScheme(c.Request()) == "https" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(GetFeatureSetting(settingPublicURL, ""))), "https://")
+}
+
 func setOIDCCookie(c echo.Context, value string, maxAge int) {
 	c.SetCookie(&http.Cookie{
 		Name: oidcFlowCookie, Value: value, Path: "/auth/oidc", MaxAge: maxAge,
-		HttpOnly: true, Secure: requestScheme(c.Request()) == "https", SameSite: http.SameSiteLaxMode,
+		HttpOnly: true, Secure: oidcCookieSecure(c), SameSite: http.SameSiteLaxMode,
 	})
 }
 

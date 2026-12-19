@@ -4,16 +4,19 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"lighthouse/alerts"
 	"lighthouse/db"
 
-	"github.com/moby/moby/client"
 	"github.com/labstack/echo/v4"
+	"github.com/moby/moby/client"
 )
 
 type OnCallRotation struct {
@@ -40,14 +43,20 @@ func init() {
 	})
 }
 
-// resolveCurrentOnCall deterministically computes the active responder from a rotation.
-func resolveCurrentOnCall(rot OnCallRotation, at time.Time) string {
+// onCallMembers returns the non-empty, trimmed responders of a rotation's CSV.
+func onCallMembers(csv string) []string {
 	var members []string
-	for _, m := range strings.Split(rot.MembersCSV, ",") {
+	for _, m := range strings.Split(csv, ",") {
 		if trimmed := strings.TrimSpace(m); trimmed != "" {
 			members = append(members, trimmed)
 		}
 	}
+	return members
+}
+
+// resolveCurrentOnCall deterministically computes the active responder from a rotation.
+func resolveCurrentOnCall(rot OnCallRotation, at time.Time) string {
+	members := onCallMembers(rot.MembersCSV)
 	if len(members) == 0 {
 		return ""
 	}
@@ -66,11 +75,18 @@ func resolveCurrentOnCall(rot OnCallRotation, at time.Time) string {
 	return members[idx]
 }
 
+const onCallAckTokenDomain = "lh-oncall-ack|"
+
+func onCallAckMAC(payload []byte) []byte {
+	mac := hmac.New(sha256.New, SECRET_KEY)
+	mac.Write([]byte(onCallAckTokenDomain))
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
 func signOnCallAckToken(alertID uint, responder string, expUnix int64) string {
 	payload := fmt.Sprintf("%d|%s|%d", alertID, responder, expUnix)
-	mac := hmac.New(sha256.New, SECRET_KEY)
-	mac.Write([]byte(payload))
-	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	sig := base64.RawURLEncoding.EncodeToString(onCallAckMAC([]byte(payload)))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
 }
 
@@ -87,9 +103,7 @@ func verifyOnCallAckToken(token string, now time.Time) (alertID uint, responder 
 	if err != nil {
 		return 0, "", false
 	}
-	mac := hmac.New(sha256.New, SECRET_KEY)
-	mac.Write(rawPayload)
-	if !hmac.Equal(gotSig, mac.Sum(nil)) {
+	if !hmac.Equal(gotSig, onCallAckMAC(rawPayload)) {
 		return 0, "", false
 	}
 	fields := strings.SplitN(string(rawPayload), "|", 3)
@@ -110,10 +124,12 @@ func verifyOnCallAckToken(token string, now time.Time) (alertID uint, responder 
 func handleGETOnCallRotations() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		if _, ok := liveCaller(c); !ok {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+			return nil
 		}
-		var rots []OnCallRotation
-		_ = db.GormDB.Order("id ASC").Find(&rots).Error
+		rots := []OnCallRotation{}
+		if err := db.GormDB.Order("id ASC").Find(&rots).Error; err != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to list rotations")
+		}
 		now := time.Now().UTC()
 		out := make([]map[string]interface{}, 0, len(rots))
 		for _, r := range rots {
@@ -133,20 +149,39 @@ func handlePOSTOnCallRotation() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		var req OnCallRotation
-		if err := c.Bind(&req); err != nil || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.MembersCSV) == "" {
+		if err := c.Bind(&req); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request"})
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		req.MembersCSV = strings.TrimSpace(req.MembersCSV)
+		if req.Name == "" || req.MembersCSV == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "name and members_csv are required"})
 		}
+		if len(req.Name) > 128 || len(req.MembersCSV) > 2048 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "name or members_csv is too long"})
+		}
+		if len(onCallMembers(req.MembersCSV)) == 0 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "members_csv must name at least one responder"})
+		}
+		switch req.Cadence = strings.ToLower(strings.TrimSpace(req.Cadence)); req.Cadence {
+		case "":
+			req.Cadence = "weekly"
+		case "daily", "weekly":
+		default:
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "cadence must be daily or weekly"})
+		}
 		req.ID = 0
+		req.CreatedAt = time.Time{}
 		if req.AnchorTime.IsZero() {
 			req.AnchorTime = time.Now().UTC()
 		}
 		if err := db.GormDB.Create(&req).Error; err != nil {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "Rotation already exists"})
 		}
-		logAuditCtx(c, admin.ID, admin.Username, "ONCALL_ROTATION_SAVE", req.Name, "success", "Created on-call rotation "+req.Name)
+		logAuditCtx(c, admin.ID, admin.Username, "ONCALL_ROTATION_SAVE", req.Name, "Success", "Created on-call rotation "+req.Name)
 		return c.JSON(http.StatusCreated, req)
 	}
 }
@@ -155,14 +190,20 @@ func handleDELETEOnCallRotation() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		id, ok := parseUintParam(c.Param("id"))
 		if !ok {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid id"})
 		}
-		_ = db.GormDB.Delete(&OnCallRotation{}, id).Error
-		logAuditCtx(c, admin.ID, admin.Username, "ONCALL_ROTATION_DELETE", fmt.Sprintf("%d", id), "success", "Deleted on-call rotation")
+		res := db.GormDB.Delete(&OnCallRotation{}, id)
+		if res.Error != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to delete rotation")
+		}
+		if res.RowsAffected == 0 {
+			return jsonError(c, http.StatusNotFound, "Rotation not found")
+		}
+		logAuditCtx(c, admin.ID, admin.Username, "ONCALL_ROTATION_DELETE", fmt.Sprintf("%d", id), "Success", "Deleted on-call rotation")
 		return c.JSON(http.StatusOK, map[string]uint{"deleted": id})
 	}
 }
@@ -171,7 +212,7 @@ func handlePOSTOnCallAckLink() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		admin, ok := liveAdmin(c)
 		if !ok {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin access required"})
+			return nil
 		}
 		var req struct {
 			AlertID   uint   `json:"alert_id"`
@@ -180,8 +221,19 @@ func handlePOSTOnCallAckLink() echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil || req.AlertID == 0 {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "alert_id is required"})
 		}
-		if strings.TrimSpace(req.Responder) == "" {
+		req.Responder = strings.TrimSpace(req.Responder)
+		if req.Responder == "" {
 			req.Responder = admin.Username
+		}
+		if len(req.Responder) > 128 || strings.ContainsAny(req.Responder, "|\r\n") {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "responder must be at most 128 characters and contain no '|' or line breaks"})
+		}
+		var known int64
+		if err := db.GormDB.Model(&db.AlertHistory{}).Where("id = ?", req.AlertID).Count(&known).Error; err != nil {
+			return jsonError(c, http.StatusInternalServerError, "Failed to look up the alert")
+		}
+		if known == 0 {
+			return jsonError(c, http.StatusNotFound, "Alert not found")
 		}
 		tok := signOnCallAckToken(req.AlertID, req.Responder, time.Now().UTC().Add(24*time.Hour).Unix())
 		return c.JSON(http.StatusOK, map[string]string{
@@ -191,16 +243,30 @@ func handlePOSTOnCallAckLink() echo.HandlerFunc {
 	}
 }
 
+// handleGETPublicOnCallAck acknowledges the incident behind an alert when the
+// signed link is opened. The token is the only credential, so it is signed,
+// expires, and every use is audited.
 func handleGETPublicOnCallAck() echo.HandlerFunc {
 	return func(c echo.Context) error {
 		alertID, responder, ok := verifyOnCallAckToken(c.Param("token"), time.Now().UTC())
 		if !ok {
 			return c.HTML(http.StatusBadRequest, "<h3>Invalid or expired acknowledgement link.</h3>")
 		}
-		if db.GormDB != nil {
-			_ = db.GormDB.Model(&db.AlertHistory{}).Where("id = ?", alertID).Update("status", "acknowledged").Error
-			logAuditCtx(c, 0, responder, "ONCALL_ACK", fmt.Sprintf("%d", alertID), "success", "Acknowledged alert via signed on-call link")
+		var hist db.AlertHistory
+		if err := db.GormDB.First(&hist, alertID).Error; err != nil {
+			return c.HTML(http.StatusNotFound, "<h3>This alert no longer exists.</h3>")
 		}
-		return c.HTML(http.StatusOK, fmt.Sprintf("<h3>Alert #%d acknowledged by %s.</h3>", alertID, responder))
+		if hist.IncidentID == nil {
+			return c.HTML(http.StatusOK, fmt.Sprintf("<h3>Alert #%d has no open incident to acknowledge.</h3>", alertID))
+		}
+		by := responder + " (on-call link)"
+		switch _, err := alerts.AckIncident(*hist.IncidentID, by, time.Now()); {
+		case errors.Is(err, alerts.ErrIncidentClosed):
+			return c.HTML(http.StatusOK, fmt.Sprintf("<h3>The incident for alert #%d is already resolved.</h3>", alertID))
+		case err != nil:
+			return c.HTML(http.StatusInternalServerError, "<h3>Could not acknowledge the alert. Please try again.</h3>")
+		}
+		logAuditCtx(c, 0, responder, "ONCALL_ACK", fmt.Sprintf("%d", alertID), "Success", "Acknowledged incident via signed on-call link")
+		return c.HTML(http.StatusOK, fmt.Sprintf("<h3>Alert #%d acknowledged by %s.</h3>", alertID, html.EscapeString(responder)))
 	}
 }

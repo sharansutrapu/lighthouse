@@ -95,21 +95,6 @@ type AttentionInput struct {
 
 var errAttentionKey = errors.New("attention item needs a key and a title")
 
-func severityRank(s string) int {
-	switch s {
-	case AttentionCritical:
-		return 5
-	case AttentionHigh:
-		return 4
-	case AttentionMedium:
-		return 3
-	case AttentionLow:
-		return 2
-	default:
-		return 1
-	}
-}
-
 // RaiseAttention creates the item, or refreshes it if it already exists:
 //   - an open item gets its LastSeen, severity, text, evidence and actions
 //     updated and its occurrence count bumped;
@@ -121,9 +106,23 @@ func RaiseAttention(in AttentionInput) (*AttentionItem, error) {
 	if in.Key == "" || strings.TrimSpace(in.Title) == "" {
 		return nil, errAttentionKey
 	}
-	if in.Severity == "" {
+	switch in.Severity {
+	case AttentionCritical, AttentionHigh, AttentionMedium, AttentionLow, AttentionInfo:
+	default:
 		in.Severity = AttentionMedium
 	}
+	item, err := raiseAttentionOnce(in)
+	if err != nil {
+		// Two detectors raising the same key at once can both try to create it;
+		// the loser succeeds as an update on the second attempt.
+		if retried, retryErr := raiseAttentionOnce(in); retryErr == nil {
+			return retried, nil
+		}
+	}
+	return item, err
+}
+
+func raiseAttentionOnce(in AttentionInput) (*AttentionItem, error) {
 	evidence, _ := json.Marshal(in.Evidence)
 	actions, _ := json.Marshal(in.Actions)
 	if len(in.Actions) == 0 {

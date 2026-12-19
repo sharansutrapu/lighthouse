@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,17 +19,17 @@ import (
 )
 
 const (
-	logsMaxSearchQueryLen   = 512
-	logsDefaultSearchLimit  = 50
-	logsMaxSearchResults    = 200
-	logsMaxSearchContext    = 10
-	logsMaxSearchScanBytes  = 32 << 20 // 32 MiB per container
-	logsMaxSearchScanLines  = 200000
-	logsSearchTimeout       = 15 * time.Second
-	logsCrossTimeout        = 20 * time.Second
-	logsMaxCrossContainers  = 25
-	logsCrossConcurrency    = 4
-	logsCrossPerContainer   = 50
+	logsMaxSearchQueryLen  = 512
+	logsDefaultSearchLimit = 50
+	logsMaxSearchResults   = 200
+	logsMaxSearchContext   = 10
+	logsMaxSearchScanBytes = 32 << 20 // 32 MiB per container
+	logsMaxSearchScanLines = 200000
+	logsSearchTimeout      = 15 * time.Second
+	logsCrossTimeout       = 20 * time.Second
+	logsMaxCrossContainers = 25
+	logsCrossConcurrency   = 4
+	logsCrossPerContainer  = 50
 )
 
 type logsSearchMatch struct {
@@ -136,6 +137,27 @@ func logsBoolParam(raw string) bool {
 	default:
 		return false
 	}
+}
+
+// logsFilterLinesByTime drops timestamped lines outside [since, until]; lines
+// without a parsable timestamp are kept so stack-trace context survives.
+func logsFilterLinesByTime(lines []string, since, until logsCursor) []string {
+	if !since.set && !until.set {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if ts, ok := logsParseTimestamp(l); ok {
+			if since.set && ts.Before(since.ts) {
+				continue
+			}
+			if until.set && ts.After(until.ts) {
+				continue
+			}
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 func logsSearchLinesSlice(lines []string, p logsSearchParams, matchFn func(string) bool) ([]logsSearchMatch, bool) {
@@ -584,7 +606,7 @@ func handlePOSTLogsCrossSearch(cli *client.Client) echo.HandlerFunc {
 						mu.Unlock()
 						return
 					}
-					matches, cut := logsSearchLinesSlice(page.Lines, params, matchFn)
+					matches, cut := logsSearchLinesSlice(logsFilterLinesByTime(page.Lines, since, until), params, matchFn)
 					if len(matches) > 0 {
 						mu.Lock()
 						results = append(results, logsCrossContainerResult{
@@ -637,6 +659,19 @@ func handlePOSTLogsCrossSearch(cli *client.Client) echo.HandlerFunc {
 			}()
 		}
 		wg.Wait()
+
+		sort.Slice(results, func(i, j int) bool {
+			if results[i].NodeID != results[j].NodeID {
+				return results[i].NodeID < results[j].NodeID
+			}
+			return results[i].ContainerName < results[j].ContainerName
+		})
+		sort.Slice(unsearched, func(i, j int) bool {
+			if unsearched[i].NodeID != unsearched[j].NodeID {
+				return unsearched[i].NodeID < unsearched[j].NodeID
+			}
+			return unsearched[i].ContainerName < unsearched[j].ContainerName
+		})
 
 		return c.JSON(http.StatusOK, logsCrossSearchResponse{
 			Query:      req.Query,

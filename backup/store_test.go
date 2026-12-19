@@ -119,6 +119,23 @@ func TestLocalProvider_RejectsKeysThatEscapeTheDirectory(t *testing.T) {
 	assert.Equal(t, "do not touch", string(data))
 }
 
+func TestLocalProvider_DownloadRefusesSymlinks(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "backups")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	secret := filepath.Join(root, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0o600))
+	if err := os.Symlink(secret, filepath.Join(dir, "lighthouse_backup_link.tar.gz")); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	p, err := NewLocalProvider(dir)
+	require.NoError(t, err)
+	dst := filepath.Join(t.TempDir(), "out")
+	assert.Error(t, p.Download(context.Background(), "", "lighthouse_backup_link.tar.gz", dst))
+	_, statErr := os.Stat(dst)
+	assert.True(t, os.IsNotExist(statErr))
+}
+
 func TestLocalProvider_ListOfAMissingDirectoryIsEmptyAndNeedsADirectory(t *testing.T) {
 	p, err := NewLocalProvider(filepath.Join(t.TempDir(), "never-created"))
 	require.NoError(t, err)

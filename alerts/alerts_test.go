@@ -29,14 +29,6 @@ import (
 	"gorm.io/gorm"
 )
 
-type mockTransport struct {
-	fn func(req *http.Request) (*http.Response, error)
-}
-
-func (m *mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return m.fn(req)
-}
-
 func setupTestManager(t *testing.T) *AlertManager {
 	// Initialize a fresh in-memory SQLite for DB dependencies
 	var err error
@@ -523,7 +515,7 @@ func TestSyncLogTailersFull(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	am := &AlertManager{
 		cli: cli,
@@ -552,7 +544,7 @@ func TestTailContainerLogsEOF(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 	am := &AlertManager{
 		cli:         cli,
 		tailsMu:     sync.Mutex{},
@@ -664,7 +656,7 @@ func TestRunEventLoopErrors(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1042,7 +1034,7 @@ func TestAlertManager_StartStop(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 	am := newTestAlertManager(t, cli)
 	am.Start()
 	time.Sleep(50 * time.Millisecond)
@@ -1059,7 +1051,7 @@ func TestAlertManager_LoopsCancel(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	am := &AlertManager{
@@ -1083,7 +1075,7 @@ func TestAlertManager_RunEventLoop_ChannelClose(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1095,7 +1087,7 @@ func TestAlertManager_RunEventLoop_ChannelClose(t *testing.T) {
 }
 
 func TestAlertManager_TriggerAlerts(t *testing.T) {
-	cli, _ := client.NewClientWithOpts()
+	cli, _ := client.New()
 	am := newTestAlertManager(t, cli)
 	am.rules = map[int64]*AlertRule{
 		1: {
@@ -1140,7 +1132,7 @@ func TestAlertManager_TailContainerLogs(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	am := &AlertManager{
@@ -1179,7 +1171,7 @@ func TestAlertManager_EvaluateMetrics(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1329,7 +1321,7 @@ func TestTailContainerLogs_Full(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	am := &AlertManager{
 		cli:             cli,
@@ -1365,7 +1357,7 @@ func TestTailContainerLogs_Full(t *testing.T) {
 			},
 		},
 	}
-	cli2, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient2))
+	cli2, _ := client.New(client.WithHTTPClient(mockHTTPClient2))
 	am.cli = cli2
 	am.activeTails["test"] = func() {}
 	am.tailContainerLogs(ctx, "test", "test")
@@ -1385,7 +1377,7 @@ func TestTailContainerLogs_Full(t *testing.T) {
 			},
 		},
 	}
-	cli3, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient3))
+	cli3, _ := client.New(client.WithHTTPClient(mockHTTPClient3))
 	am.cli = cli3
 	am.activeTails["test"] = func() {}
 	am.tailContainerLogs(ctx, "test", "test")
@@ -1455,7 +1447,7 @@ func TestEvaluateMetrics_FullMock(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	am := newTestAlertManager(t, cli)
 	am.rules = map[int64]*AlertRule{
@@ -1567,11 +1559,6 @@ func TestPostJSON_Internal(t *testing.T) {
 	}
 }
 
-type dummyAddr struct{}
-
-func (dummyAddr) Network() string { return "tcp" }
-func (dummyAddr) String() string  { return "127.0.0.1" }
-
 func TestSyncLogTailers_Errors(t *testing.T) {
 	// ContainerList error
 	mockHTTPClient := &http.Client{
@@ -1581,7 +1568,7 @@ func TestSyncLogTailers_Errors(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 	am := newTestAlertManager(t, cli)
 	am.rules = map[int64]*AlertRule{
 		1: {
@@ -1626,11 +1613,6 @@ type dockerMockTransport struct {
 
 func (t *dockerMockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.roundTripFunc(req)
-}
-
-func setupTestDB(t *testing.T) {
-	// dummy so we don't need to rewrite all files right now
-	setupTestManager(t)
 }
 
 // TestTriggerAlertGroupingWindowFires covers the deferred branch of triggerAlert
@@ -1748,7 +1730,7 @@ func TestRunEventLoopProcessesMessage(t *testing.T) {
 			},
 		},
 	}
-	cli, _ := client.NewClientWithOpts(client.WithHTTPClient(mockHTTPClient))
+	cli, _ := client.New(client.WithHTTPClient(mockHTTPClient))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

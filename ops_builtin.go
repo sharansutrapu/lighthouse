@@ -201,6 +201,9 @@ func findStackParam(v string) (db.Stack, error) {
 }
 
 func registerStackOperation(verb, title string, risk OpRisk, composeArgs []string, resultStatus string, allowed func(*UserClaims) bool, envGate func() bool) {
+	// The REST deploy endpoint refuses everyone, admins included, when
+	// ALLOW_START is off; the other stack endpoints let admins through.
+	gateApplies := func(c *UserClaims) bool { return !c.IsAdmin || verb == "deploy" }
 	RegisterOperation(Operation{
 		ID:          "stack." + verb,
 		Title:       title,
@@ -208,16 +211,21 @@ func registerStackOperation(verb, title string, risk OpRisk, composeArgs []strin
 		Category:    "stack",
 		Risk:        risk,
 		Params:      []OpParam{{Name: "stack", Label: "Stack", Type: "stack", Required: true, Help: "Stack name or ID"}},
-		Allowed:     func(c *UserClaims) bool { return allowed(c) && (c.IsAdmin || envGate()) },
+		Allowed:     func(c *UserClaims) bool { return allowed(c) && (!gateApplies(c) || envGate()) },
 		Authorize: func(oc OpContext) *accessError {
 			if !allowed(oc.Claims) {
 				return &accessError{Status: http.StatusForbidden, Message: "Permission denied", Audit: true}
 			}
-			if !oc.Claims.IsAdmin && !envGate() {
+			if gateApplies(oc.Claims) && !envGate() {
 				return &accessError{Status: http.StatusForbidden, Message: "This action is disabled on this server.", Audit: true}
 			}
-			if _, err := findStackParam(oc.Params["stack"]); err != nil {
+			stack, err := findStackParam(oc.Params["stack"])
+			if err != nil {
 				return &accessError{Status: http.StatusNotFound, Message: "Stack not found"}
+			}
+			// Like the REST stop and restart endpoints, a non-admin is limited to stacks matching their visibility patterns.
+			if (verb == "stop" || verb == "restart") && !oc.Claims.IsAdmin && !matchesAuthorizedContainer(oc.Claims.ID, stack.Name) {
+				return &accessError{Status: http.StatusForbidden, Message: "Access denied to this stack", Audit: true}
 			}
 			return nil
 		},
@@ -244,7 +252,7 @@ func registerStackOperation(verb, title string, risk OpRisk, composeArgs []strin
 			if err != nil {
 				return OpResult{}, err
 			}
-			out, runErr := runComposeCommand(stack.Name, stack.ComposeContent, stack.EnvContent, composeArgs...)
+			out, runErr := composeRunner(stack.Name, stack.ComposeContent, stack.EnvContent, composeArgs...)
 			if runErr != nil {
 				if verb == "deploy" {
 					db.GormDB.Model(&stack).Update("status", "failed")

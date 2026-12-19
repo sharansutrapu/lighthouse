@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body">
-    <div class="acc-modal-backdrop" @mousedown.self="emit('close')">
+    <div class="acc-modal-backdrop" @mousedown.self="requestClose">
       <div
         ref="dialog"
         class="acc-modal"
@@ -20,11 +20,19 @@
 <script setup>
 // A small accessible dialog: Escape closes it, Tab stays inside it, focus moves
 // in when it opens and back to the control that opened it when it closes.
-import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import { ref, onMounted, onUpdated, onBeforeUnmount, nextTick } from 'vue';
 import './access.css';
 
-defineProps({ title: { type: String, required: true } });
+const props = defineProps({
+  title: { type: String, required: true },
+  // While a request is running, Escape and a click outside must not close the dialog.
+  busy: { type: Boolean, default: false },
+});
 const emit = defineEmits(['close']);
+
+const requestClose = () => {
+  if (!props.busy) emit('close');
+};
 
 const dialog = ref(null);
 const titleId = `acc-modal-title-${Math.random().toString(36).slice(2, 9)}`;
@@ -36,7 +44,7 @@ const focusables = () => [...(dialog.value?.querySelectorAll(FOCUSABLE) ?? [])];
 const onKeydown = (event) => {
   if (event.key === 'Escape') {
     event.stopPropagation();
-    emit('close');
+    requestClose();
     return;
   }
   if (event.key !== 'Tab') return;
@@ -60,6 +68,13 @@ onMounted(async () => {
   opener = document.activeElement;
   await nextTick();
   (focusables()[0] ?? dialog.value)?.focus();
+});
+
+// A button that turns disabled while it is saving drops the focus to the page
+// behind; pull it back so Escape and Tab keep working inside the dialog.
+onUpdated(() => {
+  const active = document.activeElement;
+  if (!active || active === document.body || active.disabled) dialog.value?.focus();
 });
 
 onBeforeUnmount(() => {

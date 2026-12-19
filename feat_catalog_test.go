@@ -35,9 +35,39 @@ func TestCatalogTemplateRenderer_SecurityAndSecrets(t *testing.T) {
 	}
 }
 
+func TestCatalogImport_RejectsYAMLInjectionAndTypedParams(t *testing.T) {
+	setupTestDB()
+	e := echo.New()
+	admin := db.User{Username: "impadmin", IsAdmin: true, IsActive: true}
+	_ = db.GormDB.Create(&admin).Error
+	payload := `{"templates":[{"title":"Evil App","image":"nginx\n    privileged: true"},{"title":"Good App","image":"ghcr.io/acme/app:1.2"}]}`
+	body, _ := json.Marshal(map[string]string{"payload": payload})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/catalog/import", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	mockUserContext(c, admin.ID, true)
+	if err := handlePOSTAdminCatalogImport()(c); err != nil {
+		t.Fatalf("import err: %v", err)
+	}
+	var out map[string]int
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out["imported"] != 1 {
+		t.Fatalf("only the plain image reference may be imported, got %v", out)
+	}
+
+	tpl := "services:\n  app:\n    image: nginx\n    ports:\n      - \"{{port 80}}:80\"\n"
+	params := []TemplateParam{{Name: "port", Type: "port", Default: "80"}}
+	if _, _, err := renderCatalogTemplate(tpl, params, map[string]string{"port": "80:80\" #"}); err == nil {
+		t.Fatalf("a non-numeric port must be rejected")
+	}
+	if _, _, err := renderCatalogTemplate(tpl, params, map[string]string{"port": "70000"}); err == nil {
+		t.Fatalf("an out-of-range port must be rejected")
+	}
+}
+
 func TestCatalogAPI_PlanDeployCloneMovePlan(t *testing.T) {
 	setupTestDB()
-	t.Setenv("STACKS_DIR", t.TempDir())
 	ensureCatalogSeeded()
 
 	var count int64

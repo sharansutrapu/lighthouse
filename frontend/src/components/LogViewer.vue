@@ -6,6 +6,7 @@
       'animate-fade-in',
       { fullscreen: isFullScreen },
     ]"
+    @keydown.esc="isFullScreen = false"
   >
     <div :class="['viewer-header', { 'compact-header': compactHeader }]">
       <div class="header-left">
@@ -56,27 +57,34 @@
             type="text"
             v-model="logSearchQuery"
             placeholder="Search..."
+            aria-label="Search logs"
             class="search-input"
           />
-          <button type="button" class="search-flag-btn" :class="{ active: searchRegex }" @click="searchRegex = !searchRegex" title="Regex">.*</button>
-          <button type="button" class="search-flag-btn" :class="{ active: searchCase }" @click="searchCase = !searchCase" title="Match Case">Aa</button>
-          <button type="button" class="search-flag-btn" :class="{ active: searchWord }" @click="searchWord = !searchWord" title="Whole Word">\b</button>
+          <button type="button" class="search-flag-btn" :class="{ active: searchRegex }" @click="searchRegex = !searchRegex" title="Regex" aria-label="Regular expression" :aria-pressed="searchRegex ? 'true' : 'false'">.*</button>
+          <button type="button" class="search-flag-btn" :class="{ active: searchCase }" @click="searchCase = !searchCase" title="Match Case" aria-label="Match case" :aria-pressed="searchCase ? 'true' : 'false'">Aa</button>
+          <button type="button" class="search-flag-btn" :class="{ active: searchWord }" @click="searchWord = !searchWord" title="Whole Word" aria-label="Whole word" :aria-pressed="searchWord ? 'true' : 'false'">\b</button>
           <span v-if="logSearchQuery" class="search-count">{{ matchIndices.length ? `${activeMatchPos + 1}/${matchIndices.length}` : '0' }}</span>
-          <button v-if="matchIndices.length" type="button" class="search-flag-btn" @click="jumpMatch(-1)" title="Previous match">↑</button>
-          <button v-if="matchIndices.length" type="button" class="search-flag-btn" @click="jumpMatch(1)" title="Next match">↓</button>
+          <button v-if="matchIndices.length" type="button" class="search-flag-btn" @click="jumpMatch(-1)" title="Previous match" aria-label="Previous match">↑</button>
+          <button v-if="matchIndices.length" type="button" class="search-flag-btn" @click="jumpMatch(1)" title="Next match" aria-label="Next match">↓</button>
         </div>
 
         <div class="action-buttons">
           <button
+            type="button"
             @click="togglePause"
             class="icon-btn"
+            :aria-label="isPaused ? 'Resume stream' : 'Pause stream'"
+            :aria-pressed="isPaused ? 'true' : 'false'"
             :class="{ 'is-active': isPaused }"
             :data-tooltip="isPaused ? `Resume (${pausedBuffer.length} buffered)` : 'Pause Stream'"
           >
             {{ isPaused ? '▶' : '⏸' }}
           </button>
           <button
+            type="button"
             @click="showTimestamps = !showTimestamps"
+            aria-label="Toggle timestamps"
+            :aria-pressed="showTimestamps ? 'true' : 'false'"
             class="icon-btn"
             :class="{ 'is-active': showTimestamps }"
             data-tooltip="Toggle Timestamps"
@@ -84,7 +92,10 @@
             🕒
           </button>
           <button
+            type="button"
             @click="wrapLines = !wrapLines"
+            aria-label="Toggle line wrap"
+            :aria-pressed="wrapLines ? 'true' : 'false'"
             class="icon-btn"
             :class="{ 'is-active': wrapLines }"
             data-tooltip="Toggle Line Wrap"
@@ -92,7 +103,9 @@
             ↩
           </button>
           <button
+            type="button"
             @click="isFullScreen = !isFullScreen"
+            :aria-label="isFullScreen ? 'Exit full screen' : 'Full screen'"
             class="icon-btn"
             :data-tooltip="isFullScreen ? 'Exit Full Screen' : 'Full Screen'"
           >
@@ -120,8 +133,10 @@
             </svg>
           </button>
           <button
+            type="button"
             @click="showDownloadModal = true"
             class="icon-btn"
+            aria-label="Download logs"
             data-tooltip="Download Logs"
           >
             <svg
@@ -137,7 +152,7 @@
               <line x1="12" y1="15" x2="12" y2="3"></line>
             </svg>
           </button>
-          <button @click="clearLogs" class="icon-btn" data-tooltip="Clear View">
+          <button type="button" @click="clearLogs" class="icon-btn" aria-label="Clear view" data-tooltip="Clear View">
             <svg
               viewBox="0 0 24 24"
               width="14"
@@ -154,7 +169,9 @@
           </button>
           <button
             v-if="showClose"
+            type="button"
             @click="$emit('close')"
+            aria-label="Close viewer"
             class="icon-btn stop"
             data-tooltip="Close Viewer"
           >
@@ -178,20 +195,22 @@
       <!-- Download Modal -->
       <Teleport to="body">
         <Transition name="fade">
-          <div v-if="showDownloadModal" class="modal-overlay">
-            <div class="modal-content shadow-2xl">
-              <h3>Download Logs</h3>
+          <div v-if="showDownloadModal" class="modal-overlay" role="presentation" @click.self="closeDownloadModal" @keydown="downloadModalA11y.onKeydown">
+            <div ref="downloadDialogRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="log-download-title" tabindex="-1">
+              <h3 id="log-download-title">Download Logs</h3>
               <p class="text-mute">
                 Export buffer for <strong>{{ container.name }}</strong>
               </p>
               <div class="format-grid mt-6">
                 <button
+                  type="button"
                   @click="downloadLogs('txt')"
                   class="modal-btn secondary"
                 >
                   TXT
                 </button>
                 <button
+                  type="button"
                   @click="downloadLogs('json')"
                   class="modal-btn secondary"
                 >
@@ -199,14 +218,17 @@
                 </button>
                 <button
                   v-if="container.capabilities?.logs !== false && !container.is_remote"
+                  type="button"
+                  :disabled="downloadingFull"
                   @click="downloadFullLogs"
                   class="modal-btn confirm full-width mt-2"
                 >
-                  Full History (.log)
+                  {{ downloadingFull ? "Preparing download..." : "Full History (.log)" }}
                 </button>
               </div>
               <button
-                @click="showDownloadModal = false"
+                type="button"
+                @click="closeDownloadModal"
                 class="modal-btn cancel mt-4"
               >
                 Close
@@ -224,6 +246,7 @@
             type="button"
             class="level-chip"
             :class="[lvl ? `chip-${lvl}` : 'chip-all', { active: levelFilter === lvl }]"
+            :aria-pressed="levelFilter === lvl ? 'true' : 'false'"
             @click="levelFilter = lvl"
           >
             {{ lvl ? lvl.toUpperCase() : 'ALL' }}
@@ -244,6 +267,7 @@
         <div v-if="hasMoreHistory" class="history-trigger-container">
           <button
             v-if="!isLoadingHistory"
+            type="button"
             @click="fetchHistoricalLogs"
             class="history-btn-manual"
           >
@@ -271,10 +295,10 @@
         <div
           v-for="(log, i) in displayLogs"
           :key="logLineKey(log, i)"
-          :id="`L${i + 1}`"
+          :id="`${viewerUid}-L${i + 1}`"
           :class="['log-line', { 'active-match': i === currentMatchDisplayIndex }]"
         >
-          <a :href="`#L${i + 1}`" class="line-num">{{ i + 1 }}</a>
+          <span class="line-num">{{ i + 1 }}</span>
           <span v-if="showTimestamps && splitDockerTimestamp(log).timestamp" class="line-ts">{{ splitDockerTimestamp(log).timestamp }}</span>
           <span class="line-text" @click="toggleJsonLine(i, log)">
             <span v-html="formatLog(log)"></span>
@@ -288,6 +312,7 @@
 
       <button
         v-if="!autoScroll"
+        type="button"
         @click="scrollToBottom"
         class="resume-scroll-btn glass"
       >
@@ -316,9 +341,9 @@
 // (side-by-side streams) and ContainerDetail.vue.
 import { ref, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
 import { showToast } from "../utils/sharedState";
-import { secureStorage } from "../utils/storage";
 import { createAuthenticatedWebSocket, splitLogChunk, reconnectDelay } from "../utils/wsAuth";
-import { apiFetch } from "../utils/apiFetch";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
+import { useModalA11y } from "./ui/useModalA11y.js";
 import {
   compileLogSearch,
   detectLogLevel,
@@ -352,7 +377,11 @@ const logContainer = ref(null);
 const scrollSentinel = ref(null);
 const autoScroll = ref(true);
 const showDownloadModal = ref(false);
+const downloadDialogRef = ref(null);
+const downloadingFull = ref(false);
 const isFullScreen = ref(false);
+// Several viewers can share a page (Logs.vue), so line ids must be unique per instance.
+const viewerUid = `lv${Math.random().toString(36).slice(2, 8)}`;
 const stats = ref({ cpu: "0.00", memory: "0B / 0B", memPercent: 0 });
 const isLoadingHistory = ref(false);
 const hasMoreHistory = ref(true);
@@ -376,14 +405,6 @@ let logRemainder = '';
 let replayLines = new Set();
 let historyFetchId = 0;
 let viewerMounted = false;
-
-const escapeHtml = (str) =>
-  str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 
 const compiledSearch = computed(() =>
   compileLogSearch(logSearchQuery.value, {
@@ -442,7 +463,7 @@ const jumpMatch = (dir) => {
   activeMatchPos.value = stepMatchIndex(activeMatchPos.value, matchIndices.value.length, dir);
   const idx = currentMatchDisplayIndex.value;
   if (idx >= 0 && logContainer.value) {
-    const el = logContainer.value.querySelector(`#L${idx + 1}`);
+    const el = logContainer.value.querySelector(`#${viewerUid}-L${idx + 1}`);
     el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
 };
@@ -490,42 +511,29 @@ const fetchHistoricalLogs = async () => {
   const tsMatch = earliestLog.match(
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/,
   );
-  if (!tsMatch) {
-    console.warn(
-      "No timestamp found in earliest log:",
-      earliestLog.substring(0, 50),
-    );
-    return;
-  }
+  if (!tsMatch) return;
 
   const until = tsMatch[0];
 
   if (until === lastFetchedUntil) return;
 
   const fetchId = ++historyFetchId;
-  console.log("[LogViewer] Fetching history until:", until);
   isLoadingHistory.value = true;
 
   try {
-    const token = secureStorage.getItem("token");
     const res = await apiFetch(
-      `/api/containers/${props.container.id}/logs?tail=100&until=${encodeURIComponent(until)}`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      },
+      `/api/containers/${encodeURIComponent(props.container.id)}/logs?tail=100&until=${encodeURIComponent(until)}`,
     );
-    if (res.ok) {
+    if (!res.ok) {
+      if (fetchId === historyFetchId) showToast("Logs", await getAPIError(res, "Could not load older log lines."), "error");
+    } else {
       lastFetchedUntil = until;
       if (fetchId !== historyFetchId) return;
 
       const newLogs = await res.json();
       const logsCount = Array.isArray(newLogs) ? newLogs.length : 0;
-      console.log(`[LogViewer] Received ${logsCount} lines from backend`);
 
       if (!Array.isArray(newLogs) || logsCount === 0) {
-        console.log(
-          "[LogViewer] No valid historical logs found, assuming start reached",
-        );
         hasMoreHistory.value = false;
         return;
       }
@@ -536,14 +544,8 @@ const fetchHistoricalLogs = async () => {
         (nl) => nl && !existingLogs.has(nl.trim()),
       );
 
-      console.log(
-        `[LogViewer] ${filtered.length} new lines after filtering duplicates`,
-      );
 
       if (filtered.length === 0) {
-        console.log(
-          "[LogViewer] No unique historical logs found, assuming start reached",
-        );
         hasMoreHistory.value = false;
       } else {
         const container = logContainer.value;
@@ -552,9 +554,6 @@ const fetchHistoricalLogs = async () => {
         logs.value = [...filtered, ...logs.value];
 
         if (newLogs.length < 100) {
-          console.log(
-            "[LogViewer] Received < 100 lines, end of history reached",
-          );
           hasMoreHistory.value = false;
         }
 
@@ -565,8 +564,8 @@ const fetchHistoricalLogs = async () => {
         });
       }
     }
-  } catch (err) {
-    console.error("Failed to fetch historical logs:", err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    if (fetchId === historyFetchId) showToast("Logs", "Could not reach the server to load older log lines.", "error");
   } finally {
     if (fetchId === historyFetchId) {
       isLoadingHistory.value = false;
@@ -597,7 +596,6 @@ const setupObserver = () => {
           hasMoreHistory.value &&
           logs.value.length > 0
         ) {
-          console.log("[LogViewer] Sentinel triggered history fetch");
           fetchHistoricalLogs();
         }
       }
@@ -641,7 +639,7 @@ const formatBytes = (bytes) => {
 // downloadLogs saves the currently-buffered (already-fetched) log lines to a
 // local .txt or .json file.
 const downloadLogs = (format) => {
-  const rawLogs = logs.value.map((l) => l.replace(/\033\[[0-9;]*m/g, ""));
+  const rawLogs = logs.value.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
   let content =
     format === "json" ? JSON.stringify(rawLogs, null, 2) : rawLogs.join("\n");
   const blob = new Blob([content], {
@@ -651,38 +649,47 @@ const downloadLogs = (format) => {
   const a = document.createElement("a");
   a.href = url;
   a.download = `${props.container.name}_logs.${format}`;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
   showDownloadModal.value = false;
 };
+
+const closeDownloadModal = () => {
+  showDownloadModal.value = false;
+};
+const downloadModalA11y = useModalA11y(showDownloadModal, downloadDialogRef, { onClose: closeDownloadModal });
 
 // downloadFullLogs streams the container's entire log history from the
 // backend as a downloaded file, instead of only what's currently buffered client-side.
 const downloadFullLogs = async () => {
-  if (props.container.is_remote) return;
+  if (props.container.is_remote || downloadingFull.value) return;
+  downloadingFull.value = true;
   try {
-    const token = secureStorage.getItem("token");
     const res = await apiFetch(
-      `/api/containers/${props.container.id}/logs/download`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      },
+      `/api/containers/${encodeURIComponent(props.container.id)}/logs/download`,
     );
-    if (res.ok) {
-      const blob = await res.blob();
-      const a = document.createElement("a");
-      const url = URL.createObjectURL(blob);
-      a.href = url;
-      a.download = `${props.container.name}_full.log`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showDownloadModal.value = false;
+    if (!res.ok) {
+      showToast("Download failed", await getAPIError(res, `HTTP ${res.status}`), "error");
+      return;
     }
-  } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = `${props.container.name}_full.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showDownloadModal.value = false;
+  } catch {
+    showToast("Download failed", "Could not reach the server.", "error");
+  } finally {
+    downloadingFull.value = false;
   }
 };
-
 // fetchStats opens Docker's raw streaming stats endpoint and manually
 // computes CPU%/memory usage from the cgroups counters (mirroring `docker
 // stats`'s own formula), since the API returns raw deltas rather than
@@ -697,13 +704,9 @@ const fetchStats = async () => {
   let reader;
   let retry = true;
   try {
-    const token = secureStorage.getItem("token");
     const response = await apiFetch(
-      `/api/containers/${props.container.id}/stats`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-      },
+      `/api/containers/${encodeURIComponent(props.container.id)}/stats`,
+      { signal: controller.signal },
     );
     if (!response.ok || !response.body) {
       retry = response.status !== 401 && response.status !== 403;
@@ -740,8 +743,7 @@ const fetchStats = async () => {
           const inactiveFile = data.memory_stats.stats?.inactive_file || 0;
           const cacheFile = data.memory_stats.stats?.cache || 0;
           const cacheToSubtract = inactiveFile > 0 ? inactiveFile : cacheFile;
-          const used =
-            data.memory_stats.usage - cacheToSubtract;
+          const used = Math.max(0, data.memory_stats.usage - cacheToSubtract);
           const quota = data.cpu_stats.cpu_quota || 0;
           const period = data.cpu_stats.cpu_period || 100000;
           
@@ -760,7 +762,9 @@ const fetchStats = async () => {
             cpu: parseFloat(cpuPercent.toFixed(2)), 
             memory: used 
           });
-        } catch (e) {}
+        } catch {
+          // Skip a malformed or incomplete stats frame.
+        }
       }
     }
   } catch (e) {
@@ -780,19 +784,15 @@ const fetchLogCount = async () => {
     return;
   }
   try {
-    const token = secureStorage.getItem("token");
     const res = await apiFetch(
-      `/api/containers/${props.container.id}/logs/count`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      },
+      `/api/containers/${encodeURIComponent(props.container.id)}/logs/count`,
     );
     if (res.ok) {
       const data = await res.json();
-      totalLogs.value = data.total;
+      totalLogs.value = Number(data.total) || 0;
     }
-  } catch (err) {
-    console.error("Failed to fetch log count:", err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+  } catch {
+    // The count is informational only.
   }
 };
 
@@ -1211,7 +1211,7 @@ watch(
   left: 0;
   width: 100vw;
   height: 100vh;
-  z-index: 9999;
+  z-index: 4000;
   border-radius: 0;
   background: var(--log-bg);
 }
@@ -1359,5 +1359,11 @@ watch(
   border: 1px solid var(--border);
   font-size: 0.74rem;
   overflow-x: auto;
+}
+
+.search-flag-btn:focus-visible,
+.icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 </style>

@@ -62,7 +62,7 @@
         </ul>
         <div v-if="outcome.ok && (outcome.stackId || (outcome.kind === 'container' && outcome.id))" class="sf-bin-links">
           <router-link v-if="outcome.kind === 'stack'" to="/stacks" class="sf-bin-link">Open Stacks →</router-link>
-          <router-link v-else-if="outcome.kind === 'container' && outcome.id" :to="`/containers/${outcome.id}`" class="sf-bin-link">
+          <router-link v-else-if="outcome.kind === 'container' && outcome.id" :to="`/containers/${encodeURIComponent(outcome.id)}`" class="sf-bin-link">
             Open container →
           </router-link>
         </div>
@@ -157,7 +157,7 @@
         @mousedown.self="!busy && closeModals()"
         @keydown.esc="!busy && closeModals()"
       >
-        <div class="sf-modal" role="dialog" aria-modal="true" aria-labelledby="sf-restore-title">
+        <div ref="restoreDialog" class="sf-modal" role="dialog" aria-modal="true" aria-labelledby="sf-restore-title" tabindex="-1" @keydown="trapRestoreFocus">
           <h2 id="sf-restore-title">Restore {{ kindLabel(restoreTarget.kind).toLowerCase() }} “{{ restoreTarget.name }}”?</h2>
           <p>{{ restoreConfirmCopy(restoreTarget, startAfterRestore) }}</p>
           <div v-if="restoreTarget.kind === 'volume'" class="sf-prune-warn" role="note">
@@ -188,7 +188,7 @@
         @mousedown.self="!busy && closeModals()"
         @keydown.esc="!busy && closeModals()"
       >
-        <div class="sf-modal" role="dialog" aria-modal="true" aria-labelledby="sf-purge-title">
+        <div ref="purgeDialog" class="sf-modal" role="dialog" aria-modal="true" aria-labelledby="sf-purge-title" tabindex="-1" @keydown="trapPurgeFocus">
           <h2 id="sf-purge-title">Purge “{{ purgeTarget.name }}”?</h2>
           <p>{{ purgeConfirmCopy(purgeTarget) }}</p>
           <div class="sf-modal-actions">
@@ -225,6 +225,7 @@ import {
   purgeRecycleBinEntry,
 } from './recycleBin.js';
 import ErrorExplanation from './ErrorExplanation.vue';
+import { useModalFocus } from '../supply/useModalFocus.js';
 import './safety.css';
 
 const entries = ref([]);
@@ -241,6 +242,11 @@ const startAfterRestore = ref(false);
 const purgeTarget = ref(null);
 const busy = ref(false);
 const outcome = ref(null);
+const restoreDialog = ref(null);
+const purgeDialog = ref(null);
+
+const { trapFocus: trapRestoreFocus } = useModalFocus(computed(() => !!restoreTarget.value), restoreDialog);
+const { trapFocus: trapPurgeFocus } = useModalFocus(computed(() => !!purgeTarget.value), purgeDialog);
 
 let loadSeq = 0;
 let alive = true;

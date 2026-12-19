@@ -21,6 +21,9 @@ var (
 	urlCredsPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@`)
 	scpSSHPattern   = regexp.MustCompile(`^[a-zA-Z0-9._-]+@([a-zA-Z0-9.-]+):([^\s]+)$`)
 	profilePattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	// Numeric host spellings (2130706433, 0x7f.1, 0177.0.0.1) that net.ParseIP
+	// rejects but git/curl still resolve as IPv4 addresses.
+	legacyIPv4Pattern = regexp.MustCompile(`^(0[xX][0-9a-fA-F]+|[0-9]+)(\.(0[xX][0-9a-fA-F]+|[0-9]+))*$`)
 )
 
 // ScrubCredentials removes embedded user:password credentials from URLs and
@@ -70,9 +73,12 @@ func BackoffDuration(consecutiveFailures int) time.Duration {
 // ValidateHost checks SSRF-disallowed hosts (localhost, .internal, loopback,
 // link-local, unspecified, multicast IPs).
 func ValidateHost(host string) error {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" {
 		return fmt.Errorf("invalid repo_url host")
+	}
+	if strings.HasPrefix(h, "-") {
+		return fmt.Errorf("repo_url host %q is not permitted", h)
 	}
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".internal") {
 		return fmt.Errorf("repo_url host %q is not permitted", h)
@@ -81,6 +87,8 @@ func ValidateHost(host string) error {
 		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 			return fmt.Errorf("repo_url IP %q is not permitted", h)
 		}
+	} else if legacyIPv4Pattern.MatchString(h) {
+		return fmt.Errorf("repo_url host %q must be a hostname or a dotted-decimal IP address", h)
 	}
 	return nil
 }

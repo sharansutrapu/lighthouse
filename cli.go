@@ -7,15 +7,30 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 )
 
 const Version = "1.0.0"
 
+// defaultDBPath is where the server keeps its SQLite database when DB_PATH is
+// unset: the data volume of the container image.
+const defaultDBPath = "/app/data/lighthouse.db"
+
 var (
 	serveFrontend = true
 	runMode       = "server"
 )
+
+// envBool reads a boolean switch from the environment; only "true"
+// (case-insensitive) enables it, anything else set disables it.
+func envBool(key string, defaultVal bool) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return defaultVal
+	}
+	return strings.EqualFold(val, "true")
+}
 
 // dispatchCLI inspects os.Args and handles any recognized subcommand
 // (reset-password, version, config, help) without starting the server. If no
@@ -120,21 +135,14 @@ func printVersion() {
 // ever printing SECRET_KEY or other credentials.
 func printConfig() {
 	boolEnv := func(key string, defaultVal bool) string {
-		val := strings.TrimSpace(os.Getenv(key))
-		if val == "" {
-			if defaultVal {
-				return "true"
-			}
-			return "false"
-		}
-		return val
+		return strconv.FormatBool(envBool(key, defaultVal))
 	}
 
 	fmt.Println("LightHouse configuration (non-secret):")
 	fmt.Printf("  version              %s\n", Version)
 	fmt.Printf("  mode                 %s\n", runModeLabel())
 	fmt.Printf("  port                 %s\n", envOrDefault("PORT", "8000"))
-	fmt.Printf("  db_path              %s\n", envOrDefault("DB_PATH", "lighthouse.db"))
+	fmt.Printf("  db_path              %s\n", envOrDefault("DB_PATH", defaultDBPath))
 	fmt.Printf("  docker_host          %s\n", envOrDefault("DOCKER_HOST", "unix:///var/run/docker.sock"))
 	fmt.Printf("  client_access        %s\n", envOrDefault("CLIENT_ACCESS", "strict"))
 	if excluded := strings.TrimSpace(os.Getenv("EXCLUDE_CONTAINERS")); excluded != "" {
@@ -146,12 +154,12 @@ func printConfig() {
 	fmt.Printf("  allow_stop           %s\n", boolEnv("ALLOW_STOP", false))
 	fmt.Printf("  allow_restart        %s\n", boolEnv("ALLOW_RESTART", false))
 	fmt.Printf("  allow_delete         %s\n", boolEnv("ALLOW_DELETE", false))
-	allowShell := boolEnv("ALLOW_SHELL", false) == "true" || boolEnv("ALLOW_BASH", false) == "true"
+	allowShell := envBool("ALLOW_SHELL", false) || envBool("ALLOW_BASH", false)
 	fmt.Printf("  allow_shell          %t\n", allowShell)
-	if secret := strings.TrimSpace(os.Getenv("SECRET_KEY")); secret != "" {
+	if secret := strings.TrimSpace(os.Getenv("SECRET_KEY")); secret != "" && !isPlaceholderSecretKey(secret) {
 		fmt.Println("  secret_key           (set)")
 	} else {
-		fmt.Println("  secret_key           (default — change in production)")
+		fmt.Println("  secret_key           (not set — a random key is generated and stored beside the database)")
 	}
 }
 
@@ -249,7 +257,7 @@ Docker:
 // logRunMode logs which LIGHTHOUSE_MODE the server is starting in.
 func logRunMode() {
 	if v := os.Getenv("LIGHTHOUSE_MODE"); v != "" {
-		log.Printf("Starting LightHouse in %s mode", v)
+		log.Printf("Starting LightHouse in %q mode", v)
 	} else {
 		log.Println("Starting LightHouse in standalone mode")
 	}

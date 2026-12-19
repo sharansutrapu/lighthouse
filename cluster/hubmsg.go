@@ -23,6 +23,7 @@ const (
 	maxPolicyEntries     = 32
 	maxScanResultBytes   = 8 << 20
 	maxLiveStatItems     = maxContainersPerNode
+	maxCommandResults    = 10000 // CommandResults is keyed by spoke-supplied ids, so it is bounded
 )
 
 // Alerts raised from spoke messages go through these so tests can observe them
@@ -309,13 +310,23 @@ func handleCommandResult(nodeID string, data json.RawMessage) {
 	if err := json.Unmarshal(data, &result); err != nil {
 		return
 	}
+	if !inventoryIDPattern.MatchString(result.ContainerID) {
+		return
+	}
+	result.Action, result.Status, result.Error = logSafe(result.Action, 32), logSafe(result.Status, 32), logSafe(result.Error, 1000)
 	if result.Status == "failed" {
-		log.Printf("[Hub] Spoke %s reported command %q failed for container %s: %s", nodeID, result.Action, result.ContainerID, result.Error)
+		log.Printf("[Hub] Spoke %s reported command %q failed for container %s: %s", logSafe(nodeID, 64), result.Action, result.ContainerID, result.Error)
 		if !NodeInMaintenance(nodeID) {
 			triggerSystemAlert("spoke_command_failed", fmt.Sprintf("Spoke %s: %s on container %s failed: %s", nodeID, result.Action, result.ContainerID, result.Error))
 		}
 	}
 	GlobalHub.Lock()
+	if _, known := GlobalHub.CommandResults[result.ContainerID]; !known && len(GlobalHub.CommandResults) >= maxCommandResults {
+		for evict := range GlobalHub.CommandResults {
+			delete(GlobalHub.CommandResults, evict)
+			break
+		}
+	}
 	GlobalHub.CommandResults[result.ContainerID] = CommandResult{Action: result.Action, Status: result.Status, Error: result.Error}
 	GlobalHub.Unlock()
 }

@@ -1,9 +1,17 @@
 package db
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
+
+	"gorm.io/gorm"
 )
 
 // clearDBEnv unsets DB_TYPE/DB_DSN so InitDB exercises its own defaulting
@@ -78,5 +86,72 @@ func TestInitDB_AutoMigrateError(t *testing.T) {
 
 	if err := InitDB(corrupt); err == nil {
 		t.Fatal("InitDB against a corrupted sqlite file should fail during AutoMigrate, got nil error")
+	}
+}
+
+func TestInitDB_CreatesTheDatabaseFilePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes")
+	}
+	dir := t.TempDir()
+	fresh := filepath.Join(dir, "fresh.db")
+	loose := filepath.Join(dir, "loose.db")
+	if err := os.WriteFile(loose, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		os.Setenv("DB_TYPE", "sqlite")
+		os.Setenv("DB_DSN", ":memory:")
+	}()
+	for _, path := range []string{fresh, loose} {
+		os.Setenv("DB_TYPE", "sqlite")
+		os.Setenv("DB_DSN", path)
+		if err := InitDB(path); err != nil {
+			t.Fatal(err)
+		}
+		_ = DB.Close()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s has mode %04o, want 0600", filepath.Base(path), info.Mode().Perm())
+		}
+	}
+}
+
+func TestGormLogger_IgnoresRecordNotFoundButReportsRealErrors(t *testing.T) {
+	var out bytes.Buffer
+	l := newGormLogger(&out)
+	sql := func() (string, int64) { return "SELECT * FROM users", 0 }
+
+	l.Trace(context.Background(), time.Now(), sql, gorm.ErrRecordNotFound)
+	if out.Len() != 0 {
+		t.Fatalf("an expected miss must be silent, got %q", out.String())
+	}
+	l.Trace(context.Background(), time.Now(), sql, errors.New("disk I/O error"))
+	if !strings.Contains(out.String(), "disk I/O error") {
+		t.Fatalf("a real error must be logged, got %q", out.String())
+	}
+}
+
+func TestInitDB_BlanksLegacyPlaintextNodeTokens(t *testing.T) {
+	if err := InitDB(":memory:"); err != nil {
+		t.Fatal(err)
+	}
+	if err := GormDB.Exec("ALTER TABLE nodes ADD COLUMN token text").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := GormDB.Exec("INSERT INTO nodes (name, token) VALUES ('legacy', 'secret-token')").Error; err != nil {
+		t.Fatal(err)
+	}
+	scrubLegacyNodeCredentials()
+
+	var token string
+	if err := GormDB.Raw("SELECT token FROM nodes WHERE name = 'legacy'").Row().Scan(&token); err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		t.Fatalf("legacy node token was not cleared: %q", token)
 	}
 }

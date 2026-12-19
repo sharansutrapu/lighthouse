@@ -84,7 +84,7 @@ export function triggerInfoOf(type, triggers = []) {
   if (!known && !fallback) return null;
   return {
     type,
-    target: known?.target ?? fallback.target,
+    target: known?.target ?? fallback?.target ?? 'container',
     fields: fallback ? fallback.fields : Object.keys(known?.defaults ?? {}),
     defaults: { ...(fallback?.defaults ?? {}), ...(known?.defaults ?? {}) },
     available: known ? known.available !== false : true,
@@ -627,11 +627,12 @@ export function windowEffects(w) {
 }
 
 export function windowScopeText(w) {
+  // Windows about containers a person cannot see come without their pattern.
   switch (w.scope_kind) {
     case 'container_pattern':
-      return `Containers matching ${w.pattern}`;
+      return w.pattern ? `Containers matching ${w.pattern}` : 'Some of your containers';
     case 'label_env':
-      return `Environment ${w.pattern}`;
+      return w.pattern ? `Environment ${w.pattern}` : 'Some of your containers';
     default:
       return 'Everything';
   }

@@ -237,7 +237,7 @@
           </tr>
         </tbody>
       </table>
-      <p v-if="error" class="nodes-error">{{ error }}</p>
+      <p v-if="error" class="nodes-error" role="alert">{{ error }}</p>
     </section>
 
     <section class="tokens-panel" aria-label="Enrolment tokens">
@@ -313,8 +313,8 @@
     </section>
 
     <!-- Enrol a node modal -->
-    <div v-if="enrolModal.open" class="modal-overlay" @click.self="closeEnrolModal">
-      <div class="modal-content fleet-modal" role="dialog" aria-modal="true" aria-labelledby="enrol-modal-title">
+    <div v-if="enrolModal.open" class="modal-overlay" @click.self="dismissEnrolModal">
+      <div ref="enrolRef" class="modal-content fleet-modal" role="dialog" aria-modal="true" aria-labelledby="enrol-modal-title">
         <div class="modal-header">
           <h3 id="enrol-modal-title">Enrol a node</h3>
           <p>Issue a per-node token bound to one spoke identity.</p>
@@ -340,9 +340,9 @@
               maxlength="200"
             />
           </label>
-          <p v-if="enrolModal.error" class="form-error">{{ enrolModal.error }}</p>
+          <p v-if="enrolModal.error" class="form-error" role="alert">{{ enrolModal.error }}</p>
           <div class="modal-actions">
-            <button type="button" class="modal-btn cancel" @click="closeEnrolModal">Cancel</button>
+            <button type="button" class="modal-btn cancel" :disabled="enrolModal.submitting" @click="closeEnrolModal">Cancel</button>
             <button type="submit" class="modal-btn confirm" :disabled="enrolModal.submitting">
               {{ enrolModal.submitting ? "Issuing..." : "Create token" }}
             </button>
@@ -413,7 +413,7 @@
 
     <!-- Edit node modal -->
     <div v-if="editModal.open" class="modal-overlay" @click.self="closeEditNodeModal">
-      <div class="modal-content fleet-modal" role="dialog" aria-modal="true" aria-labelledby="edit-node-title">
+      <div ref="editRef" class="modal-content fleet-modal" role="dialog" aria-modal="true" aria-labelledby="edit-node-title">
         <div class="modal-header">
           <h3 id="edit-node-title">Edit node {{ editModal.nodeId }}</h3>
           <p>Update operator labels, display name, or maintenance mode.</p>
@@ -432,9 +432,9 @@
             <input v-model="editModal.maintenance" type="checkbox" />
             <span>Maintenance mode (exclude from fleet rolling restarts and suppress alerts)</span>
           </label>
-          <p v-if="editModal.error" class="form-error">{{ editModal.error }}</p>
+          <p v-if="editModal.error" class="form-error" role="alert">{{ editModal.error }}</p>
           <div class="modal-actions">
-            <button type="button" class="modal-btn cancel" @click="closeEditNodeModal">Cancel</button>
+            <button type="button" class="modal-btn cancel" :disabled="editModal.submitting" @click="closeEditNodeModal">Cancel</button>
             <button type="submit" class="modal-btn confirm" :disabled="editModal.submitting">
               {{ editModal.submitting ? "Saving..." : "Save changes" }}
             </button>
@@ -450,6 +450,8 @@ import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import AppIcon from "../components/AppIcon.vue";
 import { apiFetch, getAPIError } from "../utils/apiFetch";
 import { sharedState, showToast } from "../utils/sharedState";
+import { confirmDialog } from "../components/ui/useConfirm.js";
+import { useModalA11y } from "../composables/useModalA11y";
 import {
   buildSpokeSnippets,
   collectNodeLabels,
@@ -476,7 +478,11 @@ const labelFilter = ref("");
 const statusFilter = ref("all");
 const busyNodeId = ref("");
 const busyTokenId = ref(0);
+const enrolRef = ref(null);
+const editRef = ref(null);
 let refreshTimer = null;
+let fetchSeq = 0;
+let disposed = false;
 
 const statusOptions = [
   { value: "all", label: "All" },
@@ -569,28 +575,32 @@ function formatDate(iso) {
   return d.toLocaleString();
 }
 
-async function fetchAll() {
-  loading.value = true;
-  error.value = "";
+async function fetchAll(options = {}) {
+  // Background refreshes keep the current rows on screen instead of flashing a spinner.
+  const silent = options?.silent === true;
+  const seq = ++fetchSeq;
+  if (!silent) loading.value = true;
   try {
     const [nodesRes, tokensRes, postureRes] = await Promise.all([
       apiFetch("/api/admin/nodes"),
       apiFetch("/api/admin/nodes/tokens"),
       apiFetch("/api/admin/nodes/posture"),
     ]);
+    if (seq !== fetchSeq || disposed) return;
     if (!nodesRes.ok) throw new Error(await getAPIError(nodesRes, "Unable to load node topology"));
-    nodes.value = await nodesRes.json();
-
-    if (tokensRes.ok) {
-      tokens.value = await tokensRes.json();
-    }
-    if (postureRes.ok) {
-      posture.value = await postureRes.json();
-    }
+    const nodeData = await nodesRes.json();
+    const tokenData = tokensRes.ok ? await tokensRes.json() : null;
+    const postureData = postureRes.ok ? await postureRes.json() : null;
+    if (seq !== fetchSeq || disposed) return;
+    nodes.value = Array.isArray(nodeData) ? nodeData : [];
+    if (tokenData) tokens.value = Array.isArray(tokenData) ? tokenData : [];
+    if (postureData) posture.value = postureData;
+    error.value = "";
   } catch (fetchError) {
+    if (seq !== fetchSeq || disposed) return;
     error.value = fetchError.message || "Unable to load node topology";
   } finally {
-    loading.value = false;
+    if (seq === fetchSeq) loading.value = false;
   }
 }
 
@@ -605,12 +615,20 @@ function openEnrolModal() {
   enrolModal.snippetTab = "docker";
 }
 
+// The one-time token is gone once the dialog closes, so after it is issued the
+// dialog only closes through its Done button.
+function dismissEnrolModal() {
+  if (enrolModal.submitting || enrolModal.createdToken) return;
+  closeEnrolModal();
+}
+
 function closeEnrolModal() {
   enrolModal.open = false;
   enrolModal.createdToken = null;
 }
 
 async function submitEnrol() {
+  if (enrolModal.submitting) return;
   const nameErr = validateNodeName(enrolModal.nodeName, sharedState.localNodeId);
   if (nameErr) {
     enrolModal.error = nameErr;
@@ -638,37 +656,49 @@ async function submitEnrol() {
     }
     enrolModal.createdToken = await res.json();
     showToast("Enrolment token issued", `Created token for ${enrolModal.createdToken.node_name}.`, "success");
-    await fetchAll();
+    fetchAll({ silent: true });
   } catch (err) {
-    enrolModal.error = err.message || "Failed to issue token";
+    enrolModal.error = "Failed to issue token. The server could not be reached.";
   } finally {
     enrolModal.submitting = false;
   }
 }
 
 async function revokeOrDeleteToken(tok) {
+  if (busyTokenId.value) return;
+  const deleting = tok.status === "revoked";
+  const confirmed = await confirmDialog({
+    title: deleting ? "Delete token" : "Revoke token",
+    message: deleting
+      ? `Delete the revoked token for ${tok.node_name}?`
+      : `Revoke the enrolment token for ${tok.node_name}? A spoke using it will be disconnected and unable to reconnect.`,
+    confirmText: deleting ? "Delete" : "Revoke",
+    variant: "danger",
+  });
+  if (!confirmed) return;
   busyTokenId.value = tok.id;
   try {
-    const res = await apiFetch(`/api/admin/nodes/tokens/${tok.id}`, { method: "DELETE" });
+    const res = await apiFetch(`/api/admin/nodes/tokens/${encodeURIComponent(tok.id)}`, { method: "DELETE" });
     if (!res.ok) {
       showToast("Token update failed", await getAPIError(res, "Could not update token"), "error");
       return;
     }
-    const payload = await res.json();
+    const payload = await res.json().catch(() => ({}));
     showToast(
       payload.status === "removed" ? "Token removed" : "Token revoked",
-      `${tok.node_name} token ${payload.status}.`,
+      `${tok.node_name} token ${payload.status || (deleting ? "removed" : "revoked")}.`,
       "success"
     );
-    await fetchAll();
+    await fetchAll({ silent: true });
   } catch (err) {
-    showToast("Token update failed", err.message || "Could not update token", "error");
+    showToast("Token update failed", "The server could not be reached.", "error");
   } finally {
     busyTokenId.value = 0;
   }
 }
 
 async function toggleMaintenance(node) {
+  if (busyNodeId.value) return;
   busyNodeId.value = node.id;
   try {
     const nextState = !node.maintenance;
@@ -686,9 +716,9 @@ async function toggleMaintenance(node) {
       `Node ${node.id} ${nextState ? "entered" : "exited"} maintenance mode.`,
       "success"
     );
-    await fetchAll();
+    await fetchAll({ silent: true });
   } catch (err) {
-    showToast("Update failed", err.message || "Could not toggle maintenance", "error");
+    showToast("Update failed", "The server could not be reached.", "error");
   } finally {
     busyNodeId.value = "";
   }
@@ -705,10 +735,12 @@ function openEditNodeModal(node) {
 }
 
 function closeEditNodeModal() {
+  if (editModal.submitting) return;
   editModal.open = false;
 }
 
 async function submitEditNode() {
+  if (editModal.submitting) return;
   const dnErr = validateDisplayName(editModal.displayName);
   if (dnErr) {
     editModal.error = dnErr;
@@ -736,16 +768,25 @@ async function submitEditNode() {
       return;
     }
     showToast("Node updated", `Saved settings for ${editModal.nodeId}.`, "success");
+    editModal.submitting = false;
     closeEditNodeModal();
-    await fetchAll();
+    await fetchAll({ silent: true });
   } catch (err) {
-    editModal.error = err.message || "Failed to update node";
+    editModal.error = "Failed to update node. The server could not be reached.";
   } finally {
     editModal.submitting = false;
   }
 }
 
 async function forgetNode(node) {
+  if (busyNodeId.value) return;
+  const confirmed = await confirmDialog({
+    title: "Remove node",
+    message: `Remove offline node ${node.display_name || node.id} from the registry? It can enrol again later with a valid token.`,
+    confirmText: "Remove",
+    variant: "danger",
+  });
+  if (!confirmed) return;
   busyNodeId.value = node.id;
   try {
     const res = await apiFetch(`/api/admin/nodes/${encodeURIComponent(node.id)}`, {
@@ -756,9 +797,9 @@ async function forgetNode(node) {
       return;
     }
     showToast("Node removed", `Removed offline node ${node.id} from the registry.`, "success");
-    await fetchAll();
+    await fetchAll({ silent: true });
   } catch (err) {
-    showToast("Remove failed", err.message || "Could not remove node", "error");
+    showToast("Remove failed", "The server could not be reached.", "error");
   } finally {
     busyNodeId.value = "";
   }
@@ -773,12 +814,18 @@ async function copyText(text, label) {
   }
 }
 
+useModalA11y(() => enrolModal.open, enrolRef, dismissEnrolModal);
+useModalA11y(() => editModal.open, editRef, closeEditNodeModal);
+
 onMounted(() => {
   fetchAll();
-  refreshTimer = setInterval(fetchAll, 10000);
+  refreshTimer = setInterval(() => {
+    if (!document.hidden) fetchAll({ silent: true });
+  }, 10000);
 });
 
 onUnmounted(() => {
+  disposed = true;
   if (refreshTimer) clearInterval(refreshTimer);
 });
 </script>

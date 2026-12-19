@@ -320,6 +320,9 @@ func TestHandlePOSTGitopsProjects_Table(t *testing.T) {
 		wantStatus int
 	}{
 		{name: "hostile: non-admin lacks create permission", claims: &UserClaims{ID: 1, IsAdmin: false}, body: `{}`, wantStatus: http.StatusForbidden},
+		{name: "hostile: missing project name", claims: &UserClaims{ID: 1, IsAdmin: true}, body: `{"source_type":"inline","compose_content":"x"}`, wantStatus: http.StatusBadRequest},
+		{name: "hostile: non-admin names a project outside their visibility", claims: &UserClaims{ID: 1, IsAdmin: false, CanCreateDeployments: true}, body: `{"name":"other-proj","source_type":"inline","compose_content":"x"}`, wantStatus: http.StatusForbidden},
+		{name: "hostile: negative auto-heal delay", claims: &UserClaims{ID: 1, IsAdmin: true}, body: `{"name":"p","source_type":"inline","compose_content":"x","auto_heal_delay_min":-1}`, wantStatus: http.StatusBadRequest},
 		{name: "hostile: invalid JSON payload", claims: &UserClaims{ID: 1, IsAdmin: true}, body: `not-json`, wantStatus: http.StatusBadRequest},
 		{name: "hostile: branch starts with dash", claims: &UserClaims{ID: 1, IsAdmin: true}, body: `{"branch":"-x","source_type":"git","repo_url":"https://example.com/r.git"}`, wantStatus: http.StatusBadRequest},
 		{name: "hostile: repo_url starts with dash", claims: &UserClaims{ID: 1, IsAdmin: true}, body: `{"repo_url":"-x","source_type":"git"}`, wantStatus: http.StatusBadRequest},
@@ -334,6 +337,7 @@ func TestHandlePOSTGitopsProjects_Table(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			assert.NoError(t, db.InitDB(":memory:"))
+			db.GormDB.Save(&db.User{ID: 1, Username: "gitops-user", IsAdmin: tc.claims.IsAdmin, IsActive: true, IsRestrictedAccess: true, AllowedContainers: "git-proj", CanCreateDeployments: tc.claims.CanCreateDeployments})
 			_, c, rec := newJSONRequestG(http.MethodPost, "/gitops/projects", tc.body)
 			mockClaimsContext(c, tc.claims)
 			assert.NoError(t, handlePOSTGitopsProjects()(c))

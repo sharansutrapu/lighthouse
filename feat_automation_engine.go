@@ -39,6 +39,11 @@ const (
 
 func init() {
 	RegisterFeatureWorker("automation", automationWorker)
+	// The owner of a rule must see the item that says their rule stopped, even
+	// without the system-health permission.
+	RegisterAttentionSubjectRule("automation", func(c *UserClaims, item AttentionItem) bool {
+		return c.CanViewSystemHealth || (item.Owner != "" && item.Owner == c.Username)
+	})
 }
 
 // autoScope narrows what a rule may act on. A mismatch is simply "not about
@@ -581,7 +586,7 @@ func (e *autoEngine) openBreaker(rule AutomationRule, tr autoTrigger, reason str
 			"consecutive_failures": rule.ConsecutiveFailures, "reason": reason,
 		},
 		Actions:     []AttentionAction{{Label: "Open Automation", URL: "/automation"}},
-		SubjectKind: "system", Subject: "automation: " + rule.Name, Owner: autoUsername(rule.OwnerUserID),
+		SubjectKind: "automation", Subject: rule.Name, Owner: autoUsername(rule.OwnerUserID),
 	})
 	if err != nil {
 		log.Printf("[Automation] could not raise the breaker item for rule %d: %v", rule.ID, err)

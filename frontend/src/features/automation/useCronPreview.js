@@ -44,12 +44,22 @@ export function useCronPreview(getExpr, getZone, { count = 5, delay = 350 } = {}
   watch(
     () => [getExpr(), getZone()],
     () => {
+      // Whatever is on screen describes the previous input: drop it at once and
+      // ignore any request still in flight for it.
+      sequence += 1;
+      preview.error = '';
+      preview.description = '';
+      preview.next = [];
+      preview.loading = validateCronExpr(String(getExpr() ?? '').trim()).ok && String(getZone() ?? '').trim() !== '';
       clearTimeout(timer);
       timer = setTimeout(refresh, delay);
     },
     { immediate: true },
   );
-  onBeforeUnmount(() => clearTimeout(timer));
+  onBeforeUnmount(() => {
+    clearTimeout(timer);
+    sequence += 1;
+  });
 
   return { preview, cronCheck, description };
 }

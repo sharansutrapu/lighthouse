@@ -11,7 +11,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"sync"
 	"time"
 
@@ -62,13 +61,18 @@ func ReloadSchedule() {
 	if settings.BackupEnabled && settings.BackupCron != "" {
 		id, err := scheduler.AddFunc(settings.BackupCron, func() {
 			log.Println("[Backup] Starting scheduled backup...")
-			err := RunBackup(settings)
+			current := settings
+			// Settings may have changed since the job was scheduled.
+			if err := db.GormDB.First(&current, 1).Error; err != nil {
+				current = settings
+			}
+			err := RunBackup(current)
 			if err != nil {
 				log.Printf("[Backup] Failed: %v", err)
-				alerts.Global.TriggerSystemAlert("backup_failed", fmt.Sprintf("Scheduled backup to %s failed: %v", settings.BackupProvider, err))
+				alerts.Global.TriggerSystemAlert("backup_failed", fmt.Sprintf("Scheduled backup to %s failed: %v", current.BackupProvider, err))
 			} else {
 				log.Println("[Backup] Successfully completed scheduled backup")
-				alerts.Global.TriggerSystemAlert("backup_success", fmt.Sprintf("Scheduled backup to %s completed successfully.", settings.BackupProvider))
+				alerts.Global.TriggerSystemAlert("backup_success", fmt.Sprintf("Scheduled backup to %s completed successfully.", current.BackupProvider))
 			}
 		})
 		if err == nil {
@@ -93,13 +97,12 @@ func RunBackup(s db.Setting) error {
 		return err
 	}
 	_, err = Run(ctx, RunOptions{
-		Store:      store,
-		Bucket:     bucket,
-		Kind:       KindBackup,
-		Reason:     "scheduled",
-		Encrypt:    cfg.Encrypt,
-		Retention:  cfg.Retention,
-		SkipUpload: os.Getenv("TEST_UPLOAD_SKIP") == "1",
+		Store:     store,
+		Bucket:    bucket,
+		Kind:      KindBackup,
+		Reason:    "scheduled",
+		Encrypt:   cfg.Encrypt,
+		Retention: cfg.Retention,
 	})
 	return err
 }

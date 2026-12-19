@@ -71,6 +71,8 @@ const isAdmin = computed(() => !!sharedState.currentUser?.is_admin);
 const tab = computed(() => (tabs.some((t) => t.id === route.query.tab) ? route.query.tab : 'rules'));
 
 function selectTab(id) {
+  // The log is only pre-filtered when it was opened from a rule.
+  if (id !== 'log') logRuleId.value = null;
   if (id !== tab.value) router.replace({ query: { ...route.query, tab: id } });
 }
 

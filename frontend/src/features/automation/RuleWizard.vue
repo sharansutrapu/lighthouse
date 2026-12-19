@@ -1,5 +1,5 @@
 <template>
-  <AutoModal :title="rule ? `Edit rule: ${rule.name}` : 'New automation rule'" @close="emit('close')">
+  <AutoModal :title="rule ? `Edit rule: ${rule.name}` : 'New automation rule'" @close="requestClose">
     <p v-if="loading" class="au-dim" role="status">Loading…</p>
     <div v-else-if="triggersError" class="au-callout bad" role="alert">
       <p>Could not load the trigger types: {{ triggersError }}</p>
@@ -162,7 +162,7 @@
     </template>
 
     <template #footer>
-      <button type="button" class="au-btn" :disabled="saving" @click="emit('close')">Cancel</button>
+      <button type="button" class="au-btn" :disabled="saving" @click="requestClose">Cancel</button>
       <button v-if="step > 0" type="button" class="au-btn" :disabled="saving" @click="back">Back</button>
       <button v-if="step < steps.length - 1" type="button" class="au-btn au-btn-primary" :disabled="loading || !!triggersError" @click="next">Next</button>
       <button v-else type="button" class="au-btn au-btn-primary" :disabled="saving || loading || !!triggersError" @click="save">
@@ -273,7 +273,13 @@ function back() {
   if (step.value > 0) step.value -= 1;
 }
 
+// A request in flight cannot be called back, so the dialog stays until it ends.
+function requestClose() {
+  if (!saving.value) emit('close');
+}
+
 async function save() {
+  if (saving.value) return;
   touched.value = steps.length - 1;
   serverError.value = '';
   if (!validation.value.ok) {

@@ -147,6 +147,22 @@ export function canApproveUpdate(approval, currentUser) {
   return true;
 }
 
+// validatePolicyForm mirrors the server's checks on the policy dialog so numeric
+// fields cleared by the user are explained instead of failing as a bad payload.
+export function validatePolicyForm(form) {
+  if (!String(form?.subject ?? '').trim()) return 'Enter a subject (container, stack or label).';
+  if (String(form.subject).trim().length > 255) return 'The subject must be at most 255 characters.';
+  const cooldown = Number(form.cooldown_hours);
+  if (form.cooldown_hours === '' || form.cooldown_hours === null || !Number.isInteger(cooldown) || cooldown < 0 || cooldown > 720) {
+    return 'Cooldown must be a whole number of hours from 0 to 720.';
+  }
+  const timeout = Number(form.health_timeout_seconds);
+  if (form.health_timeout_seconds === '' || form.health_timeout_seconds === null || !Number.isInteger(timeout) || timeout < 5 || timeout > 600) {
+    return 'Health timeout must be a whole number of seconds from 5 to 600.';
+  }
+  return '';
+}
+
 export function indexUpdateCheckItems(items) {
   const map = {};
   if (!Array.isArray(items)) return map;

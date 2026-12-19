@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 // ErrNoKey means no master key is configured and none is stored on disk.
@@ -62,6 +65,7 @@ func (s Sources) Load() (*Ring, error) {
 		switch {
 		case err == nil:
 			fileKeys = keys
+			warnLooseKeyFile(file)
 		case errors.Is(err, fs.ErrNotExist):
 		case s.EnvKey != "" && s.File == "":
 			// The environment key is authoritative; a damaged file that LightHouse
@@ -101,6 +105,24 @@ func (s Sources) Load() (*Ring, error) {
 	return nil, ErrNoKey
 }
 
+var warnedKeyFiles sync.Map
+
+// warnLooseKeyFile logs, once per file, a key file that other users can read.
+// Windows has no POSIX modes, so nothing is checked there.
+func warnLooseKeyFile(path string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm()&0o077 == 0 {
+		return
+	}
+	if _, seen := warnedKeyFiles.LoadOrStore(path, true); seen {
+		return
+	}
+	log.Printf("[Vault] WARNING: master key file %s is accessible to other users (mode %04o); run: chmod 600 %s", path, info.Mode().Perm(), path)
+}
+
 func dedupeKeys(keys [][]byte) [][]byte {
 	seen := map[string]bool{}
 	var out [][]byte
@@ -117,7 +139,7 @@ func dedupeKeys(keys [][]byte) [][]byte {
 // ReadKeyFile parses a key ring file: one key per line, current key first,
 // blank lines and #-comments ignored. A missing file satisfies fs.ErrNotExist.
 func ReadKeyFile(path string) ([][]byte, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- the key file location is operator configuration
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +178,7 @@ func CreateKeyFile(path string) ([]byte, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- the key file location is operator configuration
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			keys, readErr := ReadKeyFile(path)

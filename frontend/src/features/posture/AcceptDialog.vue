@@ -81,7 +81,7 @@ const submit = async () => {
   serverError.value = '';
   if (problem.value) return;
   saving.value = true;
-  const res = await api(`/api/posture/findings/${props.finding.id}/accept`, {
+  const res = await api(`/api/posture/findings/${encodeURIComponent(props.finding.id)}/accept`, {
     method: 'POST',
     body: { reason: reason.value.trim(), days: days.value },
   });

@@ -1,6 +1,14 @@
 <template>
-  <div class="modal-overlay" @click.self="$emit('close')">
-    <div class="modal-content shadow-2xl prune-modal animate-fade-in">
+  <div class="modal-overlay" role="presentation" @click.self="requestClose" @keydown="handleKeydown">
+    <div
+      ref="dialogRef"
+      class="modal-content shadow-2xl prune-modal animate-fade-in"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="disk-reclaim-title"
+      :aria-busy="loading || pruning || previewing ? 'true' : 'false'"
+      tabindex="-1"
+    >
       <div class="modal-header">
         <div class="prune-title-wrapper">
           <div class="prune-icon">
@@ -12,18 +20,23 @@
             </svg>
           </div>
           <div>
-            <h3>Disk Reclaim & System Prune</h3>
+            <h3 id="disk-reclaim-title">Disk Reclaim &amp; System Prune</h3>
             <span class="prune-sub">Safely clean up stopped containers, dangling images, and build cache</span>
           </div>
         </div>
-        <button class="close-btn" @click="$emit('close')">✕</button>
+        <button type="button" class="close-btn" aria-label="Close" :disabled="pruning" @click="requestClose">✕</button>
       </div>
 
       <div class="modal-body prune-body">
         <p v-if="previewNotice" class="sf-state sf-state-error" role="alert">{{ previewNotice }}</p>
-        <div v-if="loading" class="loading-state">
+        <div v-if="loading" class="loading-state" role="status">
           <div class="spinner"></div>
           <span>Analyzing host storage...</span>
+        </div>
+
+        <div v-else-if="dfError && !dfData" class="df-error" role="alert">
+          <p>{{ dfError }}</p>
+          <button type="button" class="modal-btn cancel" @click="fetchDF">Retry</button>
         </div>
 
         <PrunePreview
@@ -97,8 +110,8 @@
 
           <!-- All images toggle -->
           <div class="all-images-toggle">
-            <label style="display: flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: #94a3b8; cursor: pointer;">
-              <input type="checkbox" v-model="pruneAllImages" />
+            <label class="all-images-label" :class="{ disabled: !targets.images }">
+              <input type="checkbox" v-model="pruneAllImages" :disabled="!targets.images" />
               <span>Prune all unused images (not just dangling untagged images)</span>
             </label>
           </div>
@@ -106,12 +119,13 @@
       </div>
 
       <div class="modal-actions">
-        <button class="modal-btn cancel" @click="step === 'preview' ? backToSelection() : $emit('close')" :disabled="pruning || previewing">
+        <button type="button" class="modal-btn cancel" @click="step === 'preview' ? backToSelection() : requestClose()" :disabled="pruning || previewing">
           {{ step === 'preview' ? 'Back' : 'Cancel' }}
         </button>
         <button
           v-if="step === 'preview'"
-          class="modal-btn confirm danger"
+          type="button"
+          class="modal-btn confirm error"
           @click="confirmCleanup"
           :disabled="pruning || !canConfirm"
         >
@@ -119,9 +133,10 @@
         </button>
         <button
           v-else
-          class="modal-btn confirm danger"
+          type="button"
+          class="modal-btn confirm error"
           @click="startCleanup"
-          :disabled="pruning || previewing || !hasAnyTargetSelected"
+          :disabled="loading || !dfData || pruning || previewing || !hasAnyTargetSelected"
         >
           {{ previewing ? 'Checking what will be deleted...' : pruning ? 'Reclaiming Disk Space...' : 'Review What Will Be Deleted' }}
         </button>
@@ -131,9 +146,10 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from "vue";
-import { apiFetch } from "../utils/apiFetch";
+import { ref, computed, nextTick, onMounted, onUnmounted } from "vue";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
 import { api } from "../features/_shared/api.js";
+import { showToast } from "../utils/sharedState";
 import PrunePreview from "../features/safety/PrunePreview.vue";
 import { previewQuery, runParams, runOutcome, confirmLabel, needsAcknowledgement } from "../features/safety/prune.js";
 
@@ -142,9 +158,13 @@ const emit = defineEmits(["close", "reclaimed"]);
 const loading = ref(true);
 const pruning = ref(false);
 const dfData = ref(null);
+const dfError = ref("");
 const pruneAllImages = ref(false);
+const dialogRef = ref(null);
+let previousActiveElement = null;
+let unmounted = false;
 
-// "select" is the original screen; "preview" lists exactly what would be
+// "select" is the first screen; "preview" lists exactly what would be
 // deleted and asks for a second confirmation.
 const step = ref("select");
 const previewing = ref(false);
@@ -174,36 +194,74 @@ const canConfirm = computed(() => {
 });
 
 const formatBytes = (bytes) => {
-  if (!bytes || bytes === 0) return "0 B";
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
   const k = 1024;
   const sizes = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+  const i = Math.min(Math.floor(Math.log(n) / Math.log(k)), sizes.length - 1);
+  return parseFloat((n / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+};
+
+// requestClose is ignored while a delete is running so its outcome is not lost.
+const requestClose = () => {
+  if (pruning.value) return;
+  emit("close");
+};
+
+const handleKeydown = (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    requestClose();
+    return;
+  }
+  if (e.key !== "Tab" || !dialogRef.value) return;
+  const focusables = Array.from(
+    dialogRef.value.querySelectorAll("button:not([disabled]), input:not([disabled]), [href]")
+  );
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.value)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
 };
 
 const fetchDF = async () => {
   loading.value = true;
+  dfError.value = "";
   try {
     const res = await apiFetch("/api/system/df");
+    if (unmounted) return;
     if (res.ok) {
       dfData.value = await res.json();
+    } else {
+      dfError.value = await getAPIError(res, `Could not read disk usage (HTTP ${res.status}).`);
     }
-  } catch (err) {
-    console.error("Failed to query disk usage:", err);
+  } catch {
+    if (!unmounted) dfError.value = "Could not reach the server to read disk usage.";
   } finally {
-    loading.value = false;
+    if (!unmounted) loading.value = false;
   }
 };
 
-// startCleanup first asks the server for the exact list a clean-up would
-// delete. If that is not available the original one-step clean-up runs.
+// startCleanup asks the server for the exact list a clean-up would delete.
+// Nothing is deleted without that list: if it cannot be produced the person
+// sees why instead of getting an unreviewed clean-up.
 const startCleanup = async () => {
+  if (previewing.value || pruning.value) return;
   previewing.value = true;
   previewNotice.value = "";
   const res = await api(`/api/system/prune/preview?${previewQuery(targets.value, pruneAllImages.value)}`);
+  if (unmounted) return;
   previewing.value = false;
   if (!res.ok || !res.data || !res.data.token) {
-    await executePrune();
+    previewNotice.value = res.ok
+      ? "The server did not return a clean-up preview. Nothing was deleted."
+      : `Could not prepare the clean-up preview: ${res.error}`;
     return;
   }
   preview.value = res.data;
@@ -220,6 +278,7 @@ const backToSelection = () => {
 // confirmCleanup deletes what was previewed. The token binds the request to
 // that list: if anything changed in the meantime the server refuses.
 const confirmCleanup = async () => {
+  if (pruning.value || !canConfirm.value) return;
   pruning.value = true;
   previewNotice.value = "";
   const res = await api("/api/operations/system.prune/run", {
@@ -229,7 +288,7 @@ const confirmCleanup = async () => {
   pruning.value = false;
   const outcome = runOutcome(res);
   if (outcome.ok) {
-    alert(`Disk reclaim complete! ${outcome.message}.`);
+    showToast("Disk reclaim complete", `${outcome.message}.`, "success");
     emit("reclaimed", res.data);
     emit("close");
     return;
@@ -241,41 +300,20 @@ const confirmCleanup = async () => {
   }
 };
 
-const executePrune = async () => {
-  if (!confirm("Proceed with disk reclaim? Unused targets will be pruned.")) return;
-  pruning.value = true;
-  try {
-    const res = await apiFetch("/api/system/prune", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prune_containers: targets.value.containers,
-        prune_images: targets.value.images,
-        prune_volumes: targets.value.volumes,
-        prune_build_cache: targets.value.build_cache,
-        all: pruneAllImages.value
-      })
-    });
-    const data = await res.json();
-    if (res.ok) {
-      alert(`Disk reclaim complete! Reclaimed ${formatBytes(data.space_reclaimed_bytes)} of disk space.`);
-      emit("reclaimed", data);
-      emit("close");
-    } else {
-      alert("Prune failed: " + (data.error || res.statusText));
-    }
-  } catch (err) {
-    alert("Prune request error: " + err.message);
-  } finally {
-    pruning.value = false;
-  }
-};
-
-onMounted(() => {
+onMounted(async () => {
+  previousActiveElement = document.activeElement;
   fetchDF();
+  await nextTick();
+  dialogRef.value?.querySelector(".close-btn")?.focus();
+});
+
+onUnmounted(() => {
+  unmounted = true;
+  if (previousActiveElement && typeof previousActiveElement.focus === "function") {
+    previousActiveElement.focus();
+  }
 });
 </script>
-
 <style scoped>
 .prune-modal {
   width: 580px;
@@ -306,7 +344,7 @@ onMounted(() => {
 
 .prune-sub {
   font-size: 0.75rem;
-  color: #94a3b8;
+  color: var(--text-mute);
 }
 
 .total-reclaim-banner {
@@ -322,7 +360,7 @@ onMounted(() => {
 
 .banner-lbl {
   font-size: 0.8rem;
-  color: #a7f3d0;
+  color: var(--success);
   text-transform: uppercase;
   font-weight: 600;
   letter-spacing: 0.5px;
@@ -337,7 +375,7 @@ onMounted(() => {
 
 .banner-layers {
   font-size: 0.8rem;
-  color: #94a3b8;
+  color: var(--text-mute);
 }
 
 .targets-list {
@@ -353,14 +391,14 @@ onMounted(() => {
   align-items: center;
   padding: 0.85rem 1rem;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
   cursor: pointer;
   transition: all 0.15s ease;
 }
 
 .target-card:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--card-hover);
 }
 
 .target-card.selected {
@@ -385,7 +423,7 @@ onMounted(() => {
 
 .target-desc {
   font-size: 0.75rem;
-  color: #94a3b8;
+  color: var(--text-mute);
 }
 
 .target-size {
@@ -398,8 +436,86 @@ onMounted(() => {
 }
 
 .all-images-toggle {
-  background: rgba(0, 0, 0, 0.2);
+  background: var(--bg-subtle);
   padding: 0.6rem 0.8rem;
   border-radius: 6px;
+}
+
+.loading-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 2.5rem 1rem;
+  color: var(--text-mute);
+  font-size: 0.85rem;
+}
+
+.df-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1.5rem 1rem;
+  text-align: center;
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
+
+.all-images-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--text-mute);
+  cursor: pointer;
+}
+
+.all-images-label.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.close-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--text-mute);
+  flex-shrink: 0;
+}
+
+.close-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-main);
+}
+
+.close-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.modal-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
+
+@media (max-width: 560px) {
+  .total-reclaim-banner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.5rem;
+  }
+  .target-card {
+    gap: 0.5rem;
+  }
 }
 </style>

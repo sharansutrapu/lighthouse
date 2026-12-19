@@ -13,20 +13,25 @@
           </p>
           <p v-if="systemInfo" class="system-info-hint" style="margin-top: 6px; font-size: 0.9em; opacity: 0.8;">
             <AppIcon name="server" style="width: 14px; height: 14px; display: inline-block; vertical-align: middle; margin-right: 4px; margin-top: -2px;" />
-            {{ isHubMode ? "Hub environment" : "System environment" }}: Docker v{{ systemInfo.docker_version }} · Compose v{{ systemInfo.compose_version }}
+            {{ isHubMode ? "Hub environment" : "System environment" }}: Docker {{ versionLabel(systemInfo.docker_version) }} · Compose {{ versionLabel(systemInfo.compose_version) }}
           </p>
         </div>
         <div class="page-hero-actions">
-          <select v-model="activeFilter" @change="handleFilterChange" class="premium-input" style="width: auto;">
+          <select v-model="activeFilter" @change="handleFilterChange" class="premium-input" style="width: auto;" aria-label="Time range">
             <option v-for="f in filters" :key="f.value" :value="f.value">
               {{ f.label }}
             </option>
-            <option value="custom">Custom Range...</option>
+            <option value="custom">{{ customStart && customEnd ? `${customStart} → ${customEnd}` : "Custom Range..." }}</option>
           </select>
+          <button type="button" class="premium-input" style="width: auto; cursor: pointer;" :disabled="loading" @click="fetchData">
+            {{ loading ? "Refreshing..." : "Refresh" }}
+          </button>
         </div>
       </div>
       <div class="page-hero-mesh" aria-hidden="true"></div>
     </section>
+
+    <div v-if="loadError" class="health-error" role="alert">{{ loadError }}</div>
 
     <section class="page-metrics animate-slide-up" style="animation-delay: 0.05s">
       <div class="page-metric-card">
@@ -206,26 +211,28 @@
     <!-- Custom Range Modal -->
     <Teleport to="body">
       <Transition name="fade">
-        <div v-if="showCustomModal" class="modal-overlay">
-          <div class="modal-content shadow-2xl">
+        <div v-if="showCustomModal" class="modal-overlay" @click.self="cancelCustomRange">
+          <div ref="customRef" class="modal-content shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="health-range-title">
             <div class="modal-header">
-              <h3>Custom Range</h3>
+              <h3 id="health-range-title">Custom Range</h3>
             </div>
+            <form @submit.prevent="applyCustomRange">
             <div class="modal-body">
               <div class="input-group">
-                <label>Start Date</label>
-                <input type="date" v-model="tempStart" :max="today" class="premium-input" />
+                <label for="health-range-start">Start Date</label>
+                <input id="health-range-start" type="date" v-model="tempStart" :max="today" class="premium-input" required />
               </div>
               <div class="input-group">
-                <label>End Date</label>
-                <input type="date" v-model="tempEnd" :max="today" class="premium-input" />
+                <label for="health-range-end">End Date</label>
+                <input id="health-range-end" type="date" v-model="tempEnd" :max="today" class="premium-input" required />
               </div>
-              <p v-if="modalError" class="error-text">{{ modalError }}</p>
+              <p v-if="modalError" class="error-text" role="alert">{{ modalError }}</p>
             </div>
             <div class="modal-actions">
-              <button @click="showCustomModal = false" class="modal-btn cancel">Cancel</button>
-              <button @click="applyCustomRange" class="modal-btn confirm">Apply Range</button>
+              <button type="button" @click="cancelCustomRange" class="modal-btn cancel">Cancel</button>
+              <button type="submit" class="modal-btn confirm">Apply Range</button>
             </div>
+            </form>
           </div>
         </div>
       </Transition>
@@ -239,7 +246,6 @@
 // engine version info. Range/custom-dates round-trip through the URL query
 // string like Logs.vue's stream selection.
 import AppIcon from "../components/AppIcon.vue";
-import { showToast } from "../utils/sharedState";
 import { ref, onMounted, onUnmounted, watch, computed } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Line } from "vue-chartjs";
@@ -254,10 +260,10 @@ import {
   CategoryScale,
   Filler,
 } from "chart.js";
-import { secureStorage } from "../utils/storage";
 import { sharedState, formatBytes } from "../utils/sharedState";
-import { apiFetch } from "../utils/apiFetch";
+import { apiFetch, getAPIError } from "../utils/apiFetch";
 import { useContainers } from "../composables/useContainers";
+import { useModalA11y } from "../composables/useModalA11y";
 
 ChartJS.register(
   Title,
@@ -304,17 +310,44 @@ const tempEnd = ref("");
 const showCustomModal = ref(false);
 const modalError = ref("");
 const today = new Date().toISOString().split("T")[0];
+const loading = ref(false);
+const loadError = ref("");
+const customRef = ref(null);
+let previousFilter = 24;
+let refreshTimer = null;
+let fetchSeq = 0;
+let disposed = false;
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const hasCustomRange = () => DATE_RE.test(customStart.value) && DATE_RE.test(customEnd.value);
+// Custom ranges are whole UTC days, matching the from/to the API is asked for.
+const customBounds = () => ({
+  start: new Date(`${customStart.value}T00:00:00Z`),
+  end: new Date(`${customEnd.value}T23:59:59Z`),
+});
+
+const versionLabel = (value) => (!value || value === "Unknown" ? "unknown" : `v${value}`);
 
 const history = ref([]);
 
 // handleFilterChange reacts to the range dropdown: a real range refetches
-// immediately, while "custom" opens the date-picker modal first.
+// immediately, while "custom" opens the date-picker modal first (or reuses an
+// already chosen custom range).
 const handleFilterChange = () => {
   if (activeFilter.value === 'custom') {
+    tempStart.value = customStart.value;
+    tempEnd.value = customEnd.value;
+    modalError.value = "";
     showCustomModal.value = true;
   } else {
+    previousFilter = activeFilter.value;
     fetchData();
   }
+};
+
+const cancelCustomRange = () => {
+  showCustomModal.value = false;
+  activeFilter.value = previousFilter;
 };
 
 // availableHours reports how much history is actually on hand (oldest to
@@ -349,10 +382,8 @@ const chartData = ref({
 const activeHistory = computed(() => {
   let start, end;
   if (activeFilter.value === "custom") {
-    if (!customStart.value || !customEnd.value) return history.value;
-    start = new Date(customStart.value);
-    end = new Date(customEnd.value);
-    end.setHours(23, 59, 59);
+    if (!hasCustomRange()) return history.value;
+    ({ start, end } = customBounds());
   } else {
     end = new Date();
     start = new Date(end.getTime() - activeFilter.value * 60 * 60 * 1000);
@@ -383,29 +414,35 @@ const maxMem = computed(() => {
   return (Math.max(...activeHistory.value.map((h) => h.memory)) / (1024 * 1024 * 1024)).toFixed(2);
 });
 
-const avgNet = computed(() => {
-  if (!activeHistory.value.length) return "0.0 / 0.0 MB/s";
-  const rx = activeHistory.value.reduce((acc, h) => acc + (h.net_rx || 0), 0) / activeHistory.value.length;
-  const tx = activeHistory.value.reduce((acc, h) => acc + (h.net_tx || 0), 0) / activeHistory.value.length;
-  return `${(rx / (1024 * 1024)).toFixed(1)} / ${(tx / (1024 * 1024)).toFixed(1)} MB/s`;
-});
+// The history rows carry cumulative/bucketed byte counts in net_*/disk_*; the
+// *_rate fields are the per-second throughput the MB/s views need.
+const avgRatePair = (a, b) => {
+  const rows = activeHistory.value;
+  if (!rows.length) return "0.0 / 0.0 MB/s";
+  const mb = 1024 * 1024;
+  const first = rows.reduce((acc, h) => acc + (h[a] || 0), 0) / rows.length;
+  const second = rows.reduce((acc, h) => acc + (h[b] || 0), 0) / rows.length;
+  return `${(first / mb).toFixed(1)} / ${(second / mb).toFixed(1)} MB/s`;
+};
 
-const avgDisk = computed(() => {
-  if (!activeHistory.value.length) return "0.0 / 0.0 MB/s";
-  const r = activeHistory.value.reduce((acc, h) => acc + (h.disk_read || 0), 0) / activeHistory.value.length;
-  const w = activeHistory.value.reduce((acc, h) => acc + (h.disk_write || 0), 0) / activeHistory.value.length;
-  return `${(r / (1024 * 1024)).toFixed(1)} / ${(w / (1024 * 1024)).toFixed(1)} MB/s`;
-});
+const avgNet = computed(() => avgRatePair("net_rx_rate", "net_tx_rate"));
+
+const avgDisk = computed(() => avgRatePair("disk_read_rate", "disk_write_rate"));
 
 // applyCustomRange commits the picked custom start/end dates as the active filter.
 const applyCustomRange = () => {
-  if (!tempStart.value || !tempEnd.value) {
+  if (!DATE_RE.test(tempStart.value) || !DATE_RE.test(tempEnd.value)) {
     modalError.value = "Select both dates";
+    return;
+  }
+  if (tempStart.value > tempEnd.value) {
+    modalError.value = "The start date must be on or before the end date";
     return;
   }
   customStart.value = tempStart.value;
   customEnd.value = tempEnd.value;
   activeFilter.value = "custom";
+  previousFilter = "custom";
   showCustomModal.value = false;
   fetchData();
   updateUrl();
@@ -414,11 +451,17 @@ const applyCustomRange = () => {
 // syncStateFromUrl reads the range/start/end query params into local state.
 const syncStateFromUrl = () => {
   const { range, start, end } = route.query;
-  if (range) {
-    activeFilter.value = range === "custom" ? "custom" : parseInt(range);
+  if (range === "custom") {
+    if (typeof start === "string" && typeof end === "string" && DATE_RE.test(start) && DATE_RE.test(end) && start <= end) {
+      customStart.value = start;
+      customEnd.value = end;
+      activeFilter.value = "custom";
+    }
+  } else if (range) {
+    const hours = parseInt(range, 10);
+    if (filters.some((f) => f.value === hours)) activeFilter.value = hours;
   }
-  if (start) customStart.value = start;
-  if (end) customEnd.value = end;
+  previousFilter = activeFilter.value;
 };
 
 // updateUrl writes the active filter/custom range back into the URL query string.
@@ -435,7 +478,7 @@ const updateUrl = () => {
   router.replace({ query });
 };
 
-const makeChartOptions = (unit) => ({
+const makeChartOptions = (unit, showLegend = false) => ({
   responsive: true,
   maintainAspectRatio: false,
   animation: { duration: 1000, easing: "easeOutQuart" },
@@ -460,7 +503,10 @@ const makeChartOptions = (unit) => ({
     },
   },
   plugins: {
-    legend: { display: false },
+    legend: {
+      display: showLegend,
+      labels: { color: isDark.value ? "rgba(255, 255, 255, 0.6)" : "rgba(0, 0, 0, 0.6)", boxWidth: 12, font: { size: 10 } },
+    },
     tooltip: {
       backgroundColor: isDark.value ? "#0f172a" : "#ffffff",
       titleColor: isDark.value ? "rgba(255,255,255,0.5)" : "rgba(0,0,0,0.5)",
@@ -471,7 +517,7 @@ const makeChartOptions = (unit) => ({
       cornerRadius: 12,
       displayColors: false,
       callbacks: {
-        label: (item) => `${item.formattedValue} ${unit}`,
+        label: (item) => `${showLegend ? `${item.dataset.label}: ` : ""}${item.formattedValue} ${unit}`,
       },
     },
   },
@@ -483,8 +529,8 @@ const makeChartOptions = (unit) => ({
 
 const cpuChartOptions = computed(() => makeChartOptions("%"));
 const memChartOptions = computed(() => makeChartOptions("GB"));
-const netChartOptions = computed(() => makeChartOptions("MB/s"));
-const diskChartOptions = computed(() => makeChartOptions("MB/s"));
+const netChartOptions = computed(() => makeChartOptions("MB/s", true));
+const diskChartOptions = computed(() => makeChartOptions("MB/s", true));
 
 watch(
   () => sharedState.theme,
@@ -496,6 +542,9 @@ watch(
 // fetchData loads history, disk usage, and system info in parallel for the
 // active date range.
 const fetchData = async () => {
+  if (activeFilter.value === "custom" && !hasCustomRange()) return;
+  const seq = ++fetchSeq;
+  loading.value = true;
   try {
     let endpoint = "/api/system/history";
     if (activeFilter.value === "custom") {
@@ -507,37 +556,38 @@ const fetchData = async () => {
       endpoint += `&node_id=${encodeURIComponent(sharedState.localNodeId)}`;
     }
 
-    const token = secureStorage.getItem("token");
     const [resHist, resStore, resInfo] = await Promise.all([
-      apiFetch(endpoint, {
-        headers: { Authorization: `Bearer ${token}` },
-      }),
-      apiFetch("/api/system/storage", {
-        headers: { Authorization: `Bearer ${token}` },
-      }),
-      apiFetch("/api/system/info", {
-        headers: { Authorization: `Bearer ${token}` },
-      })
+      apiFetch(endpoint),
+      apiFetch("/api/system/storage"),
+      apiFetch("/api/system/info"),
     ]);
-    
+    if (seq !== fetchSeq || disposed) return;
+
     if (resHist.ok) {
       const data = await resHist.json();
+      if (seq !== fetchSeq || disposed) return;
       // Ensure history is sorted ascending (oldest first) for easier processing
-      history.value = data.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+      history.value = (Array.isArray(data) ? data : []).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+      loadError.value = "";
       updateCharts();
+    } else {
+      loadError.value = await getAPIError(resHist, `Failed to load system history (HTTP ${resHist.status}).`);
     }
-    
+
     if (resStore.ok) {
       const storeData = await resStore.json();
-      sysStorageUsed.value = storeData.used_bytes;
-      sysStorageTotal.value = storeData.total_bytes;
+      sysStorageUsed.value = storeData.used_bytes || 0;
+      sysStorageTotal.value = storeData.total_bytes || 0;
     }
 
     if (resInfo.ok) {
       systemInfo.value = await resInfo.json();
     }
   } catch (err) {
-    console.error(err); showToast('Error', 'An error occurred. Check console for details.', 'error');
+    if (seq !== fetchSeq || disposed) return;
+    loadError.value = "Failed to load system health. The server could not be reached.";
+  } finally {
+    if (seq === fetchSeq) loading.value = false;
   }
 };
 
@@ -550,11 +600,10 @@ const updateCharts = () => {
   let startTime;
   
   if (activeFilter.value === "custom") {
-    const start = new Date(customStart.value);
-    const end = new Date(customEnd.value);
-    end.setHours(23, 59, 59);
-    rangeHours = (end.getTime() - start.getTime()) / (1000 * 60 * 60);
-    startTime = start;
+    if (!hasCustomRange()) return;
+    const bounds = customBounds();
+    rangeHours = (bounds.end.getTime() - bounds.start.getTime()) / (1000 * 60 * 60);
+    startTime = bounds.start;
   } else {
     startTime = new Date(now.getTime() - rangeHours * 60 * 60 * 1000);
   }
@@ -594,10 +643,10 @@ const updateCharts = () => {
       // Use latest value in the bin
       timeline[binIndex].cpu = h.cpu;
       timeline[binIndex].mem = h.memory;
-      timeline[binIndex].net_rx = h.net_rx;
-      timeline[binIndex].net_tx = h.net_tx;
-      timeline[binIndex].disk_read = h.disk_read;
-      timeline[binIndex].disk_write = h.disk_write;
+      timeline[binIndex].net_rx = h.net_rx_rate;
+      timeline[binIndex].net_tx = h.net_tx_rate;
+      timeline[binIndex].disk_read = h.disk_read_rate;
+      timeline[binIndex].disk_write = h.disk_write_rate;
     }
   });
 
@@ -629,7 +678,7 @@ const updateCharts = () => {
     }]
   };
 
-  const toMB = (bytes) => bytes ? bytes / (1024 * 1024) : null;
+  const toMB = (bytes) => (bytes == null ? null : bytes / (1024 * 1024));
 
   chartData.value.net = {
     labels,
@@ -681,13 +730,25 @@ const updateCharts = () => {
 };
 
 watch([activeFilter, customStart, customEnd], () => {
+  if (activeFilter.value === "custom" && !hasCustomRange()) return;
   updateCharts();
   updateUrl();
 });
 
+useModalA11y(showCustomModal, customRef, cancelCustomRange);
+
 onMounted(() => {
   syncStateFromUrl();
   fetchData();
+  // Relative ranges slide forward with time, so refresh them periodically.
+  refreshTimer = setInterval(() => {
+    if (activeFilter.value !== "custom" && !document.hidden) fetchData();
+  }, 60000);
+});
+
+onUnmounted(() => {
+  disposed = true;
+  if (refreshTimer) clearInterval(refreshTimer);
 });
 </script>
 
@@ -708,6 +769,15 @@ onMounted(() => {
 
 .page-filter-pill.is-partial {
   opacity: 0.65;
+}
+
+.health-error {
+  padding: 0.85rem 1.1rem;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(var(--error-rgb), 0.35);
+  background: rgba(var(--error-rgb), 0.08);
+  color: var(--error);
+  font-size: 0.9rem;
 }
 
 .health-grid {

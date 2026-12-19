@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/moby/moby/client"
 )
@@ -29,6 +29,7 @@ type SystemDiskUsageResponse struct {
 	ImagesReclaimable     int64 `json:"images_reclaimable"`
 	ContainersCount       int   `json:"containers_count"`
 	ContainersSize        int64 `json:"containers_size"`
+	ContainersReclaimable int64 `json:"containers_reclaimable"`
 	VolumesCount          int   `json:"volumes_count"`
 	VolumesSize           int64 `json:"volumes_size"`
 	VolumesReclaimable    int64 `json:"volumes_reclaimable"`
@@ -49,18 +50,20 @@ func handleGETSystemDiskUsage(cli *client.Client) echo.HandlerFunc {
 		}
 
 		resp := SystemDiskUsageResponse{
+			LayersSize:            usage.Images.TotalSize,
 			ImagesCount:           int(usage.Images.TotalCount),
 			ImagesSize:            usage.Images.TotalSize,
 			ImagesReclaimable:     usage.Images.Reclaimable,
 			ContainersCount:       int(usage.Containers.TotalCount),
 			ContainersSize:        usage.Containers.TotalSize,
+			ContainersReclaimable: usage.Containers.Reclaimable,
 			VolumesCount:          int(usage.Volumes.TotalCount),
 			VolumesSize:           usage.Volumes.TotalSize,
 			VolumesReclaimable:    usage.Volumes.Reclaimable,
 			BuildCacheCount:       int(usage.BuildCache.TotalCount),
 			BuildCacheSize:        usage.BuildCache.TotalSize,
 			BuildCacheReclaimable: usage.BuildCache.Reclaimable,
-			TotalReclaimable:      usage.Images.Reclaimable + usage.Volumes.Reclaimable + usage.BuildCache.Reclaimable,
+			TotalReclaimable:      usage.Containers.Reclaimable + usage.Images.Reclaimable + usage.Volumes.Reclaimable + usage.BuildCache.Reclaimable,
 		}
 
 		return c.JSON(http.StatusOK, resp)
@@ -83,19 +86,22 @@ type SystemPruneResponse struct {
 	VolumesDeleted      []string `json:"volumes_deleted"`
 	NetworksDeleted     []string `json:"networks_deleted"`
 	BuildCacheReclaimed uint64   `json:"build_cache_reclaimed"`
+	Errors              []string `json:"errors,omitempty"`
 }
 
 func handlePOSTSystemPrune(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token := c.Get("user").(*jwt.Token)
-		userClaims := token.Claims.(*UserClaims)
-		if !userClaims.IsAdmin && !userClaims.CanDelete {
-			return c.JSON(http.StatusForbidden, map[string]string{"error": "Admin or delete permission required to prune system resources"})
+		userClaims, ok := resourcePruneCaller(c)
+		if !ok {
+			return nil
 		}
 
 		var req SystemPruneRequest
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid prune request"})
+		}
+		if !req.PruneContainers && !req.PruneImages && !req.PruneVolumes && !req.PruneNetworks && !req.PruneBuildCache {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Select at least one target to prune"})
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request().Context(), 2*time.Minute)
@@ -107,11 +113,17 @@ func handlePOSTSystemPrune(cli *client.Client) echo.HandlerFunc {
 			VolumesDeleted:    []string{},
 			NetworksDeleted:   []string{},
 		}
+		attempted := 0
+		fail := func(target string, err error) {
+			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", target, err))
+		}
 
 		// 1. Prune stopped containers
 		if req.PruneContainers {
-			cReport, err := cli.ContainerPrune(ctx, client.ContainerPruneOptions{})
-			if err == nil {
+			attempted++
+			if cReport, err := cli.ContainerPrune(ctx, client.ContainerPruneOptions{}); err != nil {
+				fail("containers", err)
+			} else {
 				resp.ContainersDeleted = cReport.Report.ContainersDeleted
 				resp.SpaceReclaimedBytes += cReport.Report.SpaceReclaimed
 			}
@@ -119,12 +131,13 @@ func handlePOSTSystemPrune(cli *client.Client) echo.HandlerFunc {
 
 		// 2. Prune images
 		if req.PruneImages {
+			attempted++
+			// Docker prunes dangling images only unless dangling=false is explicit.
 			pruneFilters := make(client.Filters)
-			if !req.All {
-				pruneFilters.Add("dangling", "true")
-			}
-			iReport, err := cli.ImagePrune(ctx, client.ImagePruneOptions{Filters: pruneFilters})
-			if err == nil {
+			pruneFilters.Add("dangling", fmt.Sprint(!req.All))
+			if iReport, err := cli.ImagePrune(ctx, client.ImagePruneOptions{Filters: pruneFilters}); err != nil {
+				fail("images", err)
+			} else {
 				for _, img := range iReport.Report.ImagesDeleted {
 					if img.Deleted != "" {
 						resp.ImagesDeleted = append(resp.ImagesDeleted, img.Deleted)
@@ -138,8 +151,10 @@ func handlePOSTSystemPrune(cli *client.Client) echo.HandlerFunc {
 
 		// 3. Prune volumes
 		if req.PruneVolumes {
-			vReport, err := cli.VolumePrune(ctx, client.VolumePruneOptions{})
-			if err == nil {
+			attempted++
+			if vReport, err := cli.VolumePrune(ctx, client.VolumePruneOptions{}); err != nil {
+				fail("volumes", err)
+			} else {
 				resp.VolumesDeleted = vReport.Report.VolumesDeleted
 				resp.SpaceReclaimedBytes += vReport.Report.SpaceReclaimed
 			}
@@ -147,22 +162,35 @@ func handlePOSTSystemPrune(cli *client.Client) echo.HandlerFunc {
 
 		// 4. Prune unused networks
 		if req.PruneNetworks {
-			nReport, err := cli.NetworkPrune(ctx, client.NetworkPruneOptions{})
-			if err == nil {
+			attempted++
+			if nReport, err := cli.NetworkPrune(ctx, client.NetworkPruneOptions{}); err != nil {
+				fail("networks", err)
+			} else {
 				resp.NetworksDeleted = nReport.Report.NetworksDeleted
 			}
 		}
 
 		// 5. Prune build cache
 		if req.PruneBuildCache {
-			bcReport, err := cli.BuildCachePrune(ctx, client.BuildCachePruneOptions{})
-			if err == nil {
+			attempted++
+			if bcReport, err := cli.BuildCachePrune(ctx, client.BuildCachePruneOptions{}); err != nil {
+				fail("build cache", err)
+			} else {
 				resp.BuildCacheReclaimed = bcReport.Report.SpaceReclaimed
 				resp.SpaceReclaimedBytes += bcReport.Report.SpaceReclaimed
 			}
 		}
 
-		logAudit(userClaims.ID, userClaims.Username, "SYSTEM_PRUNE", "System", "Success", fmt.Sprintf("Reclaimed %d bytes of disk space", resp.SpaceReclaimedBytes))
+		if len(resp.Errors) == attempted {
+			logAudit(userClaims.ID, userClaims.Username, "SYSTEM_PRUNE", "System", "Failed", strings.Join(resp.Errors, "; "))
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Prune failed: " + strings.Join(resp.Errors, "; ")})
+		}
+
+		status, detail := "Success", fmt.Sprintf("Reclaimed %d bytes of disk space", resp.SpaceReclaimedBytes)
+		if len(resp.Errors) > 0 {
+			status, detail = "Partial", detail+"; "+strings.Join(resp.Errors, "; ")
+		}
+		logAudit(userClaims.ID, userClaims.Username, "SYSTEM_PRUNE", "System", status, detail)
 
 		return c.JSON(http.StatusOK, resp)
 	}

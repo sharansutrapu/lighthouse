@@ -38,6 +38,8 @@ export function useContainerEditor(containerId, { api = editorApi, debounceMs = 
   let timer = null;
   let sequence = 0;
   let controller = null;
+  let loadSeq = 0;
+  let loadedFor = '';
 
   const editable = computed(() => !!s.info && s.info.editable === true);
   const draft = computed(() => (s.form ? specFromForm(s.form) : null));
@@ -122,10 +124,27 @@ export function useContainerEditor(containerId, { api = editorApi, debounceMs = 
   );
 
   async function load() {
-    s.loading = true;
+    const mine = ++loadSeq;
+    const id = containerId();
+    // Reloading the container being edited (after an apply or a rename) happens
+    // in the background: the form stays on screen. Another container starts clean.
+    const background = !!s.form && loadedFor === id;
+    if (!background) {
+      cancelInFlight();
+      s.form = null;
+      s.info = null;
+      s.baseline = null;
+      s.baselineKey = '';
+      s.plan = null;
+      s.planKey = '';
+      s.planning = false;
+      s.planError = null;
+      s.loading = true;
+    }
     s.loadError = '';
     s.loadStatus = 0;
-    const res = await api.getSpec(containerId());
+    const res = await api.getSpec(id);
+    if (mine !== loadSeq) return false; // a newer load has taken over
     s.loading = false;
     if (!res.ok || !res.data?.spec) {
       s.loadStatus = res.status;
@@ -134,6 +153,7 @@ export function useContainerEditor(containerId, { api = editorApi, debounceMs = 
     }
     const { spec, ...info } = res.data;
     clearPlan();
+    loadedFor = id;
     s.info = info;
     s.baseline = spec;
     s.form = formFromSpec(spec);
@@ -176,6 +196,7 @@ export function useContainerEditor(containerId, { api = editorApi, debounceMs = 
   }
 
   function stop() {
+    loadSeq += 1;
     cancelInFlight();
     stopWatching();
   }

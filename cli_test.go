@@ -55,6 +55,8 @@ func TestDispatchCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to insert user: %v", err)
 	}
+	// The CLI opens the file itself; Windows cannot share it with this handle.
+	_ = db.DB.Close()
 
 	tests := []struct {
 		args     []string
@@ -121,13 +123,22 @@ func TestPrintVersion(t *testing.T) {
 
 func TestPrintConfig(t *testing.T) {
 	os.Setenv("EXCLUDE_CONTAINERS", "test")
-	os.Setenv("SECRET_KEY", "secret")
+	os.Setenv("SECRET_KEY", "0123456789abcdef0123456789abcdef")
 	out := captureOutput(printConfig)
 	if !strings.Contains(out, "test") {
 		t.Errorf("expected EXCLUDE_CONTAINERS in output")
 	}
 	if !strings.Contains(out, "secret_key           (set)") {
 		t.Errorf("expected secret key set in output")
+	}
+	if strings.Contains(out, "0123456789abcdef") {
+		t.Errorf("secret key must never be printed")
+	}
+
+	os.Setenv("SECRET_KEY", "change-me")
+	out = captureOutput(printConfig)
+	if strings.Contains(out, "secret_key           (set)") {
+		t.Errorf("a placeholder SECRET_KEY must not be reported as set")
 	}
 
 	os.Unsetenv("EXCLUDE_CONTAINERS")
@@ -136,8 +147,8 @@ func TestPrintConfig(t *testing.T) {
 	if !strings.Contains(out, "(empty — lighthouse self still hidden)") {
 		t.Errorf("expected empty exclude containers in output")
 	}
-	if !strings.Contains(out, "(default — change in production)") {
-		t.Errorf("expected default secret key in output")
+	if !strings.Contains(out, "(not set — a random key is generated") {
+		t.Errorf("expected generated secret key notice in output")
 	}
 
 	// Test boolEnv fallback

@@ -3,7 +3,7 @@
     <section v-for="group in groups" :key="group.id" class="ce-group" :aria-label="`${group.label} changes`">
       <h3>
         {{ group.label }}
-        <span class="badge" :class="severityClass(group.risk)">{{ group.risk }}</span>
+        <span v-if="group.risk" class="badge" :class="severityClass(group.risk)">{{ group.risk }}</span>
       </h3>
       <ul class="ce-change-list">
         <li v-for="change in group.changes" :key="change.path" class="ce-change" :class="`risk-${change.risk}`">

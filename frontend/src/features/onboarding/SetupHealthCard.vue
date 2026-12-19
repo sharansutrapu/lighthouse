@@ -12,20 +12,22 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../_shared/api.js'
 
 const completed = ref(0)
 const total = ref(0)
 const dismissed = ref(true)
 const visible = computed(() => !dismissed.value && total.value > 0 && completed.value < total.value)
+const controller = new AbortController()
 
 onMounted(async () => {
-  const res = await api('/api/setup/status')
+  const res = await api('/api/setup/status', { signal: controller.signal })
   if (res.ok) {
     completed.value = res.data?.completed || 0
     total.value = res.data?.total || 0
     dismissed.value = !!res.data?.dismissed
   }
 })
+onUnmounted(() => controller.abort())
 </script>

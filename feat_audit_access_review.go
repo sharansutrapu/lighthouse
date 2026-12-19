@@ -46,22 +46,22 @@ type accessReviewContainerRef struct {
 }
 
 type accessReviewUserEntry struct {
-	UserID                  uint                       `json:"user_id"`
-	Username                string                     `json:"username"`
-	Email                   string                     `json:"email"`
-	IsActive                bool                       `json:"is_active"`
-	IsAdmin                 bool                       `json:"is_admin"`
-	IsRestrictedAccess      bool                       `json:"is_restricted_access"`
-	TeamID                  *uint                      `json:"team_id"`
-	TeamName                string                     `json:"team_name,omitempty"`
-	EffectiveActions        map[string]bool            `json:"effective_actions"`
-	ShellPermission         bool                       `json:"shell_permission"`
-	EffectivePatterns       []string                   `json:"effective_patterns"`
-	ResolvedContainers      []accessReviewContainerRef `json:"resolved_containers"`
-	ResolvedContainerCount  int                        `json:"resolved_container_count"`
-	PATCount                int                        `json:"pat_count"`
-	PATScopes               []string                   `json:"pat_scopes"`
-	LastLoginAt             *time.Time                 `json:"last_login_at"`
+	UserID                 uint                       `json:"user_id"`
+	Username               string                     `json:"username"`
+	Email                  string                     `json:"email"`
+	IsActive               bool                       `json:"is_active"`
+	IsAdmin                bool                       `json:"is_admin"`
+	IsRestrictedAccess     bool                       `json:"is_restricted_access"`
+	TeamID                 *uint                      `json:"team_id"`
+	TeamName               string                     `json:"team_name,omitempty"`
+	EffectiveActions       map[string]bool            `json:"effective_actions"`
+	ShellPermission        bool                       `json:"shell_permission"`
+	EffectivePatterns      []string                   `json:"effective_patterns"`
+	ResolvedContainers     []accessReviewContainerRef `json:"resolved_containers"`
+	ResolvedContainerCount int                        `json:"resolved_container_count"`
+	PATCount               int                        `json:"pat_count"`
+	PATScopes              []string                   `json:"pat_scopes"`
+	LastLoginAt            *time.Time                 `json:"last_login_at"`
 }
 
 type accessReviewReport struct {
@@ -71,6 +71,10 @@ type accessReviewReport struct {
 	Users             []accessReviewUserEntry `json:"users"`
 }
 
+// accessReviewStartDelay is the pause before the first weekly-snapshot check;
+// tests shorten it.
+var accessReviewStartDelay = 20 * time.Second
+
 func runAccessReviewWorker(ctx context.Context, cli *client.Client) {
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
@@ -78,7 +82,7 @@ func runAccessReviewWorker(ctx context.Context, cli *client.Client) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(20 * time.Second):
+	case <-time.After(accessReviewStartDelay):
 		maybeCaptureWeeklyAccessReviewSnapshot(ctx, cli, time.Now().UTC())
 	}
 
@@ -142,6 +146,27 @@ func pruneAccessReviewSnapshots(keep int) {
 	db.GormDB.Where("id IN ?", toDelete).Delete(&AccessReviewSnapshot{})
 }
 
+// parseAccessReviewTime reads a timestamp produced by MAX() over a time column,
+// which SQLite returns as text in its storage format.
+func parseAccessReviewTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessReviewReport, error) {
 	if db.GormDB == nil {
 		return nil, errors.New("database not initialized")
@@ -188,7 +213,8 @@ func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessRe
 		}
 	}
 
-	// Collect last login per user across sessions, OIDC identities, and audit logs.
+	// Last login per user across sessions, OIDC identities, and audit logs; the
+	// newest row per user is computed in the database, never every row.
 	lastLogins := map[uint]time.Time{}
 	recordLogin := func(uid uint, ts time.Time) {
 		if uid == 0 || ts.IsZero() {
@@ -198,28 +224,32 @@ func buildAccessReviewReport(ctx context.Context, cli *client.Client) (*accessRe
 			lastLogins[uid] = ts.UTC()
 		}
 	}
-
-	var sessions []UserSession
+	type userLastSeen struct {
+		UserID uint
+		At     string
+	}
+	newest := func(model interface{}, column string, where string, args ...interface{}) {
+		var rows []userLastSeen
+		q := db.GormDB.Model(model).Select("user_id AS user_id, MAX(" + column + ") AS at").Group("user_id")
+		if where != "" {
+			q = q.Where(where, args...)
+		}
+		if err := q.Scan(&rows).Error; err != nil {
+			return
+		}
+		for _, r := range rows {
+			if ts, ok := parseAccessReviewTime(r.At); ok {
+				recordLogin(r.UserID, ts)
+			}
+		}
+	}
 	if db.GormDB.Migrator().HasTable(&UserSession{}) {
-		_ = db.GormDB.Select("user_id", "created_at", "last_used_at").Find(&sessions).Error
-		for _, s := range sessions {
-			recordLogin(s.UserID, s.CreatedAt)
-		}
+		newest(&UserSession{}, "created_at", "")
 	}
-	var idents []UserIdentity
 	if db.GormDB.Migrator().HasTable(&UserIdentity{}) {
-		_ = db.GormDB.Select("user_id", "last_login_at").Find(&idents).Error
-		for _, id := range idents {
-			recordLogin(id.UserID, id.LastLoginAt)
-		}
+		newest(&UserIdentity{}, "last_login_at", "")
 	}
-	var loginAudits []db.AuditLog
-	_ = db.GormDB.Select("user_id", "timestamp").
-		Where("action = ? AND status = ?", auditActionLogin, "Success").
-		Find(&loginAudits).Error
-	for _, a := range loginAudits {
-		recordLogin(a.UserID, a.Timestamp)
-	}
+	newest(&db.AuditLog{}, "timestamp", "action = ? AND status = ?", auditActionLogin, "Success")
 
 	entries := make([]accessReviewUserEntry, 0, len(users))
 	for _, u := range users {

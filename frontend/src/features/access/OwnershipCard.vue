@@ -82,12 +82,13 @@ const repoUrl = computed(() => safeHttpUrl(projectLink.value?.repo_url));
 const dashboardUrl = computed(() => safeHttpUrl(projectLink.value?.dashboard_url));
 
 const load = async () => {
+  // Bumped first, so an answer for the previous container can no longer apply.
+  const seq = ++requestSeq;
   const name = props.container?.name;
   if (!name) {
     state.value = 'hidden';
     return;
   }
-  const seq = ++requestSeq;
   state.value = 'loading';
   const query = new URLSearchParams({ kind: 'container', name });
   if (nodeId.value) query.set('node_id', nodeId.value);

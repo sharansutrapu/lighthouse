@@ -1,8 +1,20 @@
-.PHONY: dev build install clean
+.PHONY: dev build install docker-build up down clean test cover
+
+# test runs the backend and frontend suites; cover also enforces the coverage
+# minimums from .github/coverage-thresholds.json, exactly as CI does.
+test:
+	@go test ./... -count=1
+	@pnpm run --prefix frontend test
+
+cover:
+	@go test ./... -count=1 -coverprofile=coverage.out | tee coverage.txt
+	@node --test scripts/*.test.mjs
+	@node scripts/check-go-coverage.mjs coverage.txt
+	@pnpm run --prefix frontend test:coverage
 
 dev:
 	@echo "Starting development server..."
-	@go run . & pnpm run --prefix frontend dev
+	@DB_PATH=$${DB_PATH:-./lighthouse.db} go run . & pnpm run --prefix frontend dev
 
 build:
 	@echo "Building frontend..."
@@ -21,14 +33,13 @@ docker-build:
 	@docker build -t lighthouse:latest .
 
 up:
-	@echo "Starting LightHouse and test containers..."
-	@touch lighthouse.db
-	@docker-compose up --build -d
+	@echo "Starting LightHouse..."
+	@docker compose up --build -d
 
 down:
 	@echo "Stopping containers..."
-	@docker-compose down
+	@docker compose down
 
 clean:
-	@rm -rf lighthouse frontend/dist
+	@rm -rf lighthouse frontend/dist coverage.out coverage.txt
 	@echo "Cleaned up."

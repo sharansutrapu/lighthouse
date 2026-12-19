@@ -238,6 +238,9 @@ func (b *ingestBuffer) addStat(stat db.Stat) {
 	b.mu.Lock()
 	if !b.active {
 		b.mu.Unlock()
+		if db.GormDB == nil {
+			return
+		}
 		if err := db.GormDB.Create(&stat).Error; err != nil {
 			log.Printf("[Hub] Failed to save container metrics from %s: %v", logSafe(stat.NodeID, 64), err)
 		}
@@ -263,6 +266,9 @@ func (b *ingestBuffer) addSystem(stat db.SystemStat) {
 	b.mu.Lock()
 	if !b.active {
 		b.mu.Unlock()
+		if db.GormDB == nil {
+			return
+		}
 		if err := db.GormDB.Create(&stat).Error; err != nil {
 			log.Printf("[Hub] Failed to save system metrics from %s: %v", logSafe(stat.NodeID, 64), err)
 		}

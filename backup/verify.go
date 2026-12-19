@@ -43,7 +43,7 @@ const maxDetailLen = 4000
 // RecordVerification stores the outcome of a restore test.
 func RecordVerification(v *BackupVerification) error {
 	if len(v.Detail) > maxDetailLen {
-		v.Detail = v.Detail[:maxDetailLen]
+		v.Detail = strings.ToValidUTF8(v.Detail[:maxDetailLen], "")
 	}
 	return db.GormDB.Create(v).Error
 }
@@ -66,11 +66,11 @@ func LatestVerifications() (map[string]BackupVerification, error) {
 
 // LastVerification returns the most recent restore test, or nil.
 func LastVerification() *BackupVerification {
-	var v BackupVerification
-	if err := db.GormDB.Order("checked_at desc, id desc").First(&v).Error; err != nil {
+	var rows []BackupVerification
+	if err := db.GormDB.Order("checked_at desc, id desc").Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
 		return nil
 	}
-	return &v
+	return &rows[0]
 }
 
 // NewestVerifiedKey is the backup the most recent successful restore test
@@ -79,11 +79,11 @@ func NewestVerifiedKey() string {
 	if db.GormDB == nil {
 		return ""
 	}
-	var v BackupVerification
-	if err := db.GormDB.Where("result = ?", ResultOK).Order("checked_at desc, id desc").First(&v).Error; err != nil {
+	var rows []BackupVerification
+	if err := db.GormDB.Where("result = ?", ResultOK).Order("checked_at desc, id desc").Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
 		return ""
 	}
-	return v.BackupKey
+	return rows[0].BackupKey
 }
 
 // PruneVerifications keeps at most keep records and none older than maxAge.
@@ -179,7 +179,8 @@ func fetchAndCheck(ctx context.Context, store ObjectStore, bucket, key string, v
 	if store == nil {
 		return ck, errors.New("no backup destination is configured")
 	}
-	if _, ok := ParseObjectName(key); !ok {
+	entry, ok := ParseObjectName(key)
+	if !ok {
 		return ck, fmt.Errorf("%q is not a LightHouse backup", key)
 	}
 	if v == nil {
@@ -205,6 +206,11 @@ func fetchAndCheck(ctx context.Context, store ObjectStore, bucket, key string, v
 	head, _ := br.Peek(8)
 
 	var plain io.Reader = br
+	if entry.Encrypted && !vault.HasStreamMagic(head) {
+		// An encrypted backup swapped for a plain archive would otherwise be
+		// accepted without any authentication.
+		return ck, errors.New("the backup is named as encrypted but its content is not: it may have been replaced")
+	}
 	if vault.HasStreamMagic(head) {
 		ck.Encrypted = true
 		if v == nil {

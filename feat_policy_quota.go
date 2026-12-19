@@ -11,7 +11,6 @@ import (
 
 	"lighthouse/db"
 
-	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -236,7 +235,7 @@ func policyCheckQuota(ctx context.Context, cli *client.Client, claims *UserClaim
 	return check
 }
 
-// policyEvaluateQuotaDelta checks whether an in-place/recreate container edit
+// policyCheckUpdateQuota checks whether an in-place/recreate container edit
 // increases resource usage past the team's quota.
 func policyCheckUpdateQuota(ctx context.Context, cli *client.Client, claims *UserClaims, oldW, newW PolicyWorkload) *PolicyQuotaCheck {
 	if db.GormDB == nil {
@@ -298,7 +297,7 @@ func policyCheckUpdateQuota(ctx context.Context, cli *client.Client, claims *Use
 	return check
 }
 
-// policySummaryQuotaNote formats quota check failures into policy violations.
+// policyQuotaViolations formats quota check failures into policy violations.
 func policyQuotaViolations(q *PolicyQuotaCheck) []PolicyViolation {
 	if q == nil || q.Allowed {
 		return nil
@@ -317,6 +316,3 @@ func policyQuotaViolations(q *PolicyQuotaCheck) []PolicyViolation {
 	}
 	return out
 }
-
-// Ensure container package import is used cleanly even if HostConfig helpers evolve.
-var _ = container.MountPoint{}

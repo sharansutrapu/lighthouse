@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"lighthouse/db"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v4"
 )
 
@@ -427,6 +429,10 @@ func TestRequestHostAllowed(t *testing.T) {
 }
 
 func TestIsWebOriginAllowed(t *testing.T) {
+	prevOrigins, prevProxy := allowedOrigins, TrustProxy
+	allowedOrigins, TrustProxy = nil, false
+	t.Cleanup(func() { allowedOrigins, TrustProxy = prevOrigins, prevProxy })
+
 	req := httptest.NewRequest("GET", "http://example.com", nil)
 
 	req.Header.Set("Origin", "http://example.com")
@@ -466,6 +472,8 @@ func TestIsWebHTTPClientAllowed(t *testing.T) {
 }
 
 func TestIsClientAccessAllowed(t *testing.T) {
+	prev := ClientAccessEnabled
+	defer func() { ClientAccessEnabled = prev }()
 	ClientAccessEnabled = false
 	if !isClientAccessAllowed(nil) {
 		t.Error("Expected true")
@@ -481,6 +489,8 @@ func TestIsClientAccessAllowed(t *testing.T) {
 }
 
 func TestIsWSAccessAllowed(t *testing.T) {
+	prev := ClientAccessEnabled
+	defer func() { ClientAccessEnabled = prev }()
 	ClientAccessEnabled = false
 	if !isWSAccessAllowed(nil) {
 		t.Error("Expected true")
@@ -495,6 +505,8 @@ func TestIsWSAccessAllowed(t *testing.T) {
 }
 
 func TestClientAccessConfig(t *testing.T) {
+	prev := ClientAccessEnabled
+	defer func() { ClientAccessEnabled = prev }()
 	ClientAccessEnabled = true
 	cfg := clientAccessConfig()
 	if cfg["enabled"] != true {
@@ -1090,6 +1102,43 @@ func TestUpgradeAuthenticatedWS(t *testing.T) {
 		t.Logf("upgrade succeeded")
 	} else {
 		t.Logf("upgrade returned error (expected in mock): %v", err)
+	}
+}
+
+func TestUpgradeAuthenticatedWS_LimitsInboundMessages(t *testing.T) {
+	prev := ClientAccessEnabled
+	ClientAccessEnabled = false
+	defer func() { ClientAccessEnabled = prev }()
+
+	e := echo.New()
+	readErr := make(chan error, 1)
+	e.GET("/ws", func(c echo.Context) error {
+		ws, err := upgradeAuthenticatedWS(c)
+		if err != nil {
+			return err
+		}
+		defer ws.Close()
+		_, _, err = ws.ReadMessage()
+		readErr <- err
+		return nil
+	})
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.WriteMessage(websocket.TextMessage, make([]byte, wsMaxInboundBytes+1))
+
+	select {
+	case err := <-readErr:
+		if !errors.Is(err, websocket.ErrReadLimit) {
+			t.Errorf("expected the oversized message to hit the read limit, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never rejected the oversized message")
 	}
 }
 

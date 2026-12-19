@@ -21,7 +21,9 @@ export default {
     {
       to: '/recycle-bin',
       label: 'Recycle Bin',
-      section: 'admin',
+      // Any signed-in user may open the bin (the server filters the rows), and the
+      // sidebar's admin section is only shown to administrators.
+      section: 'main',
       visible: (user) => canViewRecycleBin(user),
       elements: [
         { tag: 'polyline', attrs: { points: '3 6 5 6 21 6' } },

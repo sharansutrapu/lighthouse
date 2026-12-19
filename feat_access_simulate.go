@@ -309,7 +309,7 @@ func lintPatterns(patterns []visibilityPattern, unrestricted bool, containers []
 		}
 		if !universal && p.Compiled != nil && p.Compiled.MatchString("lighthouse") {
 			add(lintFinding{Code: "platform", Severity: "warn", Pattern: p.Raw,
-				Message: fmt.Sprintf("%q matches the LightHouse platform container: an account with it can view that container's details and logs (starting, stopping, shell and files stay blocked).", p.Raw)})
+				Message: fmt.Sprintf("%q matches the LightHouse platform container: an account with it can view that container's details (logs, scans, starting, stopping, shell and files stay blocked).", p.Raw)})
 		}
 	}
 	if !unrestricted && usable == 0 {

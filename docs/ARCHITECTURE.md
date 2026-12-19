@@ -53,7 +53,13 @@ volume, and network lists are aggregated across connected nodes; each resource
 retains its owning `node_id`, and destructive operations are sent only to the
 selected node. Per-container live-stat charts remain local-only, while metric
 samples pushed by spokes are available to hub-level history and health views.
-GitOps execution remains local to the hub. Standalone mode retains the existing
+GitOps projects clone and validate their repository on the hub. A project with
+a target node sends its rendered compose file to that spoke (the `compose_up`
+capability, which needs the docker CLI with the compose plugin on the spoke),
+so such projects should use images, named volumes and absolute paths rather
+than relative bind mounts or build contexts. A spoke without the capability
+leaves the project in the `spoke_upgrade_required` state. Projects without a
+target node deploy on the hub. Standalone mode retains the existing
 single-host interface.
 
 #### Control protocol
@@ -82,8 +88,14 @@ not guaranteed to be understood by an older hub.
 #### Failure handling
 
 `HUB_URL` accepts HTTP(S) and WS(S) addresses, with an optional reverse-proxy
-path prefix. Credentials belong in `HUB_TOKEN`, not in the URL. Each node
-must have a stable, unique `NODE_NAME`.
+path prefix. Credentials belong in `HUB_TOKEN`, not in the URL (URLs with
+embedded credentials or fragments are rejected). A spoke refuses to send its
+token over plain `http://`/`ws://` to a non-loopback host unless
+`HUB_ALLOW_INSECURE_WS=true`, so use
+`https://` or `wss://` outside a trusted network. Each node must have a stable,
+unique `NODE_NAME`. A hub started with `HUB_REQUIRE_NODE_TOKENS=true` refuses
+the shared `HUB_TOKEN` and accepts only per-node tokens enrolled by an
+administrator.
 
 The hub serializes writes separately for each spoke and bounds them with a
 10-second write deadline. A failed write closes the transport so the spoke
@@ -106,14 +118,14 @@ quiet Docker streams when their browser disconnects.
 
 ### 1. The Backend (Go)
 The backend is the core of the application. It handles:
-- **Authentication**: JWT-based auth with `SECRET_KEY` signing, and OAuth 2.0 integrations (Google SSO).
+- **Authentication**: JWT-based auth with `SECRET_KEY` signing, server-side sessions, optional TOTP multi-factor authentication, personal access tokens, and single sign-on through Google OAuth or any OpenID Connect provider (see [SECURITY.md](SECURITY.md)).
 - **RBAC Enforcement**: Middleware that validates every request against user permissions stored in the database.
 - **Docker Interaction**: Communicates with the local Docker daemon via the standard Moby SDK.
 - **Real-time Streaming**: Efficiently tails Docker logs and streams them to the client via WebSockets.
-- **GitOps Management**: Clones remote Git repositories and orchestrates deployments using `docker compose` in isolated workspaces.
-- **Security Scanning**: Integrates with Trivy to execute localized image vulnerability scans directly against the Docker daemon.
+- **GitOps Management**: Clones remote Git repositories (or takes inline compose content) and orchestrates deployments using `docker compose` in isolated per-project workspaces, on the hub or on a target spoke.
+- **Security Scanning**: Exports each image through the Docker API and scans the tar with a pinned Trivy container that has no network and no Docker socket access; results, SBOMs, VEX suppressions and EPSS/KEV prioritisation are stored by the `scanner` package.
 - **Alerting Engine** (`alerts/`): Evaluates customizable rules against Docker events, container log lines and CPU/memory/disk metrics (on a hub also against the containers and nodes that spokes report), groups bursts, applies cooldowns, maintenance windows and silences, files alerts into incidents, and delivers what is left to Slack, Teams, Google Chat, webhooks, email, ntfy, Telegram, Discord and Pushover with one delivery record per destination.
-- **Cloud Backups**: Natively pushes scheduled `lighthouse.db` backups to AWS S3, Google Cloud Storage, or Azure Blob Storage.
+- **Cloud Backups**: Natively pushes scheduled `lighthouse.db` backups to AWS S3 (or S3-compatible storage such as MinIO), Google Cloud Storage, or Azure Blob Storage.
 - **Log Archival**: Compresses and archives container log streams to cold cloud storage.
 - **MCP Server (AI Integration)**: Serves a Model Context Protocol server over HTTP Server-Sent Events (SSE) to allow AI agents secure, RBAC-filtered access to Docker operations.
 - **Fleet Posture**: A worker re-evaluates the Docker host, every container and every image in use every 15 minutes, and a single container whenever it is created, started or updated. About 28 rules (`PH-001`…) read plain *facts* distilled from `docker inspect`/`docker info` and stored scan results; findings are persisted (`posture_findings`, open → fixed, or accepted for up to 90 days), scored 0-100 (`round(100·e^(−points/60))`) with a daily/on-change trend (`posture_snapshots`, 180 days), and critical/high ones feed the Attention Inbox. Safe fixes are operations (`container.set_limits`, `container.set_restart_policy`).

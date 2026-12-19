@@ -25,3 +25,22 @@ export function computeWizardProgress(steps = []) {
     percent: Math.round((completed / steps.length) * 100),
   }
 }
+
+// setupStepRoute maps the route a setup step reports to a page that exists in
+// the app: the backend points password and settings steps at "/settings",
+// which is served by the account page and the admin control center.
+export function setupStepRoute(step) {
+  if (!step?.route) return ''
+  if (step.route !== '/settings') return step.route
+  return step.id === 'admin_account' ? '/account' : '/admin'
+}
+
+// sortDoctorChecks lists failures first, then warnings, info and passes, so the
+// problems are at the top; checks of equal severity keep their order.
+export function sortDoctorChecks(checks = []) {
+  const rank = { fail: 0, warn: 1, info: 2, pass: 3 }
+  return checks
+    .map((c, i) => [c, i])
+    .sort((a, b) => (rank[a[0].status] ?? 2) - (rank[b[0].status] ?? 2) || a[1] - b[1])
+    .map(([c]) => c)
+}

@@ -1,12 +1,18 @@
 package archival
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,420 +20,347 @@ import (
 	"lighthouse/db"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// mockProvider implements backup.StorageProvider for testing
-type mockProvider struct {
-	UploadCalled bool
-	Bucket       string
-	ObjectName   string
+// captureProvider implements backup.StorageProvider and keeps what was uploaded.
+type captureProvider struct {
+	err     error
+	uploads []upload
 }
 
-func (m *mockProvider) Upload(ctx context.Context, bucket, objectName, filePath string) error {
-	m.UploadCalled = true
-	m.Bucket = bucket
-	m.ObjectName = objectName
+type upload struct {
+	Bucket, Object string
+	Data           []byte
+}
+
+func (c *captureProvider) Upload(_ context.Context, bucket, objectName, filePath string) error {
+	if c.err != nil {
+		return c.err
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	c.uploads = append(c.uploads, upload{bucket, objectName, data})
 	return nil
 }
 
-func TestExtractContainers(t *testing.T) {
-	// Test basic extraction
-	input := []interface{}{
-		map[string]interface{}{"Id": "12345", "Names": []interface{}{"/test"}},
-	}
-
-	containers := extractContainers(input)
-	assert.Len(t, containers, 1)
-	assert.Equal(t, "12345", containers[0]["Id"])
+func gunzip(t *testing.T, data []byte) []byte {
+	t.Helper()
+	gr, err := gzip.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	out, err := io.ReadAll(gr)
+	require.NoError(t, err)
+	return out
 }
 
-func TestArchiveMetrics(t *testing.T) {
-	err := db.InitDB(":memory:")
-	assert.NoError(t, err)
+// isolateTempDir points os.TempDir at a fresh directory so a test can see
+// whether the archiver leaves files behind.
+func isolateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+	return dir
+}
 
-	// Insert test data
+func TestArchiveMetrics_ArchivesExactlyTheWindow(t *testing.T) {
+	require.NoError(t, db.InitDB(":memory:"))
+	tmp := isolateTempDir(t)
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	end := start.Add(30 * time.Minute)
+	for _, s := range []db.Stat{
+		{ContainerID: "before", Timestamp: start.Add(-time.Minute)},
+		{ContainerID: "at-start", Timestamp: start},
+		{ContainerID: "inside", Timestamp: start.Add(time.Minute), CPU: 50},
+		{ContainerID: "at-end", Timestamp: end},
+		{ContainerID: "after", Timestamp: end.Add(time.Minute)},
+	} {
+		require.NoError(t, db.GormDB.Create(&s).Error)
+	}
+	require.NoError(t, db.GormDB.Create(&db.SystemStat{Timestamp: start.Add(time.Minute), CPU: 7}).Error)
+	require.NoError(t, db.GormDB.Create(&db.SystemStat{Timestamp: end.Add(time.Minute)}).Error)
+
+	provider := &captureProvider{}
+	require.NoError(t, archiveMetrics(context.Background(), provider, "test-bucket", "2026-01-01", "2026-01-01_00-00-00", start, end))
+
+	require.Len(t, provider.uploads, 1)
+	up := provider.uploads[0]
+	assert.Equal(t, "test-bucket", up.Bucket)
+	assert.Equal(t, "metrics/2026-01-01/metrics_2026-01-01_00-00-00.jsonl.gz", up.Object)
+
+	var seen []string
+	for _, line := range strings.Split(strings.TrimSpace(string(gunzip(t, up.Data))), "\n") {
+		var rec struct {
+			Type string `json:"type"`
+			Data struct {
+				ContainerID string  `json:"container_id"`
+				CPU         float64 `json:"cpu"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &rec), line)
+		seen = append(seen, rec.Type+":"+rec.Data.ContainerID)
+	}
+	assert.ElementsMatch(t, []string{"container:inside", "container:at-end", "system:"}, seen,
+		"a row at the window start belongs to the previous window and is not archived twice")
+
+	left, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	assert.Empty(t, left, "the temporary archive is removed")
+}
+
+func TestArchiveMetrics_AnEmptyWindowUploadsNothing(t *testing.T) {
+	require.NoError(t, db.InitDB(":memory:"))
+	provider := &captureProvider{}
+	require.NoError(t, archiveMetrics(context.Background(), provider, "b", "d", "t", time.Now().Add(-time.Hour), time.Now()))
+	assert.Empty(t, provider.uploads)
+}
+
+func TestArchiveMetrics_ReportsFailures(t *testing.T) {
+	require.NoError(t, db.InitDB(":memory:"))
 	now := time.Now()
-	err = db.GormDB.Create(&db.Stat{
-		ContainerID: "test_container",
-		Timestamp:   now.Add(-5 * time.Minute),
-		CPU:         50.0,
-	}).Error
-	assert.NoError(t, err)
+	require.NoError(t, db.GormDB.Create(&db.Stat{ContainerID: "c", Timestamp: now.Add(-time.Minute)}).Error)
 
-	provider := &mockProvider{}
-	ctx := context.Background()
+	uploadErr := errors.New("bucket unavailable")
+	err := archiveMetrics(context.Background(), &captureProvider{err: uploadErr}, "b", "d", "t", now.Add(-time.Hour), now)
+	assert.ErrorIs(t, err, uploadErr)
 
-	// Should create a gzip file and upload it
-	err = archiveMetrics(ctx, provider, "test-bucket", "2026-01-01", "2026-01-01_00-00-00", now.Add(-10*time.Minute), now)
-	assert.NoError(t, err)
+	t.Run("a temp directory that does not exist", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing")
+		t.Setenv("TMPDIR", missing)
+		t.Setenv("TMP", missing)
+		t.Setenv("TEMP", missing)
+		assert.Error(t, archiveMetrics(context.Background(), &captureProvider{}, "b", "d", "t", now.Add(-time.Hour), now))
+	})
 
-	assert.True(t, provider.UploadCalled)
-	assert.Equal(t, "test-bucket", provider.Bucket)
-	assert.Contains(t, provider.ObjectName, "metrics_")
+	t.Run("an unreadable stats table is an error, never an empty archive", func(t *testing.T) {
+		require.NoError(t, db.GormDB.Migrator().DropTable(&db.Stat{}))
+		provider := &captureProvider{}
+		err := archiveMetrics(context.Background(), provider, "b", "d", "t", now.Add(-time.Hour), now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "container stats")
+		assert.Empty(t, provider.uploads)
+	})
 }
 
-// --- Merged from extra_test.go ---
+// muxFrame is one frame of Docker's multiplexed log stream.
+func muxFrame(stream byte, text string) []byte {
+	hdr := make([]byte, 8)
+	hdr[0] = stream
+	binary.BigEndian.PutUint32(hdr[4:], uint32(len(text)))
+	return append(hdr, text...)
+}
 
-func TestReloadSchedule_CronJobExecution(t *testing.T) {
-	db.InitDB(":memory:")
-	db.GormDB.Exec("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, archival_enabled BOOLEAN, archival_cron TEXT, archival_provider TEXT, archive_metrics BOOLEAN, archive_logs BOOLEAN)")
-	s := db.Setting{
-		ID:               1,
-		ArchivalEnabled:  true,
-		ArchivalCron:     "* * * * * *",
-		ArchivalProvider: "unknown",
+type dockerFake struct {
+	containers string
+	logs       map[string]func() *http.Response
+}
+
+func (d dockerFake) install(t *testing.T) {
+	t.Helper()
+	respond := func(status int, body []byte) *http.Response {
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(body))}
 	}
-	db.GormDB.Save(&s)
-
-	InitScheduler()
-
-	time.Sleep(1200 * time.Millisecond) // Let cron job run and fail
-
-	// Let's test success path (mock docker to avoid real docker calls)
-	os.Setenv("TEST_MOCK_DOCKER", "1")
-	defer os.Unsetenv("TEST_MOCK_DOCKER")
-	s.ArchivalProvider = "s3"
-	s.ArchivalEndpoint = "s3.amazonaws.com"
-	s.ArchiveMetrics = false
-	s.ArchiveLogs = false
-	db.GormDB.Save(&s)
-
-	os.Setenv("TEST_UPLOAD_SKIP", "1")
-	defer os.Unsetenv("TEST_UPLOAD_SKIP")
-
-	// Add some stats to cover loops
-	db.GormDB.AutoMigrate(&db.Stat{}, &db.SystemStat{})
-	db.GormDB.Create(&db.Stat{Timestamp: time.Now()})
-	db.GormDB.Create(&db.SystemStat{Timestamp: time.Now()})
-
-	// wait for it to execute
-	time.Sleep(2 * time.Second)
-
-	ReloadSchedule()
-	time.Sleep(2 * time.Second)
+	dockerHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.URL.Path == "/_ping":
+			return respond(200, []byte("OK")), nil
+		case strings.HasSuffix(req.URL.Path, "/containers/json"):
+			return respond(200, []byte(d.containers)), nil
+		}
+		for id, respondWith := range d.logs {
+			if strings.HasSuffix(req.URL.Path, "/containers/"+id+"/logs") {
+				return respondWith(), nil
+			}
+		}
+		return respond(404, []byte(`{"message":"no such container"}`)), nil
+	})}
+	t.Cleanup(func() { dockerHTTPClient = nil })
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:12345")
 }
 
-func TestReloadSchedule_InvalidCron(t *testing.T) {
-	db.InitDB(":memory:")
-	db.GormDB.Exec("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, archival_enabled BOOLEAN, archival_cron TEXT, archival_provider TEXT, archive_metrics BOOLEAN, archive_logs BOOLEAN)")
-	s := db.Setting{
-		ID:               1,
-		ArchivalEnabled:  true,
-		ArchivalCron:     "invalid cron",
-		ArchivalProvider: "unknown",
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func logResponse(body []byte) func() *http.Response {
+	return func() *http.Response {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body))}
 	}
-	db.GormDB.Save(&s)
-
-	InitScheduler()
-	ReloadSchedule()
 }
 
-func TestArchiveLogs_SuccessWithMockServer(t *testing.T) {
-	os.Setenv("TEST_MOCK_CONTAINERLIST", "1")
-	defer os.Unsetenv("TEST_MOCK_CONTAINERLIST")
-
-	provider := &mockProvider{}
-	_ = archiveLogs(context.Background(), provider, "bucket", "date", "timestamp", time.Now(), time.Now())
+func readTar(t *testing.T, data []byte) map[string]string {
+	t.Helper()
+	tr := tar.NewReader(bytes.NewReader(gunzip(t, data)))
+	out := map[string]string{}
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return out
+		}
+		require.NoError(t, err)
+		body, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		out[hdr.Name] = string(body)
+	}
 }
 
-func TestArchiveMetrics_Direct(t *testing.T) {
-	db.InitDB(":memory:")
-	db.GormDB.AutoMigrate(&db.Stat{}, &db.SystemStat{})
-	db.GormDB.Create(&db.Stat{Timestamp: time.Now()})
-	db.GormDB.Create(&db.SystemStat{Timestamp: time.Now()})
+func TestArchiveLogs_DemultiplexesAndSkipsWhatHasNoLogs(t *testing.T) {
+	tmp := isolateTempDir(t)
+	dockerFake{
+		containers: `[
+			{"Id":"aaaaaaaaaaaaaaaa","Names":["/web"]},
+			{"Id":"bbbbbbbbbbbbbbbb","Names":["/tty"]},
+			{"Id":"cccccccccccccccc","Names":["/gone"]},
+			{"Id":"dddddddddddddddd","Names":["/quiet"]},
+			{"Id":"eeeeeeeeeeeeeeee","Names":["/proj/db"]},
+			{"Id":"ffffffffffffffff"}
+		]`,
+		logs: map[string]func() *http.Response{
+			"aaaaaaaaaaaaaaaa": logResponse(append(muxFrame(1, "out line\n"), muxFrame(2, "err line\n")...)),
+			"bbbbbbbbbbbbbbbb": logResponse([]byte("raw tty line\n")),
+			"cccccccccccccccc": func() *http.Response {
+				return &http.Response{StatusCode: 500, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"message":"boom"}`))}
+			},
+			"dddddddddddddddd": logResponse(nil),
+			"eeeeeeeeeeeeeeee": logResponse(muxFrame(1, "db line\n")),
+			"ffffffffffffffff": logResponse(muxFrame(1, "unnamed\n")),
+		},
+	}.install(t)
 
-	provider := &mockProvider{}
-	os.Setenv("TEST_NO_STATS_ERR", "1")
-	err := archiveMetrics(context.Background(), provider, "bucket", "date", "timestamp", time.Now().Add(-24*time.Hour), time.Now().Add(24*time.Hour))
-	assert.Error(t, err)
-	os.Unsetenv("TEST_NO_STATS_ERR")
+	provider := &captureProvider{}
+	require.NoError(t, archiveLogs(context.Background(), provider, "bucket", "2026-01-01", "stamp", time.Now().Add(-time.Hour), time.Now()))
 
-	os.Setenv("TEST_NO_STATS_ERR2", "1")
-	err = archiveMetrics(context.Background(), provider, "bucket", "date", "timestamp", time.Now().Add(-24*time.Hour), time.Now().Add(24*time.Hour))
-	assert.Error(t, err)
-	os.Unsetenv("TEST_NO_STATS_ERR2")
+	require.Len(t, provider.uploads, 1)
+	assert.Equal(t, "logs/2026-01-01/logs_stamp.tar.gz", provider.uploads[0].Object)
+	assert.Equal(t, map[string]string{
+		"web.log":          "out line\nerr line\n",
+		"tty.log":          "raw tty line\n",
+		"proj_db.log":      "db line\n",
+		"ffffffffffff.log": "unnamed\n",
+	}, readTar(t, provider.uploads[0].Data), "frame headers are stripped, names are single path elements")
 
-	err = archiveMetrics(context.Background(), provider, "bucket", "date", "timestamp", time.Now().Add(-24*time.Hour), time.Now().Add(24*time.Hour))
-	assert.NoError(t, err)
+	left, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	assert.Empty(t, left, "no temporary files are left behind")
 }
 
-func TestReloadSchedule_DBFirstError(t *testing.T) {
-	db.InitDB(":memory:")
-	db.GormDB.Exec("DELETE FROM settings")
-	InitScheduler()
-	ReloadSchedule()
+func TestArchiveLogs_NoLogsMeansNoUpload(t *testing.T) {
+	dockerFake{containers: `[{"Id":"aaaaaaaaaaaaaaaa","Names":["/web"]}]`, logs: map[string]func() *http.Response{"aaaaaaaaaaaaaaaa": logResponse(nil)}}.install(t)
+	provider := &captureProvider{}
+	require.NoError(t, archiveLogs(context.Background(), provider, "b", "d", "t", time.Now().Add(-time.Hour), time.Now()))
+	assert.Empty(t, provider.uploads)
 }
 
-func TestRunArchival_UnknownProvider(t *testing.T) {
-	s := db.Setting{ArchivalProvider: "unknown"}
-	err := RunArchival(s)
-	assert.Error(t, err)
+func TestArchiveLogs_FailsWhenTheDaemonOrTheTempDirDoes(t *testing.T) {
+	dockerHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("daemon unreachable")
+	})}
+	t.Cleanup(func() { dockerHTTPClient = nil })
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:12345")
+	assert.Error(t, archiveLogs(context.Background(), &captureProvider{}, "b", "d", "t", time.Now().Add(-time.Hour), time.Now()))
+
+	dockerFake{containers: `[]`}.install(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("TMPDIR", missing)
+	t.Setenv("TMP", missing)
+	t.Setenv("TEMP", missing)
+	assert.Error(t, archiveLogs(context.Background(), &captureProvider{}, "b", "d", "t", time.Now().Add(-time.Hour), time.Now()))
 }
 
-func TestRunArchivalPreservesWindowOnFailure(t *testing.T) {
-	assert.NoError(t, db.InitDB(":memory:"))
+func TestArchiveLogs_AFailedUploadIsAnError(t *testing.T) {
+	dockerFake{containers: `[{"Id":"aaaaaaaaaaaaaaaa","Names":["/web"]}]`, logs: map[string]func() *http.Response{"aaaaaaaaaaaaaaaa": logResponse(muxFrame(1, "x\n"))}}.install(t)
+	uploadErr := errors.New("bucket unavailable")
+	assert.ErrorIs(t, archiveLogs(context.Background(), &captureProvider{err: uploadErr}, "b", "d", "t", time.Now().Add(-time.Hour), time.Now()), uploadErr)
+}
+
+func TestEntryName(t *testing.T) {
+	used := map[string]bool{}
+	assert.Equal(t, "web.log", entryName("0123456789abcdef", []string{"/web"}, used))
+	assert.Equal(t, "web-0123456789ab.log", entryName("0123456789abcdef", []string{"/web"}, used), "a duplicate is told apart by id")
+	assert.Equal(t, "a_b_c.log", entryName("x", []string{`/a/b\c`}, used))
+	assert.Equal(t, "short.log", entryName("short", nil, used))
+	assert.Equal(t, "short-short.log", entryName("short", []string{"/"}, map[string]bool{"short": true}))
+}
+
+func TestIsMultiplexed(t *testing.T) {
+	assert.True(t, isMultiplexed(muxFrame(1, "x")))
+	assert.True(t, isMultiplexed(muxFrame(2, "x")))
+	assert.False(t, isMultiplexed([]byte("2026-01-01T00:00:00Z plain text")))
+	assert.False(t, isMultiplexed([]byte{1, 0, 0}))
+}
+
+func s3Fixture(t *testing.T, status int) (*httptest.Server, *int) {
+	t.Helper()
+	puts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPut {
+			puts++
+		}
+		if status != http.StatusOK {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+			return
+		}
+		w.Header().Set("ETag", `"fixture"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	return server, &puts
+}
+
+func TestRunArchival_RejectsBadConfiguration(t *testing.T) {
+	assert.Error(t, RunArchival(db.Setting{ArchivalProvider: "unknown"}))
+	assert.Error(t, RunArchival(db.Setting{ArchivalProvider: "azure", ArchivalAuth1: "account", ArchivalAuth2: "invalidbase64!@#"}))
+	assert.Error(t, RunArchival(db.Setting{ArchivalProvider: "gcs", ArchivalAuth1: `{"type":"authorized_user"}`}))
+
+	err := RunArchival(db.Setting{ArchivalProvider: "s3", ArchivalEndpoint: "http://127.0.0.1:1", ArchiveMetrics: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bucket")
+}
+
+func TestRunArchival_TheWindowOnlyAdvancesAfterASuccessfulUpload(t *testing.T) {
+	require.NoError(t, db.InitDB(":memory:"))
 	archivalMu.Lock()
-	originalWindow := lastArchivalTime
+	original := lastArchivalTime
 	start := time.Now().Add(-time.Hour)
 	lastArchivalTime = start
 	archivalMu.Unlock()
 	t.Cleanup(func() {
 		archivalMu.Lock()
-		lastArchivalTime = originalWindow
+		lastArchivalTime = original
 		archivalMu.Unlock()
 	})
-	assert.NoError(t, db.GormDB.Create(&db.Stat{ContainerID: "archive-window", Timestamp: time.Now().Add(-time.Minute), CPU: 12.5}).Error)
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = io.Copy(io.Discard, request.Body)
-		writer.Header().Set("ETag", `"fixture"`)
-		writer.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-	t.Setenv("TEST_NO_STATS_ERR", "1")
-	settings := db.Setting{ArchivalProvider: "s3", ArchivalEndpoint: server.URL, ArchivalBucket: "test-bucket", ArchivalRegion: "us-east-1", ArchiveMetrics: true}
-	assert.Error(t, RunArchival(settings), "a failed archive must not report success")
+	require.NoError(t, db.GormDB.Create(&db.Stat{ContainerID: "archive-window", Timestamp: time.Now().Add(-time.Minute), CPU: 12.5}).Error)
+
+	denied, _ := s3Fixture(t, http.StatusForbidden)
+	settings := db.Setting{ArchivalProvider: "s3", ArchivalEndpoint: denied.URL, ArchivalBucket: "test-bucket", ArchivalRegion: "us-east-1", ArchiveMetrics: true}
+	assert.Error(t, RunArchival(settings), "a failed upload must not report success")
 	archivalMu.Lock()
 	assert.Equal(t, start, lastArchivalTime)
 	archivalMu.Unlock()
-	t.Setenv("TEST_NO_STATS_ERR", "")
+
+	accepting, puts := s3Fixture(t, http.StatusOK)
+	settings.ArchivalEndpoint = accepting.URL
 	before := time.Now()
-	assert.NoError(t, RunArchival(settings))
+	require.NoError(t, RunArchival(settings))
+	assert.Equal(t, 1, *puts)
 	archivalMu.Lock()
 	assert.False(t, lastArchivalTime.Before(before))
 	assert.False(t, lastArchivalTime.After(time.Now()))
+	persisted := lastArchivalTime
 	archivalMu.Unlock()
-}
 
-func TestRunArchival_GCS(t *testing.T) {
-	s := db.Setting{
-		ArchivalProvider: "gcs",
-		ArchivalAuth1:    "{\"type\": \"service_account\"}", // invalid creds for actual connect, might error
-	}
-	_ = RunArchival(s)
-}
+	var s db.Setting
+	require.NoError(t, db.GormDB.First(&s, 1).Error)
+	require.NotNil(t, s.ArchivalLastRun)
+	assert.WithinDuration(t, persisted, *s.ArchivalLastRun, time.Second, "a restart resumes from where this run ended")
 
-func TestRunArchival_Azure(t *testing.T) {
-	s := db.Setting{
-		ArchivalProvider: "azure",
-		ArchivalAuth1:    "account",
-		ArchivalAuth2:    "invalidbase64!@#", // errors on NewAzureProvider
-	}
-	err := RunArchival(s)
-	assert.Error(t, err)
-
-	s.ArchivalAuth2 = "a2V5"
-	s.ArchiveMetrics = true
-	os.Setenv("TEST_UPLOAD_SKIP", "1")
-	defer os.Unsetenv("TEST_UPLOAD_SKIP")
-	_ = RunArchival(s)
-}
-
-func TestRunArchival_S3(t *testing.T) {
-	s := db.Setting{
-		ArchivalEnabled:  true,
-		ArchivalCron:     "* * * * * *",
-		ArchivalProvider: "s3",
-		ArchivalEndpoint: "http://localhost",
-		ArchiveMetrics:   true,
-		ArchiveLogs:      true,
-	}
-	os.Setenv("TEST_UPLOAD_SKIP", "1")
-	defer os.Unsetenv("TEST_UPLOAD_SKIP")
-	_ = RunArchival(s)
-}
-
-func TestArchiveMetrics_OsCreateErr(t *testing.T) {
-	oldTmp := os.Getenv("TMPDIR")
-	os.Setenv("TMPDIR", "/nonexistent/path/dir")
-	defer os.Setenv("TMPDIR", oldTmp)
-
-	provider := &mockProvider{}
-	err := archiveMetrics(context.Background(), provider, "bucket", "date", "timestamp", time.Now(), time.Now())
-	assert.Error(t, err)
-}
-
-func TestArchiveLogs_OsCreateErr(t *testing.T) {
-	oldTmp := os.Getenv("TMPDIR")
-	os.Setenv("TMPDIR", "/nonexistent/path/dir")
-	defer os.Setenv("TMPDIR", oldTmp)
-
-	mockHTTPClient = &http.Client{
-		Transport: &mockTransport{
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: 200,
-					Body:       io.NopCloser(bytes.NewBufferString(`[]`)),
-				}, nil
-			},
-		},
-	}
-	defer func() { mockHTTPClient = nil }()
-
-	provider := &mockProvider{}
-	err := archiveLogs(context.Background(), provider, "bucket", "date", "timestamp", time.Now(), time.Now())
-	assert.Error(t, err)
-}
-
-func TestArchiveLogs_NewClientErr(t *testing.T) {
-	os.Setenv("TEST_MOCK_NEW_CLIENT_ERR", "1")
-	defer os.Unsetenv("TEST_MOCK_NEW_CLIENT_ERR")
-
-	provider := &mockProvider{}
-	err := archiveLogs(context.Background(), provider, "bucket", "date", "timestamp", time.Now(), time.Now())
-	assert.Error(t, err)
-}
-
-func TestArchiveLogs_CliErr(t *testing.T) {
-	os.Setenv("TEST_MOCK_CLIER", "1")
-	defer os.Unsetenv("TEST_MOCK_CLIER")
-
-	mockHTTPClient = &http.Client{
-		Transport: &mockTransport{
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: 200,
-					Body:       io.NopCloser(bytes.NewBufferString(`[]`)),
-				}, nil
-			},
-		},
-	}
-	defer func() { mockHTTPClient = nil }()
-
-	provider := &mockProvider{}
-	err := archiveLogs(context.Background(), provider, "bucket", "date", "timestamp", time.Now(), time.Now())
-	assert.Error(t, err)
-}
-
-func TestArchiveLogs_TwErr(t *testing.T) {
-	os.Setenv("TEST_MOCK_TW_WRITE_ERR", "1")
-	defer os.Unsetenv("TEST_MOCK_TW_WRITE_ERR")
-
-	testTwErrs(t)
-}
-
-func TestArchiveLogs_TwHeaderErr(t *testing.T) {
-	os.Setenv("TEST_MOCK_TW_HEADER_ERR", "1")
-	defer os.Unsetenv("TEST_MOCK_TW_HEADER_ERR")
-
-	testTwErrs(t)
-}
-
-func testTwErrs(t *testing.T) {
-	mockHTTPClient = &http.Client{
-		Transport: &mockTransport{
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				if req.URL.Path == "/_ping" {
-					return &http.Response{
-						StatusCode: 200,
-						Header:     make(http.Header),
-						Body:       io.NopCloser(bytes.NewBufferString("OK")),
-					}, nil
-				}
-				if strings.HasSuffix(req.URL.Path, "/containers/json") {
-					return &http.Response{
-						StatusCode: 200,
-						Header:     make(http.Header),
-						Body:       io.NopCloser(bytes.NewBufferString(`[{"Id":"123456789012345","Names":["/test_container"]}]`)),
-					}, nil
-				}
-				return &http.Response{
-					StatusCode: 200,
-					Body:       io.NopCloser(bytes.NewBufferString("log data")),
-				}, nil
-			},
-		},
-	}
-	defer func() { mockHTTPClient = nil }()
-
-	os.Setenv("DOCKER_HOST", "tcp://127.0.0.1:12345")
-	defer os.Unsetenv("DOCKER_HOST")
-
-	provider := &mockProvider{}
-	_ = archiveLogs(context.Background(), provider, "bucket", "date", "timestamp", time.Now().Add(-1*time.Hour), time.Now())
-}
-
-func TestExtractContainers_Branches(t *testing.T) {
-	// m.([]interface{}) branch
-	input1 := []interface{}{
-		map[string]interface{}{"Id": "123"},
-		"not-a-map",
-	}
-	res1 := extractContainers(input1)
-	assert.Len(t, res1, 1)
-
-	// map branch with slice inside
-	input2 := map[string]interface{}{
-		"containers": []interface{}{
-			map[string]interface{}{"Id": "456"},
-		},
-	}
-	res2 := extractContainers(input2)
-	assert.Len(t, res2, 1)
-
-	// other branch
-	input3 := "not-a-map-or-slice"
-	res3 := extractContainers(input3)
-	assert.Nil(t, res3)
-}
-
-type mockTransport struct {
-	roundTrip func(req *http.Request) (*http.Response, error)
-}
-
-func (m *mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return m.roundTrip(req)
-}
-
-func TestArchiveLogs_MockDocker(t *testing.T) {
-	mockHTTPClient = &http.Client{
-		Transport: &mockTransport{
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				if req.URL.Path == "/_ping" {
-					return &http.Response{
-						StatusCode: 200,
-						Header:     make(http.Header),
-						Body:       io.NopCloser(bytes.NewBufferString("OK")),
-					}, nil
-				}
-				if strings.HasSuffix(req.URL.Path, "/containers/json") {
-					return &http.Response{
-						StatusCode: 200,
-						Header:     make(http.Header),
-						Body: io.NopCloser(bytes.NewBufferString(`[
-							{"Id":"123456789012345","Names":["/test_container"]},
-							{"Id":"abc"},
-							{"Id":"def","Names":[]},
-							{"Id":"error_container"},
-							{"Id":"empty_container"}
-						]`)),
-					}, nil
-				}
-				if strings.Contains(req.URL.Path, "error_container/logs") {
-					return &http.Response{
-						StatusCode: 500,
-						Body:       io.NopCloser(bytes.NewBufferString("error")),
-					}, nil
-				}
-				if strings.Contains(req.URL.Path, "empty_container/logs") {
-					return &http.Response{
-						StatusCode: 200,
-						Body:       io.NopCloser(bytes.NewBufferString("")),
-					}, nil
-				}
-				return &http.Response{
-					StatusCode: 200,
-					Body:       io.NopCloser(bytes.NewBufferString("log data")),
-				}, nil
-			},
-		},
-	}
-	defer func() { mockHTTPClient = nil }()
-
-	// Provide a dummy docker host so it doesn't fail looking for a socket
-	os.Setenv("DOCKER_HOST", "tcp://127.0.0.1:12345")
-	defer os.Unsetenv("DOCKER_HOST")
-
-	provider := &mockProvider{}
-	err := archiveLogs(context.Background(), provider, "bucket", "date", "timestamp", time.Now().Add(-1*time.Hour), time.Now())
-	assert.NoError(t, err)
+	// The next window starts where this one ended, so the same row is not archived again.
+	require.NoError(t, RunArchival(settings))
+	assert.Equal(t, 1, *puts)
 }

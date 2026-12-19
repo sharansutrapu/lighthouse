@@ -62,7 +62,7 @@
                   v-if="inc.status === 'open'"
                   type="button"
                   class="al-btn"
-                  :disabled="busy === inc.id"
+                  :disabled="isBusy(inc)"
                   @click="act(inc, 'ack')"
                 >
                   Acknowledge
@@ -71,7 +71,7 @@
                   v-if="inc.status !== 'resolved'"
                   type="button"
                   class="al-btn"
-                  :disabled="busy === inc.id"
+                  :disabled="isBusy(inc)"
                   @click="act(inc, 'resolve')"
                 >
                   Resolve
@@ -84,8 +84,8 @@
     </div>
 
     <Teleport to="body">
-      <div v-if="selected" class="al-overlay" @mousedown.self="close" @keydown.esc="close">
-        <div class="al-dialog" role="dialog" aria-modal="true" aria-labelledby="al-incident-title">
+      <div v-if="selected" class="al-overlay" @mousedown.self="close">
+        <div ref="dialog" class="al-dialog" role="dialog" aria-modal="true" aria-labelledby="al-incident-title" tabindex="-1">
           <div class="al-dialog-head">
             <div>
               <h3 id="al-incident-title">{{ selected.title }}</h3>
@@ -116,12 +116,12 @@
             </li>
           </ol>
           <div class="al-dialog-foot">
-            <button ref="closeButton" type="button" class="al-btn" @click="close">Close</button>
+            <button type="button" class="al-btn" @click="close">Close</button>
             <button
               v-if="selected.status === 'open'"
               type="button"
               class="al-btn"
-              :disabled="busy === selected.id"
+              :disabled="isBusy(selected)"
               @click="act(selected, 'ack')"
             >
               Acknowledge
@@ -130,7 +130,7 @@
               v-if="selected.status !== 'resolved'"
               type="button"
               class="al-btn primary"
-              :disabled="busy === selected.id"
+              :disabled="isBusy(selected)"
               @click="act(selected, 'resolve')"
             >
               Resolve
@@ -146,11 +146,12 @@
 // Incidents: the alerts of one container or node, grouped. Anyone with the
 // System Health permission can read them (limited to the containers they may
 // see) and acknowledge or resolve them; the server decides what each caller gets.
-import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue';
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
 import { api } from '../_shared/api.js';
 import { timeAgo, plural } from '../_shared/format.js';
 import { showToast, sharedState } from '../../utils/sharedState';
 import { INCIDENT_FILTERS, incidentStatusClass, incidentWhere, timelineLabel } from './helpers.js';
+import { useDialogKeys } from './dialogFocus.js';
 
 const POLL_MS = 30000;
 
@@ -161,24 +162,30 @@ const incidents = ref([]);
 const loading = ref(false);
 const loaded = ref(false);
 const error = ref('');
-const busy = ref(0);
+const busyIds = reactive({});
 const selected = ref(null);
 const timeline = ref([]);
 const detailLoading = ref(false);
 const detailError = ref('');
-const closeButton = ref(null);
+const dialog = ref(null);
 let sequence = 0;
+let detailSequence = 0;
 let timer = null;
 
-const formatStamp = (ts) =>
-  new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+const isBusy = (incident) => !!busyIds[incident.id];
+
+const formatStamp = (ts) => {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+};
 
 // load fetches the list; a silent reload (the periodic one) keeps what is on
 // screen when it fails instead of replacing it with an error.
 async function load(silent = false) {
   const mine = ++sequence;
   if (!silent) loading.value = true;
-  const res = await api(`/api/alerts/incidents?status=${filter.value}&limit=100`);
+  const res = await api(`/api/alerts/incidents?status=${encodeURIComponent(filter.value)}&limit=100`);
   if (mine !== sequence) return;
   loading.value = false;
   if (res.ok) {
@@ -200,13 +207,13 @@ function setFilter(id) {
 }
 
 async function open(incident) {
+  const mine = ++detailSequence;
   selected.value = incident;
   timeline.value = [];
   detailError.value = '';
   detailLoading.value = true;
-  nextTick(() => closeButton.value?.focus());
-  const res = await api(`/api/alerts/incidents/${incident.id}`);
-  if (selected.value?.id !== incident.id) return;
+  const res = await api(`/api/alerts/incidents/${encodeURIComponent(incident.id)}`);
+  if (mine !== detailSequence) return;
   detailLoading.value = false;
   if (res.ok) {
     selected.value = res.data.incident;
@@ -217,15 +224,20 @@ async function open(incident) {
 }
 
 function close() {
+  detailSequence += 1;
   selected.value = null;
 }
 
+useDialogKeys(computed(() => !!selected.value), dialog, close);
+
 async function act(incident, verb) {
-  busy.value = incident.id;
-  const res = await api(`/api/alerts/incidents/${incident.id}/${verb}`, { method: 'POST' });
-  busy.value = 0;
+  if (busyIds[incident.id]) return;
+  busyIds[incident.id] = true;
+  const res = await api(`/api/alerts/incidents/${encodeURIComponent(incident.id)}/${verb}`, { method: 'POST' });
+  delete busyIds[incident.id];
   if (!res.ok) {
     showToast('Error', res.error, 'error');
+    load(true);
     return;
   }
   showToast('Done', verb === 'ack' ? 'Incident acknowledged' : 'Incident resolved', 'success');
@@ -233,14 +245,22 @@ async function act(incident, verb) {
   load(true);
 }
 
+// The list refreshes on its own, but not while the tab is in the background.
+const refreshWhenVisible = () => {
+  if (!document.hidden) load(true);
+};
+
 onMounted(() => {
   load();
-  timer = setInterval(() => load(true), POLL_MS);
+  timer = setInterval(refreshWhenVisible, POLL_MS);
+  document.addEventListener('visibilitychange', refreshWhenVisible);
 });
 
 onBeforeUnmount(() => {
   clearInterval(timer);
+  document.removeEventListener('visibilitychange', refreshWhenVisible);
   sequence += 1;
+  detailSequence += 1;
 });
 </script>
 

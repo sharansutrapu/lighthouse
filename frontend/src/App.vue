@@ -12,6 +12,8 @@
         <component :is="Component" />
       </Transition>
     </router-view>
+    <ToastHost />
+    <ConfirmDialog />
   </div>
 </template>
 
@@ -22,6 +24,8 @@
 import { onMounted, onUnmounted } from 'vue';
 import { useRoute } from 'vue-router';
 import MainLayout from './components/MainLayout.vue';
+import ToastHost from './components/ui/ToastHost.vue';
+import ConfirmDialog from './components/ui/ConfirmDialog.vue';
 import { sharedState, initThemeListener } from './utils/sharedState';
 
 const route = useRoute();

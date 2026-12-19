@@ -184,6 +184,7 @@ const emit = defineEmits(['close', 'changed']);
 const titleId = `sup-modal-${Math.random().toString(36).slice(2, 8)}`;
 const dialogRef = ref(null);
 const vexInputRef = ref(null);
+const showNewDialog = ref(false);
 const { trapFocus } = useModalFocus(() => props.open && !showNewDialog.value, dialogRef);
 
 const loading = ref(false);
@@ -195,7 +196,6 @@ const query = ref('');
 const scopeFilter = ref('all');
 const includeExpired = ref(false);
 const deletingId = ref(null);
-const showNewDialog = ref(false);
 
 const intelLoading = ref(false);
 const intelRefreshing = ref(false);
@@ -273,7 +273,7 @@ const refreshIntel = async () => {
 const revoke = async (s) => {
   if (deletingId.value) return;
   deletingId.value = s.id;
-  const res = await api(`/api/scans/suppressions/${s.id}`, { method: 'DELETE' });
+  const res = await api(`/api/scans/suppressions/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
   deletingId.value = null;
   if (!res.ok) {
     showToast('Could not revoke', res.error, 'error');

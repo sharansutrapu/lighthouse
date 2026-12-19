@@ -74,9 +74,12 @@ async function loadDeliveries(entry) {
   deliveries.value = [];
   error.value = '';
   note.value = '';
-  if (!entry?.id) return;
+  if (!entry?.id) {
+    loading.value = false;
+    return;
+  }
   loading.value = true;
-  const res = await api(`/api/admin/alerts/history/${entry.id}/deliveries`);
+  const res = await api(`/api/admin/alerts/history/${encodeURIComponent(entry.id)}/deliveries`);
   if (mine !== sequence) return;
   loading.value = false;
   if (res.ok) deliveries.value = res.data || [];
@@ -84,12 +87,14 @@ async function loadDeliveries(entry) {
 }
 
 async function silence() {
+  if (silencing.value || !props.entry?.id) return;
   silencing.value = true;
   note.value = '';
-  const res = await api(`/api/admin/alerts/history/${props.entry.id}/silence`, { method: 'POST', body: { minutes: minutes.value } });
+  const res = await api(`/api/admin/alerts/history/${encodeURIComponent(props.entry.id)}/silence`, { method: 'POST', body: { minutes: minutes.value } });
   silencing.value = false;
   noteOk.value = res.ok;
-  note.value = res.ok ? `Muted until ${new Date(res.data.ends_at).toLocaleString()}.` : res.error;
+  const ends = res.ok && res.data?.ends_at ? new Date(res.data.ends_at) : null;
+  note.value = res.ok ? (ends && !Number.isNaN(ends.getTime()) ? `Muted until ${ends.toLocaleString()}.` : 'Muted.') : res.error;
   if (res.ok) showToast('Muted', 'Matching alerts are silenced', 'success');
 }
 

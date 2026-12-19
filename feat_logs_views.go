@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	logsMaxViewNameLen   = 120
+	logsMaxViewNameLen    = 120
 	logsMaxViewContainers = 25
 )
 
@@ -140,7 +140,38 @@ func logsSanitizeContainers(in []string) ([]string, error) {
 	return out, nil
 }
 
-func logsUserCanSeeAllViewContainers(ctx context.Context, cli *client.Client, claims *UserClaims, v LogView) bool {
+// logsVisibleSet lazily collects the container identifiers visible to claims once
+// per request so listing many saved views costs a single Docker query.
+func logsVisibleSet(ctx context.Context, cli *client.Client, claims *UserClaims) func() (map[string]struct{}, bool) {
+	var (
+		done   bool
+		visMap map[string]struct{}
+		ok     bool
+	)
+	return func() (map[string]struct{}, bool) {
+		if done {
+			return visMap, ok
+		}
+		done = true
+		all, _, err := collectContainers(ctx, cli)
+		if err != nil {
+			return nil, false
+		}
+		vis := visibleContainers(claims, all)
+		visMap = make(map[string]struct{}, len(vis)*3)
+		for _, c := range vis {
+			visMap[c.ID] = struct{}{}
+			visMap[c.Name] = struct{}{}
+			if len(c.ID) >= 12 {
+				visMap[c.ID[:12]] = struct{}{}
+			}
+		}
+		ok = true
+		return visMap, ok
+	}
+}
+
+func logsUserCanSeeAllViewContainers(claims *UserClaims, v LogView, visible func() (map[string]struct{}, bool)) bool {
 	if claims == nil {
 		return false
 	}
@@ -157,18 +188,9 @@ func logsUserCanSeeAllViewContainers(ctx context.Context, cli *client.Client, cl
 	if len(containers) == 0 {
 		return true
 	}
-	all, _, err := collectContainers(ctx, cli)
-	if err != nil {
+	visMap, ok := visible()
+	if !ok {
 		return false
-	}
-	vis := visibleContainers(claims, all)
-	visMap := make(map[string]struct{}, len(vis)*2)
-	for _, c := range vis {
-		visMap[c.ID] = struct{}{}
-		visMap[c.Name] = struct{}{}
-		if len(c.ID) >= 12 {
-			visMap[c.ID[:12]] = struct{}{}
-		}
 	}
 	for _, want := range containers {
 		if _, ok := visMap[want]; !ok {
@@ -189,8 +211,9 @@ func handleGETLogsViews(cli *client.Client) echo.HandlerFunc {
 			return jsonError(c, http.StatusInternalServerError, "Failed to load saved views")
 		}
 		out := make([]logsViewDTO, 0, len(views))
+		visible := logsVisibleSet(c.Request().Context(), cli, claims)
 		for _, v := range views {
-			if logsUserCanSeeAllViewContainers(c.Request().Context(), cli, claims, v) {
+			if logsUserCanSeeAllViewContainers(claims, v, visible) {
 				out = append(out, logsViewToDTO(v))
 			}
 		}
@@ -212,7 +235,7 @@ func handleGETLogsViewByID(cli *client.Client) echo.HandlerFunc {
 		if err := db.GormDB.First(&v, id).Error; err != nil {
 			return jsonError(c, http.StatusNotFound, "Log view not found")
 		}
-		if !logsUserCanSeeAllViewContainers(c.Request().Context(), cli, claims, v) {
+		if !logsUserCanSeeAllViewContainers(claims, v, logsVisibleSet(c.Request().Context(), cli, claims)) {
 			return jsonError(c, http.StatusNotFound, "Log view not found")
 		}
 		return c.JSON(http.StatusOK, logsViewToDTO(v))

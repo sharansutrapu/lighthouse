@@ -1,1 +1,6 @@
-GO-2026-5932
+# GO-2026-5932 (golang.org/x/crypto/openpgp): the advisory covers packages that
+# have no fixed version. LightHouse imports none of them (only x/crypto/ssh,
+# bcrypt, argon2, ...), but Trivy flags the whole module when it reads a Go
+# binary. Re-check with `go list -deps ./... | grep x/crypto/openpgp` (no
+# output) before renewing the expiry below.
+GO-2026-5932 exp:2027-06-30

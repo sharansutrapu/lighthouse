@@ -14,8 +14,8 @@
       <p>Only administrators can create or change maintenance windows. You see the ones in force right now that concern containers you can access.</p>
     </div>
 
-    <p v-if="loading && !windows.length" class="au-dim" role="status">Loading maintenance windows…</p>
-    <div v-else-if="error" class="au-callout bad" role="alert">
+    <p v-if="loading && !loaded" class="au-dim" role="status">Loading maintenance windows…</p>
+    <div v-else-if="error && !loaded" class="au-callout bad" role="alert">
       <p>Could not load the maintenance windows: {{ error }}</p>
       <button type="button" class="au-btn au-btn-sm" style="margin-top: 0.5rem" @click="load">Try again</button>
     </div>
@@ -26,7 +26,11 @@
       <button v-if="isAdmin" type="button" class="au-btn au-btn-primary" @click="editor = { window: null }">Create a window</button>
     </div>
 
-    <div v-else class="au-stack" role="list" aria-label="Maintenance windows">
+    <div v-else class="au-stack">
+      <div v-if="error" class="au-callout warn" role="alert">
+        <p>Could not refresh the maintenance windows ({{ error }}). What you see may be out of date.</p>
+      </div>
+      <div class="au-stack" role="list" aria-label="Maintenance windows">
       <article v-for="w in windows" :key="w.id" class="au-card au-stack" :class="{ warn: state(w) === 'active' }" role="listitem">
         <div class="au-row between">
           <div class="au-row">
@@ -34,7 +38,7 @@
             <span class="au-chip badge" :class="STATE_CLASS[state(w)]">{{ STATE_LABEL[state(w)] }}</span>
           </div>
           <div v-if="isAdmin" class="au-row">
-            <button type="button" class="au-btn au-btn-sm" @click="editor = { window: w }">Edit</button>
+            <button v-if="state(w) !== 'ended'" type="button" class="au-btn au-btn-sm" @click="editor = { window: w }">Edit</button>
             <button type="button" class="au-btn au-btn-sm au-btn-danger" :disabled="busy === w.id" @click="confirmDelete = w">Delete</button>
           </div>
         </div>
@@ -46,6 +50,7 @@
         <p v-if="w.banner" class="au-muted">“{{ w.banner }}”</p>
         <p v-if="isAdmin && w.created_by" class="au-muted">Created by {{ w.created_by }}</p>
       </article>
+      </div>
     </div>
 
     <WindowEditor v-if="editor" :existing="editor.window" @close="editor = null" @saved="onSaved" />
@@ -57,7 +62,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api } from '../_shared/api.js';
 import { showToast } from '../../utils/sharedState';
 import ConfirmDialog from './ConfirmDialog.vue';
@@ -72,12 +77,14 @@ const STATE_CLASS = { active: 'badge-warning', upcoming: 'badge-dim', recurring:
 
 const windows = ref([]);
 const loading = ref(true);
+const loaded = ref(false);
 const error = ref('');
 const editor = ref(null);
 const confirmDelete = ref(null);
 const confirmBusy = ref(false);
 const busy = ref(0);
 let timer = null;
+let loadSeq = 0;
 
 const state = (w) => windowState(w);
 const scopeText = (w) => windowScopeText(w);
@@ -94,12 +101,15 @@ function whenText(w) {
 }
 
 async function load() {
+  const mine = ++loadSeq;
   loading.value = true;
   const res = await api(props.isAdmin ? '/api/maintenance-windows' : '/api/maintenance-windows/active');
+  if (mine !== loadSeq) return;
   loading.value = false;
   if (res.ok) {
     windows.value = res.data ?? [];
     error.value = '';
+    loaded.value = true;
   } else {
     error.value = res.error;
   }
@@ -123,11 +133,17 @@ async function doDelete() {
   await load();
 }
 
+// The current user may arrive after the page opened; the list depends on the role.
+watch(() => props.isAdmin, load);
+
 onMounted(() => {
   load();
   timer = setInterval(() => {
     if (!document.hidden && !editor.value && !confirmDelete.value) load();
   }, 30000);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  loadSeq += 1;
+});
 </script>

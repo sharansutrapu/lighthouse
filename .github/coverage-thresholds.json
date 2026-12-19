@@ -1,0 +1,25 @@
+{
+  "_comment": "Minimum coverage enforced in CI (go: statement % per package via scripts/check-go-coverage.mjs; frontend: aggregate via 'pnpm test:coverage'). Raise these when coverage improves; never lower them to make a build pass. Frontend line % is diluted by <style>/<template> lines of .vue files, so branches and functions are the meaningful gates.",
+  "go": {
+    "default": 85,
+    "packages": {
+      "lighthouse": 94,
+      "lighthouse/ai": 96,
+      "lighthouse/alerts": 93,
+      "lighthouse/archival": 92,
+      "lighthouse/backup": 92,
+      "lighthouse/cluster": 93,
+      "lighthouse/cmd/lhctl": 97,
+      "lighthouse/db": 94,
+      "lighthouse/eventbus": 97,
+      "lighthouse/gitops": 94,
+      "lighthouse/scanner": 91,
+      "lighthouse/vault": 93
+    }
+  },
+  "frontend": {
+    "lines": 64,
+    "branches": 95,
+    "functions": 98
+  }
+}
