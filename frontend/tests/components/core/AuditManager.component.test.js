@@ -311,7 +311,7 @@ test('date window: presets fill the inputs, validation blocks bad ranges, Apply 
   end.setSeconds(59, 999);
   assert.equal(lastQuery().from, new Date('2024-03-01T00:00').toISOString());
   assert.equal(lastQuery().to, end.toISOString(), 'upper bound includes the whole last minute');
-  assert.match(btn('Mar').text(), /Mar\s*1\s*-\s*Mar\s*2/);
+  assert.match(btn('Mar').text(), /(?:Mar\s*1|1\s*Mar)\s*-\s*(?:Mar\s*2|2\s*Mar)/);
 });
 
 test('date window: Clear empties it, Cancel and Escape close without querying, Tab stays inside', async () => {

@@ -743,12 +743,16 @@ func registerFrontendRoutesFrom(e *echo.Echo, frontendRoot string) {
 		Browse: false,
 		HTML5:  false,
 		Skipper: func(c echo.Context) bool {
+			p := c.Request().URL.Path
 			return strings.HasPrefix(c.Path(), "/api") || strings.HasPrefix(c.Path(), "/ws") ||
-				len(c.Request().URL.Path) > maxFrontendPathLen
+				len(p) > maxFrontendPathLen || strings.ContainsRune(p, '\x00')
 		},
 	}))
 	e.GET("/*", func(c echo.Context) error {
 		requestPath := c.Request().URL.Path
+		if strings.ContainsRune(requestPath, '\x00') {
+			return c.NoContent(http.StatusBadRequest)
+		}
 		if strings.HasPrefix(requestPath, "/api") || strings.HasPrefix(requestPath, "/ws") || filepath.Ext(requestPath) != "" {
 			c.Response().Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 			return c.NoContent(http.StatusNotFound)

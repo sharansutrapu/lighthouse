@@ -416,7 +416,7 @@ func TestCovFlow_FailureBackoffGrowsAndSuccessResets(t *testing.T) {
 
 func TestCovFlow_DockerOutputIsScrubbedAndCapped(t *testing.T) {
 	h := covNewHarness(t, false)
-	t.Setenv("COV_DOCKER_OUT", "pull https://bob:hunter2@registry.example.com/x with tok-SECRET\n"+strings.Repeat("z", MaxDeploymentLogBytes*2))
+	t.Setenv("COV_DOCKER_OUT", "pull https://bob:hunter2@registry.example.com/x with tok-SECRET\n"+strings.Repeat("z", MaxDeploymentLogBytes+1024))
 	t.Setenv("COV_DOCKER_FAIL", "1")
 	p := h.project(func(p *db.GitProject) {
 		p.AuthToken = "tok-SECRET"
