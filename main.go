@@ -2951,6 +2951,12 @@ func handleGETSystemInfo(cli *client.Client) echo.HandlerFunc {
 // handleGETHealth returns basic service and Docker daemon health status.
 func handleGETHealth(cli *client.Client) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		if strings.Contains(c.Request().Header.Get("Accept"), "text/html") {
+			indexPath := filepath.Join("frontend", "dist", "index.html")
+			if _, err := os.Stat(indexPath); err == nil {
+				return c.File(indexPath)
+			}
+		}
 		dockerHealthy := true
 		if cli != nil {
 			if _, err := cli.Ping(c.Request().Context(), client.PingOptions{}); err != nil {
