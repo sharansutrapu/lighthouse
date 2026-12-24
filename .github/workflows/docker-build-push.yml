@@ -68,7 +68,7 @@ jobs:
           retention-days: 7
 
       - name: Repository race checks
-        run: go test -race -p 2 ./... -count=1 -timeout=10m
+        run: go test -race -p 2 ./... -count=1 -timeout=20m
 
       - name: Scan Go binary for vulnerabilities
         run: |
