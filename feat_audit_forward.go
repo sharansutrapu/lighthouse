@@ -22,10 +22,13 @@ import (
 
 const auditForwardQueueSize = 256
 
+type auditSkipSSRFContextKey struct{}
+
 type auditForwardItem struct {
 	entry      db.AuditLog
 	webhookURL string
 	syslogAddr string
+	skipSSRF   bool
 }
 
 var (
@@ -71,7 +74,7 @@ func runAuditForwardLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case item := <-auditForwardCh:
-			forwardAuditTarget(item.entry, item.webhookURL, item.syslogAddr)
+			forwardAuditTarget(item.entry, item.webhookURL, item.syslogAddr, item.skipSSRF)
 		}
 	}
 }
@@ -89,7 +92,7 @@ func enqueueAuditForward(entry db.AuditLog) {
 	}
 	startAuditForwarderIfNeeded()
 	select {
-	case auditForwardCh <- auditForwardItem{entry: entry, webhookURL: webhookURL, syslogAddr: syslogAddr}:
+	case auditForwardCh <- auditForwardItem{entry: entry, webhookURL: webhookURL, syslogAddr: syslogAddr, skipSSRF: auditSkipSSRFCheck}:
 	default:
 		// Bounded queue full: drop rather than stalling callers.
 	}
@@ -101,17 +104,17 @@ func forwardAuditEntry(entry db.AuditLog) {
 	}
 	webhookURL := GetFeatureSecret(settingAuditWebhookURL)
 	syslogAddr := strings.TrimSpace(GetFeatureSetting(settingAuditSyslogAddr, ""))
-	forwardAuditTarget(entry, webhookURL, syslogAddr)
+	forwardAuditTarget(entry, webhookURL, syslogAddr, auditSkipSSRFCheck)
 }
 
-func forwardAuditTarget(entry db.AuditLog, webhookURL, syslogAddr string) {
+func forwardAuditTarget(entry db.AuditLog, webhookURL, syslogAddr string, skipSSRF bool) {
 	if webhookURL != "" {
-		if err := sendAuditWebhook(webhookURL, entry); err != nil {
+		if err := sendAuditWebhookWithSSRF(webhookURL, entry, skipSSRF); err != nil {
 			log.Printf("[Audit] webhook forward failed: %v", err)
 		}
 	}
 	if syslogAddr != "" {
-		if err := sendAuditSyslog(syslogAddr, entry); err != nil {
+		if err := sendAuditSyslogWithSSRF(syslogAddr, entry, skipSSRF); err != nil {
 			log.Printf("[Audit] syslog forward failed: %v", err)
 		}
 	}
@@ -135,7 +138,11 @@ func isAuditSafeIP(ip net.IP) bool {
 }
 
 func isAuditAllowedHost(host string) bool {
-	if auditSkipSSRFCheck {
+	return isAuditAllowedHostWithSSRF(host, auditSkipSSRFCheck)
+}
+
+func isAuditAllowedHostWithSSRF(host string, skipSSRF bool) bool {
+	if skipSSRF {
 		return true
 	}
 	if host == "" || strings.EqualFold(host, "169.254.169.254") || strings.EqualFold(host, "metadata.google.internal") {
@@ -158,6 +165,10 @@ func isAuditAllowedHost(host string) bool {
 }
 
 func isAuditAllowedWebhookURL(rawURL string) bool {
+	return isAuditAllowedWebhookURLWithSSRF(rawURL, auditSkipSSRFCheck)
+}
+
+func isAuditAllowedWebhookURLWithSSRF(rawURL string, skipSSRF bool) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return false
@@ -165,7 +176,7 @@ func isAuditAllowedWebhookURL(rawURL string) bool {
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return false
 	}
-	return isAuditAllowedHost(u.Hostname())
+	return isAuditAllowedHostWithSSRF(u.Hostname(), skipSSRF)
 }
 
 func auditSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -181,7 +192,11 @@ func auditSafeDialContext(ctx context.Context, network, addr string) (net.Conn, 
 		}
 		ip = addrs[0].IP
 	}
-	if !auditSkipSSRFCheck && !isAuditSafeIP(ip) {
+	skipSSRF, ok := ctx.Value(auditSkipSSRFContextKey{}).(bool)
+	if !ok {
+		skipSSRF = auditSkipSSRFCheck
+	}
+	if !skipSSRF && !isAuditSafeIP(ip) {
 		return nil, fmt.Errorf("audit: blocked SSRF target %s", ip)
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -199,14 +214,18 @@ var auditWebhookHTTPClient = &http.Client{
 }
 
 func sendAuditWebhook(rawURL string, entry db.AuditLog) error {
-	if !isAuditAllowedWebhookURL(rawURL) {
+	return sendAuditWebhookWithSSRF(rawURL, entry, auditSkipSSRFCheck)
+}
+
+func sendAuditWebhookWithSSRF(rawURL string, entry db.AuditLog, skipSSRF bool) error {
+	if !isAuditAllowedWebhookURLWithSSRF(rawURL, skipSSRF) {
 		return errors.New("audit webhook URL blocked by SSRF policy")
 	}
 	body, err := json.Marshal(auditRowMap(entry))
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), auditSkipSSRFContextKey{}, skipSSRF), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
 	if err != nil {
@@ -227,6 +246,10 @@ func sendAuditWebhook(rawURL string, entry db.AuditLog) error {
 }
 
 func validateAuditSyslogAddr(raw string) (network, hostPort string, err error) {
+	return validateAuditSyslogAddrWithSSRF(raw, auditSkipSSRFCheck)
+}
+
+func validateAuditSyslogAddrWithSSRF(raw string, skipSSRF bool) (network, hostPort string, err error) {
 	s := strings.TrimSpace(raw)
 	network = "udp"
 	switch {
@@ -241,7 +264,7 @@ func validateAuditSyslogAddr(raw string) (network, hostPort string, err error) {
 	if splitErr != nil || host == "" || port == "" {
 		return "", "", errors.New("syslog_addr must be host:port, udp://host:port, or tcp://host:port")
 	}
-	if !isAuditAllowedHost(host) {
+	if !isAuditAllowedHostWithSSRF(host, skipSSRF) {
 		return "", "", errors.New("syslog_addr host is not allowed (SSRF protection)")
 	}
 	return network, net.JoinHostPort(host, port), nil
@@ -281,11 +304,15 @@ func formatRFC5424Syslog(entry db.AuditLog) string {
 }
 
 func sendAuditSyslog(addr string, entry db.AuditLog) error {
-	network, target, err := validateAuditSyslogAddr(addr)
+	return sendAuditSyslogWithSSRF(addr, entry, auditSkipSSRFCheck)
+}
+
+func sendAuditSyslogWithSSRF(addr string, entry db.AuditLog, skipSSRF bool) error {
+	network, target, err := validateAuditSyslogAddrWithSSRF(addr, skipSSRF)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), auditSkipSSRFContextKey{}, skipSSRF), 3*time.Second)
 	defer cancel()
 	conn, err := auditSafeDialContext(ctx, network, target)
 	if err != nil {
