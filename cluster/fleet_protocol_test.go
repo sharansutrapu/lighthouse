@@ -267,31 +267,31 @@ func TestInsecureHubURLs(t *testing.T) {
 }
 
 func TestStartSpokeAgent_RefusesUnencryptedHubUnlessOptedIn(t *testing.T) {
-	originalDial, originalRunning, originalInterval := dialFunc, agentRunning, reconnectInterval
-	t.Cleanup(func() { dialFunc, agentRunning, reconnectInterval = originalDial, originalRunning, originalInterval })
+	originalDial, originalRunning, originalInterval := dialFunc, agentRunning.Load(), reconnectInterval
+	t.Cleanup(func() { dialFunc, reconnectInterval = originalDial, originalInterval; agentRunning.Store(originalRunning) })
 	reconnectInterval = time.Millisecond
 
 	dials := 0
 	dialFunc = func(string, http.Header) (WSConn, error) {
 		dials++
-		agentRunning = false
+		agentRunning.Store(false)
 		return nil, fmt.Errorf("stop")
 	}
 
 	t.Setenv("HUB_ALLOW_INSECURE_WS", "")
-	agentRunning = true
+	agentRunning.Store(true)
 	StartSpokeAgent("http://hub.example.com", "tok", "n1", getMockDockerClient())
 	assert.Zero(t, dials, "a credential is never sent over ws:// without an explicit opt-in")
 
 	t.Setenv("HUB_ALLOW_INSECURE_WS", "true")
-	agentRunning = true
+	agentRunning.Store(true)
 	StartSpokeAgent("http://hub.example.com", "tok", "n1", getMockDockerClient())
 	assert.Equal(t, 1, dials)
 
 	t.Setenv("HUB_ALLOW_INSECURE_WS", "")
 	for _, hub := range []string{"https://hub.example.com", "http://localhost:8000", "ws://127.0.0.1:1"} {
 		dials = 0
-		agentRunning = true
+		agentRunning.Store(true)
 		StartSpokeAgent(hub, "tok", "n1", getMockDockerClient())
 		assert.Equal(t, 1, dials, hub)
 	}

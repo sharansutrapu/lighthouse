@@ -22,9 +22,15 @@ import (
 
 const auditForwardQueueSize = 256
 
+type auditForwardItem struct {
+	entry      db.AuditLog
+	webhookURL string
+	syslogAddr string
+}
+
 var (
 	auditForwardOnce sync.Once
-	auditForwardCh   = make(chan db.AuditLog, auditForwardQueueSize)
+	auditForwardCh   = make(chan auditForwardItem, auditForwardQueueSize)
 	// auditSkipSSRFCheck lets unit tests point webhook/syslog forwarders at
 	// local httptest/net.PacketConn servers. Always false in production.
 	auditSkipSSRFCheck bool
@@ -64,8 +70,8 @@ func runAuditForwardLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case entry := <-auditForwardCh:
-			forwardAuditEntry(entry)
+		case item := <-auditForwardCh:
+			forwardAuditTarget(item.entry, item.webhookURL, item.syslogAddr)
 		}
 	}
 }
@@ -76,9 +82,14 @@ func enqueueAuditForward(entry db.AuditLog) {
 	if db.GormDB == nil {
 		return
 	}
+	webhookURL := GetFeatureSecret(settingAuditWebhookURL)
+	syslogAddr := strings.TrimSpace(GetFeatureSetting(settingAuditSyslogAddr, ""))
+	if webhookURL == "" && syslogAddr == "" {
+		return
+	}
 	startAuditForwarderIfNeeded()
 	select {
-	case auditForwardCh <- entry:
+	case auditForwardCh <- auditForwardItem{entry: entry, webhookURL: webhookURL, syslogAddr: syslogAddr}:
 	default:
 		// Bounded queue full: drop rather than stalling callers.
 	}
@@ -88,12 +99,18 @@ func forwardAuditEntry(entry db.AuditLog) {
 	if db.GormDB == nil {
 		return
 	}
-	if webhookURL := GetFeatureSecret(settingAuditWebhookURL); webhookURL != "" {
+	webhookURL := GetFeatureSecret(settingAuditWebhookURL)
+	syslogAddr := strings.TrimSpace(GetFeatureSetting(settingAuditSyslogAddr, ""))
+	forwardAuditTarget(entry, webhookURL, syslogAddr)
+}
+
+func forwardAuditTarget(entry db.AuditLog, webhookURL, syslogAddr string) {
+	if webhookURL != "" {
 		if err := sendAuditWebhook(webhookURL, entry); err != nil {
 			log.Printf("[Audit] webhook forward failed: %v", err)
 		}
 	}
-	if syslogAddr := strings.TrimSpace(GetFeatureSetting(settingAuditSyslogAddr, "")); syslogAddr != "" {
+	if syslogAddr != "" {
 		if err := sendAuditSyslog(syslogAddr, entry); err != nil {
 			log.Printf("[Audit] syslog forward failed: %v", err)
 		}

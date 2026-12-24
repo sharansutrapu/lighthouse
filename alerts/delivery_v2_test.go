@@ -652,6 +652,7 @@ func TestHistoryRecordsTheNodeTheAlertIsAbout(t *testing.T) {
 	env.am.processContainerEvent(dieEvent("node-local", "1"))
 	eventually(t, 3*time.Second, "the alert", func() bool { return len(historyOf("node-local")) == 1 })
 	assert.Equal(t, "hub-1", historyOf("node-local")[0].NodeID)
+	eventually(t, 3*time.Second, "the incident", func() bool { return len(incidentsOf("node-local")) == 1 })
 	inc := incidentsOf("node-local")
 	require.Len(t, inc, 1)
 	assert.Equal(t, "hub-1", inc[0].NodeID)

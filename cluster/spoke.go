@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -69,7 +70,11 @@ var reconnectInterval = 5 * time.Second
 // commandTimeout bounds one hub-dispatched start/stop/restart/delete.
 const commandTimeout = 60 * time.Second
 
-var agentRunning = true
+var agentRunning atomic.Bool
+
+func init() {
+	agentRunning.Store(true)
+}
 
 // SpokeVersion is the build version a spoke reports to its hub.
 var SpokeVersion string
@@ -217,7 +222,7 @@ func StartSpokeAgent(hubURL, hubToken, nodeID string, cli *client.Client) {
 	requestHeader.Set("Authorization", "Bearer "+hubToken)
 
 	attempt := 0
-	for agentRunning {
+	for agentRunning.Load() {
 		log.Printf("[Spoke] Connecting to Hub as node %s", nodeID)
 		ws, err := dialFunc(connectURL, requestHeader)
 		if err != nil {

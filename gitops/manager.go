@@ -5,6 +5,7 @@
 package gitops
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -243,23 +244,26 @@ func runCmdWithTimeout(timeout time.Duration, dir string, env []string, name str
 		cmd.Env = env
 	}
 
-	type cmdResult struct {
-		out []byte
-		err error
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
-	ch := make(chan cmdResult, 1)
+
+	errCh := make(chan error, 1)
 	go func() {
-		out, err := cmd.CombinedOutput()
-		ch <- cmdResult{out: out, err: err}
+		errCh <- cmd.Wait()
 	}()
 
 	select {
-	case res := <-ch:
-		return res.out, res.err
+	case err := <-errCh:
+		return out.Bytes(), err
 	case <-ctx.Done():
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		<-errCh
 		return nil, fmt.Errorf("%s timed out after %s", name, timeout)
 	}
 }

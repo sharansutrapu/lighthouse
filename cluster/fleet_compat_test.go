@@ -60,12 +60,13 @@ func (l *messageLog) first(kind string) json.RawMessage {
 // agentEnv makes the spoke agent quick and restores its globals afterwards.
 func agentEnv(t *testing.T) {
 	t.Helper()
-	originalRunning, originalReconnect, originalSync, originalLive := agentRunning, reconnectInterval, syncInterval, liveStatsInterval
+	originalRunning, originalReconnect, originalSync, originalLive := agentRunning.Load(), reconnectInterval, syncInterval, liveStatsInterval
 	originalDial, originalClient, originalWS := dialFunc, dockerClient, spokeWs
 	reconnectInterval, syncInterval, liveStatsInterval = time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
-	agentRunning = true
+	agentRunning.Store(true)
 	t.Cleanup(func() {
-		agentRunning, reconnectInterval, syncInterval, liveStatsInterval = originalRunning, originalReconnect, originalSync, originalLive
+		agentRunning.Store(originalRunning)
+		reconnectInterval, syncInterval, liveStatsInterval = originalReconnect, originalSync, originalLive
 		spokeWriteMu.Lock()
 		dialFunc, dockerClient, spokeWs = originalDial, originalClient, originalWS
 		spokeWriteMu.Unlock()
@@ -91,7 +92,7 @@ func runAgent(t *testing.T, hubURL, token, node string, cli *client.Client, disc
 		StartSpokeAgent(hubURL, token, node, cli)
 	}()
 	return func() {
-		agentRunning = false
+		agentRunning.Store(false)
 		if disconnect != nil {
 			disconnect()
 		}

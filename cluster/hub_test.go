@@ -133,13 +133,13 @@ func TestMalformedSpokeInventoryPreservesLastSnapshot(t *testing.T) {
 func TestHubSpokeWebSocketRoundTrip(t *testing.T) {
 	const nodeID = "wire-integration-node"
 	originalDial := dialFunc
-	originalRunning := agentRunning
+	originalRunning := agentRunning.Load()
 	originalReconnect := reconnectInterval
 	originalClient := dockerClient
 	originalWS := spokeWs
 	defer func() {
 		dialFunc = originalDial
-		agentRunning = originalRunning
+		agentRunning.Store(originalRunning)
 		reconnectInterval = originalReconnect
 		spokeWriteMu.Lock()
 		dockerClient = originalClient
@@ -159,7 +159,7 @@ func TestHubSpokeWebSocketRoundTrip(t *testing.T) {
 	defer server.Close()
 	connected := make(chan *websocket.Conn, 1)
 	dialFunc = func(endpoint string, header http.Header) (WSConn, error) {
-		agentRunning = false
+		agentRunning.Store(false)
 		connection, response, err := websocket.DefaultDialer.Dial(endpoint, header)
 		if response != nil {
 			_ = response.Body.Close()
@@ -169,7 +169,7 @@ func TestHubSpokeWebSocketRoundTrip(t *testing.T) {
 		}
 		return connection, err
 	}
-	agentRunning = true
+	agentRunning.Store(true)
 	reconnectInterval = time.Millisecond
 	done := make(chan struct{})
 	go func() {

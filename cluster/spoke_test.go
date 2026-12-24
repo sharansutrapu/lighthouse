@@ -137,12 +137,12 @@ func TestStartSpokeAgent(t *testing.T) {
 	originalDialFunc := dialFunc
 	originalSyncInterval := syncInterval
 	originalReconnectInterval := reconnectInterval
-	originalAgentRunning := agentRunning
+	originalAgentRunning := agentRunning.Load()
 	t.Cleanup(func() {
 		dialFunc = originalDialFunc
 		syncInterval = originalSyncInterval
 		reconnectInterval = originalReconnectInterval
-		agentRunning = originalAgentRunning
+		agentRunning.Store(originalAgentRunning)
 	})
 
 	// Call default dialFunc to cover it
@@ -150,7 +150,7 @@ func TestStartSpokeAgent(t *testing.T) {
 
 	syncInterval = 10 * time.Millisecond
 	reconnectInterval = 10 * time.Millisecond
-	agentRunning = true
+	agentRunning.Store(true)
 
 	dialCount := 0
 	var authHeader string
@@ -161,7 +161,7 @@ func TestStartSpokeAgent(t *testing.T) {
 		if dialCount == 1 {
 			return nil, errors.New("dial error")
 		}
-		defer func() { agentRunning = false }()
+		defer func() { agentRunning.Store(false) }()
 		mws := &mockSpokeWSConn{
 			readMsgs: [][]byte{
 				[]byte(`{"type":"command","action":"start","container_id":"c1"}`),
