@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,9 +29,15 @@ func covWSStart(t *testing.T, env *covPlatEnv) *covWSServer {
 	initWSUpgrader()
 	origCheck := upgrader.CheckOrigin
 	upgrader.CheckOrigin = func(*http.Request) bool { return true }
-	srv := httptest.NewServer(env.e)
+	var wg sync.WaitGroup
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wg.Add(1)
+		defer wg.Done()
+		env.e.ServeHTTP(w, r)
+	}))
 	t.Cleanup(func() {
 		srv.Close()
+		wg.Wait()
 		upgrader.CheckOrigin = origCheck
 	})
 	return &covWSServer{env: env, srv: srv}
