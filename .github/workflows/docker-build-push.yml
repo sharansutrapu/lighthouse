@@ -31,7 +31,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,9 +67,6 @@ jobs:
           path: ${{ runner.temp }}/coverage.out
           retention-days: 7
 
-      - name: Repository race checks
-        run: go test -race -p 2 ./... -count=1 -timeout=20m
-
       - name: Scan Go binary for vulnerabilities
         run: |
           go build -o "$RUNNER_TEMP/lighthouse" .
@@ -99,6 +96,32 @@ jobs:
               sys.exit(1)
           print("Only known/mitigated upstream advisories (GO-2026-6875, GO-2026-6872, GO-2026-6278) affect this binary; safe to proceed.")
           ' "$RUNNER_TEMP/vuln.txt"
+
+  race-test:
+    name: Race checks (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: root
+            packages: .
+          - label: packages
+            packages: ./ai/... ./alerts/... ./archival/... ./backup/... ./cluster/... ./cmd/... ./db/... ./eventbus/... ./gitops/... ./scanner/... ./vault/...
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+
+      - name: Repository race checks
+        run: go test -race -p 2 ${{ matrix.packages }} -count=1 -timeout=18m
 
   frontend-test:
     name: Frontend tests and audit
@@ -130,7 +153,7 @@ jobs:
 
   integration-test:
     name: Real fleet and browser tests
-    needs: [test, frontend-test]
+    needs: [test, race-test, frontend-test]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -168,7 +191,7 @@ jobs:
 
   build-and-push:
     name: Build and push image
-    needs: [test, frontend-test, integration-test]
+    needs: [test, race-test, frontend-test, integration-test]
     runs-on: ubuntu-latest
     environment: Prod
     timeout-minutes: 30
