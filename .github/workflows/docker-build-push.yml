@@ -105,10 +105,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: root
-            packages: .
+          - label: root-a-l
+            args: -run ^Test[ABD-L] .
+          - label: root-c
+            args: -run ^TestC .
+          - label: root-m-z
+            args: -run ^Test[M-Z] .
           - label: packages
-            packages: ./ai/... ./alerts/... ./archival/... ./backup/... ./cluster/... ./cmd/... ./db/... ./eventbus/... ./gitops/... ./scanner/... ./vault/...
+            args: -p 2 ./ai/... ./alerts/... ./archival/... ./backup/... ./cluster/... ./cmd/... ./db/... ./eventbus/... ./gitops/... ./scanner/... ./vault/...
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,7 +125,7 @@ jobs:
           cache: true
 
       - name: Repository race checks
-        run: go test -race -p 2 ${{ matrix.packages }} -count=1 -timeout=18m
+        run: go test -race ${{ matrix.args }} -count=1 -timeout=18m
 
   frontend-test:
     name: Frontend tests and audit
