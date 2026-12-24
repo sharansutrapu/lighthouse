@@ -538,3 +538,73 @@ test('unmounting cancels scan polling', async (context) => {
   await tick();
   assert.equal(scanGets().length, before);
 });
+
+test('details modal segregates OS-level and Application-level findings and card Export downloads container JSON', async () => {
+  store['nginx:1'] = {
+    created_at: T0,
+    result: JSON.stringify({
+      Results: [
+        {
+          Target: 'nginx:1 (debian 12)',
+          Class: 'os-pkgs',
+          Type: 'debian',
+          Vulnerabilities: [vuln('CVE-OS-1', 'HIGH', { PkgName: 'openssl' })],
+        },
+        {
+          Target: 'app/package-lock.json',
+          Class: 'lang-pkgs',
+          Type: 'npm',
+          Vulnerabilities: [vuln('CVE-APP-1', 'CRITICAL', { PkgName: 'lodash' })],
+        },
+      ],
+    }),
+  };
+  await open({ containers: [web] });
+
+  await cardBtn('web', 'Details').trigger('click');
+  const dialog = dialogEl();
+  const tabs = [...dialog.querySelectorAll('.layer-tab')];
+  assert.deepEqual(
+    tabs.map((t) => t.textContent.trim()),
+    ['All (2)', 'OS Level (1)', 'Application Level (1)'],
+  );
+  assert.equal(dialog.querySelectorAll('.vuln-item').length, 2);
+
+  tabs[1].click();
+  await flush();
+  assert.deepEqual(
+    [...dialog.querySelectorAll('.vuln-id')].map((e) => e.textContent.trim()),
+    ['CVE-OS-1'],
+  );
+
+  tabs[2].click();
+  await flush();
+  assert.deepEqual(
+    [...dialog.querySelectorAll('.vuln-id')].map((e) => e.textContent.trim()),
+    ['CVE-APP-1'],
+  );
+
+  bodyButton('Close').click();
+  await flush();
+
+  const blobs = [];
+  const origClick = window.HTMLAnchorElement.prototype.click;
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = (blob) => { blobs.push(blob); return 'blob:single'; };
+  URL.revokeObjectURL = () => {};
+  window.HTMLAnchorElement.prototype.click = () => {};
+  try {
+    await cardBtn('web', 'Export').trigger('click');
+    await flush();
+  } finally {
+    window.HTMLAnchorElement.prototype.click = origClick;
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+  assert.equal(blobs.length, 1);
+  const exported = JSON.parse(await blobs[0].text());
+  assert.equal(exported.container, 'web');
+  assert.deepEqual(exported.results.map((r) => r.layer), ['os', 'app']);
+  assert.equal(toast().title, 'Export Successful');
+});

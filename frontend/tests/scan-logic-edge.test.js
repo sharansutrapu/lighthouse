@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   DIFF_KINDS,
   MAX_VEX_BYTES,
+  classifyTargetLayer,
+  countByLayer,
   daysUntil,
   diffClass,
   diffCounts,
@@ -90,9 +92,20 @@ test('flattenFindings fills defaults for sparse vulnerabilities and tolerates mi
     ],
   });
   assert.deepEqual(sparse, {
-    key: 'undefined|undefined|undefined|undefined', target: '', id: '', pkg: '', installed: '', fixed: '', severity: 'UNKNOWN', title: '', url: '',
+    key: 'undefined|undefined|undefined|undefined', target: '', targetType: '', layer: 'app', id: '', pkg: '', installed: '', fixed: '', severity: 'UNKNOWN', title: '', url: '',
     fix: false, epss: null, percentile: null, kev: false, priority: null, suppressed: false, suppression: null,
   });
+  assert.equal(classifyTargetLayer({ Class: 'os-pkgs', Type: 'npm' }), 'os');
+  assert.equal(classifyTargetLayer({ Class: 'lang-pkgs', Type: 'alpine' }), 'app');
+  assert.equal(classifyTargetLayer({ Type: 'alpine' }), 'os');
+  assert.equal(classifyTargetLayer({ Type: 'gobinary' }), 'app');
+  const layerSample = [
+    { id: 'CVE-OS', pkg: 'musl', title: 'os', fix: true, suppressed: false, layer: 'os' },
+    { id: 'CVE-APP', pkg: 'lodash', title: 'app', fix: false, suppressed: false, layer: 'app' },
+  ];
+  assert.deepEqual(countByLayer(layerSample), { all: 2, os: 1, app: 1 });
+  assert.deepEqual(filterFindings(layerSample, { layer: 'os' }).map((f) => f.id), ['CVE-OS']);
+  assert.deepEqual(filterFindings(layerSample, { layer: 'app' }).map((f) => f.id), ['CVE-APP']);
   assert.equal(rich.fix, false, 'an explicit fix_available wins over FixedVersion');
   assert.equal(rich.priority, 55);
   assert.equal(rich.url, '');

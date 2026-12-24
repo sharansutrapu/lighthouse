@@ -83,18 +83,40 @@ export function safeHttpUrl(value) {
   }
 }
 
+const OS_TARGET_TYPES = new Set([
+  'alpine', 'debian', 'ubuntu', 'centos', 'rhel', 'redhat', 'fedora',
+  'amazon', 'oracle', 'suse', 'opensuse', 'opensuse-leap',
+  'opensuse-tumbleweed', 'sles', 'rocky', 'alma', 'wolfi', 'chainguard',
+  'photon', 'mariner', 'cbl-mariner', 'azurelinux',
+]);
+
+// classifyTargetLayer segregates a Trivy target into 'os' (OS packages) or
+// 'app' (application/language dependencies).
+export function classifyTargetLayer(target) {
+  const cls = String(target?.Class ?? '').trim().toLowerCase();
+  if (cls === 'os-pkgs') return 'os';
+  if (cls === 'lang-pkgs') return 'app';
+  const typ = String(target?.Type ?? '').trim().toLowerCase();
+  if (OS_TARGET_TYPES.has(typ)) return 'os';
+  return 'app';
+}
+
 // flattenFindings lists every vulnerability of a parsed Trivy report with the
 // fields the UI shows. Enrichment fields are optional: a report fetched without
 // ?enrich=1 simply has no priority.
 export function flattenFindings(data) {
   const out = [];
   for (const target of data?.Results ?? []) {
+    const layer = classifyTargetLayer(target);
+    const targetType = target?.Type ?? '';
     for (const v of target?.Vulnerabilities ?? []) {
       const fix = typeof v.fix_available === 'boolean' ? v.fix_available : Boolean(v.FixedVersion);
       const hasPriority = Number.isFinite(Number(v.priority)) && v.priority !== null && v.priority !== undefined;
       out.push({
         key: `${v.VulnerabilityID}|${v.PkgName}|${v.InstalledVersion}|${target.Target}`,
         target: target.Target ?? '',
+        targetType,
+        layer,
         id: v.VulnerabilityID ?? '',
         pkg: v.PkgName ?? '',
         installed: v.InstalledVersion ?? '',
@@ -128,15 +150,29 @@ export function sortFindings(findings) {
   });
 }
 
-// filterFindings applies the Scans toggles and the text search.
-export function filterFindings(findings, { fixableOnly = false, showSuppressed = false, query = '' } = {}) {
+// filterFindings applies the Scans toggles, layer filter, and the text search.
+export function filterFindings(findings, { fixableOnly = false, showSuppressed = false, query = '', layer = 'all' } = {}) {
   const q = query.trim().toLowerCase();
   return findings.filter((f) => {
     if (f.suppressed && !showSuppressed) return false;
     if (fixableOnly && !f.fix) return false;
+    if ((layer === 'os' || layer === 'app') && f.layer !== layer) return false;
     if (q && !`${f.id} ${f.pkg} ${f.title}`.toLowerCase().includes(q)) return false;
     return true;
   });
+}
+
+// countByLayer summarizes finding counts across OS and Application layers
+// under the active non-layer filters.
+export function countByLayer(findings, { fixableOnly = false, showSuppressed = false, query = '' } = {}) {
+  const base = filterFindings(findings, { fixableOnly, showSuppressed, query, layer: 'all' });
+  let os = 0;
+  let app = 0;
+  for (const f of base) {
+    if (f.layer === 'os') os += 1;
+    else app += 1;
+  }
+  return { all: base.length, os, app };
 }
 
 // parseScanResult turns the GET /api/images/scans response into what a scan card

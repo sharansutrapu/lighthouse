@@ -144,6 +144,13 @@
             Details
           </button>
           <button
+            class="page-btn glass sm"
+            v-if="scanResults[c.id]"
+            @click="exportContainer(c)"
+          >
+            Export
+          </button>
+          <button
             v-if="c.capabilities?.scan !== false && canRunScans"
             class="page-btn primary sm"
             :disabled="scanning[c.id]"
@@ -168,6 +175,36 @@
               <span v-if="activeScanSummary" class="details-count">
                 Showing {{ filteredFindings.length }} of {{ allFindings.length }} finding{{ allFindings.length === 1 ? '' : 's' }}
               </span>
+            </div>
+
+            <div class="layer-tabs" role="tablist" aria-label="Vulnerability layer">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="layerFilter === 'all'"
+                :class="['layer-tab', { active: layerFilter === 'all' }]"
+                @click="layerFilter = 'all'"
+              >
+                All ({{ layerCounts.all }})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="layerFilter === 'os'"
+                :class="['layer-tab', { active: layerFilter === 'os' }]"
+                @click="layerFilter = 'os'"
+              >
+                OS Level ({{ layerCounts.os }})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="layerFilter === 'app'"
+                :class="['layer-tab', { active: layerFilter === 'app' }]"
+                @click="layerFilter = 'app'"
+              >
+                Application Level ({{ layerCounts.app }})
+              </button>
             </div>
 
             <div class="details-toolbar">
@@ -229,6 +266,9 @@
                   </span>
                   <a v-if="safeHref(f.url)" :href="safeHref(f.url)" target="_blank" rel="noopener noreferrer" class="vuln-id">{{ f.id }}</a>
                   <span v-else class="vuln-id" style="text-decoration: none; cursor: default;">{{ f.id }}</span>
+                  <span :class="['layer-pill', f.layer === 'os' ? 'layer-os' : 'layer-app']">
+                    {{ f.layer === 'os' ? 'OS' : 'App' }}{{ f.targetType ? ` · ${f.targetType}` : '' }}
+                  </span>
                   <span class="vuln-pkg">{{ f.pkg }}</span>
                   <span v-if="f.target" class="vuln-target">{{ f.target }}</span>
                   <button
@@ -370,6 +410,8 @@ import { showToast, sharedState } from '../utils/sharedState';
 import { confirmDialog } from '../components/ui/useConfirm.js';
 import { useModalA11y } from '../composables/useModalA11y';
 import {
+  classifyTargetLayer,
+  countByLayer,
   parseScanResult,
   flattenFindings,
   sortFindings,
@@ -469,34 +511,46 @@ const downloadJSON = (filename, data) => {
   URL.revokeObjectURL(url);
 };
 
+const buildContainerExportPayload = (c) => ({
+  container: displayName(c),
+  image: c.image,
+  scan_date: scanResults.value[c.id].createdAt,
+  results: (scanResults.value[c.id].data?.Results || [])
+    .map(target => ({
+      target: target.Target,
+      layer: classifyTargetLayer(target),
+      type: target.Type || null,
+      vulnerabilities: (target.Vulnerabilities || [])
+        .filter(v => !v.suppressed)
+        .map(v => ({
+          id: v.VulnerabilityID,
+          package: v.PkgName,
+          installed_version: v.InstalledVersion,
+          fixed_version: v.FixedVersion || null,
+          severity: v.Severity,
+          priority: v.priority ?? null,
+          kev: v.kev === true,
+          epss: v.epss ?? null,
+          title: v.Title || '',
+          url: v.PrimaryURL || '',
+        })),
+    }))
+    .filter(target => target.vulnerabilities.length > 0),
+});
+
+const exportContainer = (c) => {
+  if (!scanResults.value[c.id]) return;
+  const slug = displayName(c).replace(/[^a-zA-Z0-9._-]+/g, '_');
+  const dateStr = new Date().toISOString().split('T')[0];
+  downloadJSON(`lighthouse-scan-${slug}-${dateStr}.json`, buildContainerExportPayload(c));
+  showToast('Export Successful', `Exported ${displayName(c)} scan to JSON.`, 'success');
+};
+
 const exportSelected = () => {
   if (selectedScans.value.size === 0) return;
   const dataToExport = containers.value
     .filter(c => selectedScans.value.has(c.id) && scanResults.value[c.id])
-    .map(c => ({
-      container: displayName(c),
-      image: c.image,
-      scan_date: scanResults.value[c.id].createdAt,
-      results: (scanResults.value[c.id].data?.Results || [])
-        .map(target => ({
-          target: target.Target,
-          vulnerabilities: (target.Vulnerabilities || [])
-            .filter(v => !v.suppressed)
-            .map(v => ({
-              id: v.VulnerabilityID,
-              package: v.PkgName,
-              installed_version: v.InstalledVersion,
-              fixed_version: v.FixedVersion || null,
-              severity: v.Severity,
-              priority: v.priority ?? null,
-              kev: v.kev === true,
-              epss: v.epss ?? null,
-              title: v.Title || '',
-              url: v.PrimaryURL || '',
-            })),
-        }))
-        .filter(target => target.vulnerabilities.length > 0),
-    }));
+    .map(buildContainerExportPayload);
 
   downloadJSON(`lighthouse-scans-${new Date().toISOString().split('T')[0]}.json`, dataToExport);
   showToast('Export Successful', `Exported ${dataToExport.length} scan(s) to JSON.`, 'success');
@@ -533,6 +587,7 @@ const activeContainerName = ref('');
 const detailsQuery = ref('');
 const fixableOnly = ref(false);
 const showSuppressed = ref(false);
+const layerFilter = ref('all');
 
 const activeContainer = computed(() =>
   containers.value.find(c => c.id === activeContainerId.value) || null,
@@ -543,11 +598,19 @@ const activeScanSummary = computed(() =>
 const activeScan = computed(() => activeScanSummary.value?.data || null);
 
 const allFindings = computed(() => sortFindings(flattenFindings(activeScan.value)));
+const layerCounts = computed(() =>
+  countByLayer(allFindings.value, {
+    fixableOnly: fixableOnly.value,
+    showSuppressed: showSuppressed.value,
+    query: detailsQuery.value,
+  }),
+);
 const filteredFindings = computed(() =>
   filterFindings(allFindings.value, {
     fixableOnly: fixableOnly.value,
     showSuppressed: showSuppressed.value,
     query: detailsQuery.value,
+    layer: layerFilter.value,
   }),
 );
 
@@ -714,6 +777,7 @@ const viewDetails = (c) => {
   detailsQuery.value = '';
   fixableOnly.value = false;
   showSuppressed.value = false;
+  layerFilter.value = 'all';
   showModal.value = true;
 };
 
@@ -866,6 +930,37 @@ onUnmounted(() => {
 }
 .details-image { font-size: 0.78rem; color: var(--text-mute); margin: 0.25rem 0 0; word-break: break-all; }
 .details-count { font-size: 0.8rem; color: var(--text-mute); white-space: nowrap; }
+.layer-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+}
+.layer-tab {
+  padding: 0.35rem 0.75rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.layer-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.layer-pill {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+}
+.layer-pill.layer-os { background: rgba(59, 130, 246, 0.14); color: #3b82f6; border-color: rgba(59, 130, 246, 0.35); }
+.layer-pill.layer-app { background: rgba(168, 85, 247, 0.14); color: #a855f7; border-color: rgba(168, 85, 247, 0.35); }
 .details-toolbar {
   display: flex;
   flex-wrap: wrap;
