@@ -61,7 +61,6 @@ lighthouse_bin
 # Local-only AI hand-off data and scratch work (kept on disk, never pushed). Anchored to the
 # repo root so a future frontend/src/features/reports/ folder is not swallowed.
 /ai-data/
-/AGENTS.md
 /reports/
 /.work/
 
