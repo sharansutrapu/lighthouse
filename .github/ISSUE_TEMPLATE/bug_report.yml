@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a reproducible bug or regression in LightHouse.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please check [existing issues](https://github.com/sharansutrapu/lighthouse/issues) first, and **do not** report security vulnerabilities here (use Private Vulnerability Reporting instead).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, API calls, or UI actions to trigger the issue.
+      placeholder: |
+        1. Start LightHouse in standalone/hub mode...
+        2. Navigate to '...'
+        3. Observe error...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LightHouse Version / Image Tag
+      placeholder: e.g. main, v1.x, or commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Deployment Mode
+      options:
+        - Standalone
+        - Hub + Spoke
+        - Local development (go run)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Container logs or browser console errors (redact any tokens or passwords).
+      render: shell
+  - type: checkboxes
+    id: llm_disclosure
+    attributes:
+      label: AI / LLM Disclosure
+      options:
+        - label: An LLM or AI coding assistant was used to help identify or investigate this issue (no unverified code snippets attached).
+          required: false
