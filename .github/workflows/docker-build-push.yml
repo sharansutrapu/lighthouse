@@ -259,13 +259,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Audit runtime image
+      - name: Report all image vulnerabilities (including unfixed)
         run: >-
           docker run --rm
           -v /var/run/docker.sock:/var/run/docker.sock
           -v "$GITHUB_WORKSPACE/.trivyignore:/work/.trivyignore:ro"
           aquasec/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
-          image --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+          image --scanners vuln --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 0
+          --ignorefile /work/.trivyignore
+          --timeout 10m lighthouse:scan
+
+      - name: Audit runtime image (block all fixable CVEs)
+        run: >-
+          docker run --rm
+          -v /var/run/docker.sock:/var/run/docker.sock
+          -v "$GITHUB_WORKSPACE/.trivyignore:/work/.trivyignore:ro"
+          aquasec/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+          image --scanners vuln --severity LOW,MEDIUM,HIGH,CRITICAL --ignore-unfixed --exit-code 1
           --ignorefile /work/.trivyignore
           --timeout 10m lighthouse:scan
 
