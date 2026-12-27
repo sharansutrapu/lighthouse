@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -p 2 -ldflags="-s -w" -o lighthouse .
 
 # Stage 3: Final runtime image
-FROM alpine:3.24
+FROM alpine:3.25
 WORKDIR /app
 RUN apk upgrade --no-cache && \
     apk add --no-cache ca-certificates docker-cli docker-cli-compose git "libcrypto3>=3.5.9-r1" "libssl3>=3.5.9-r1"
