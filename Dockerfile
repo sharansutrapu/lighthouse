@@ -8,7 +8,7 @@ COPY frontend/ ./
 RUN pnpm run build
 
 # Stage 2: Build the Go backend (build entire package, not main.go alone)
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24 AS backend-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24 AS backend-builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN GOTOOLCHAIN=local go mod download
