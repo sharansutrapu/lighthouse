@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"errors"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -262,7 +263,11 @@ func identityRevokeAllAudited(userID uint, reason string) {
 	}
 	var u db.User
 	db.GormDB.Select("id", "username").First(&u, userID)
-	logAudit(int(userID), u.Username, "SESSION_REVOKED", "User:"+u.Username, "Success", strconv.FormatInt(n, 10)+" session(s) revoked: "+reason)
+	actorID := 0
+	if userID <= math.MaxInt {
+		actorID = int(userID)
+	}
+	logAudit(actorID, u.Username, "SESSION_REVOKED", "User:"+u.Username, "Success", strconv.FormatInt(n, 10)+" session(s) revoked: "+reason)
 }
 
 type sessionView struct {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -111,7 +112,7 @@ func verifyOnCallAckToken(token string, now time.Time) (alertID uint, responder 
 		return 0, "", false
 	}
 	id64, err := strconv.ParseUint(fields[0], 10, 64)
-	if err != nil {
+	if err != nil || id64 > math.MaxUint {
 		return 0, "", false
 	}
 	expUnix, err := strconv.ParseInt(fields[2], 10, 64)

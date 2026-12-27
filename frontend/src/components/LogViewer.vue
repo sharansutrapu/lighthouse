@@ -381,7 +381,7 @@ const downloadDialogRef = ref(null);
 const downloadingFull = ref(false);
 const isFullScreen = ref(false);
 // Several viewers can share a page (Logs.vue), so line ids must be unique per instance.
-const viewerUid = `lv${Math.random().toString(36).slice(2, 8)}`;
+const viewerUid = `lv${globalThis.crypto.randomUUID().slice(0, 8)}`;
 const stats = ref({ cpu: "0.00", memory: "0B / 0B", memPercent: 0 });
 const isLoadingHistory = ref(false);
 const hasMoreHistory = ref(true);

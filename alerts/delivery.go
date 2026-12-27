@@ -611,10 +611,16 @@ func sendMailSTARTTLS(addr string, auth smtp.Auth, from string, to []string, msg
 
 // deliverMessage runs the MAIL, RCPT and DATA steps and ends the session.
 func deliverMessage(c smtpClient, from string, to []string, msg []byte) error {
+	if strings.ContainsAny(from, "\r\n") {
+		return fmt.Errorf("alerts/delivery: invalid sender address")
+	}
 	if err := c.Mail(from); err != nil {
 		return err
 	}
 	for _, rcpt := range to {
+		if strings.ContainsAny(rcpt, "\r\n") {
+			return fmt.Errorf("alerts/delivery: invalid recipient address")
+		}
 		if err := c.Rcpt(rcpt); err != nil {
 			return err
 		}

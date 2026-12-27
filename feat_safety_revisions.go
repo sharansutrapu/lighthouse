@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -285,7 +286,7 @@ func stackFromParam(c echo.Context) (db.Stack, bool) {
 func revisionFromParam(c echo.Context, stackID uint) (StackRevision, bool) {
 	var rev StackRevision
 	n, ok := parseUintParam(c.Param("rev"))
-	if ok {
+	if ok && n <= math.MaxInt {
 		var rows []StackRevision
 		if err := db.GormDB.Where("stack_id = ? AND revision = ?", stackID, int(n)).Limit(1).Find(&rows).Error; err == nil && len(rows) == 1 {
 			return rows[0], true

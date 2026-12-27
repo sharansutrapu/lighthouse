@@ -132,7 +132,7 @@ const props = defineProps({
 });
 const emit = defineEmits(['close', 'saved']);
 
-const uid = Math.random().toString(36).slice(2, 8);
+const uid = globalThis.crypto.randomUUID().slice(0, 8);
 const ids = {
   title: `sd-title-${uid}`,
   vuln: `sd-vuln-${uid}`,
