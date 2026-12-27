@@ -627,8 +627,16 @@ func TestShellSessionsAreAuditedForTheExecCorrelation(t *testing.T) {
 
 	e := echo.New()
 	e.GET("/ws/shell/:id", handleGETWsShellId(cli))
-	srv := httptest.NewServer(e)
-	defer srv.Close()
+	var wg sync.WaitGroup
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wg.Add(1)
+		defer wg.Done()
+		e.ServeHTTP(w, r)
+	}))
+	defer func() {
+		srv.Close()
+		wg.Wait()
+	}()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/shell/c1"
 	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, wsBearerHeader(token))
 	if resp != nil {
