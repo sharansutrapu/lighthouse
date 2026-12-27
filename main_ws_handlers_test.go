@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -665,8 +666,7 @@ func TestHandleGETWsShellId_RealConnection_ExecCreateFails(t *testing.T) {
 
 	e := echo.New()
 	e.GET("/ws/shell/:id", handleGETWsShellId(cli))
-	srv := httptest.NewServer(e)
-	defer srv.Close()
+	srv := newTrackedWSServer(t, e)
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/shell/c1"
 	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, wsBearerHeader(token))
@@ -685,6 +685,21 @@ func TestHandleGETWsShellId_RealConnection_ExecCreateFails(t *testing.T) {
 	_, msg, err := conn.ReadMessage()
 	assert.NoError(t, err)
 	assert.Contains(t, string(msg), "Failed to create terminal session")
+}
+
+func newTrackedWSServer(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	var wg sync.WaitGroup
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wg.Add(1)
+		defer wg.Done()
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		srv.Close()
+		wg.Wait()
+	})
+	return srv
 }
 
 func TestHandleGETWsShellId_RealConnection_ExecAttachFailsNoDockerSocket(t *testing.T) {
@@ -706,8 +721,7 @@ func TestHandleGETWsShellId_RealConnection_ExecAttachFailsNoDockerSocket(t *test
 
 	e := echo.New()
 	e.GET("/ws/shell/:id", handleGETWsShellId(cli))
-	srv := httptest.NewServer(e)
-	defer srv.Close()
+	srv := newTrackedWSServer(t, e)
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/shell/c1"
 	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, wsBearerHeader(token))
