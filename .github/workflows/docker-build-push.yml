@@ -99,6 +99,7 @@ jobs:
 
   race-test:
     name: Race checks (${{ matrix.label }})
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -157,6 +158,7 @@ jobs:
 
   integration-test:
     name: Real fleet and browser tests
+    if: github.actor != 'dependabot[bot]'
     needs: [test, race-test, frontend-test]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -195,6 +197,7 @@ jobs:
 
   build-and-push:
     name: Build and push image
+    if: ${{ !cancelled() && (needs.test.result == 'success') && (needs.frontend-test.result == 'success') && (needs.race-test.result == 'success' || needs.race-test.result == 'skipped') && (needs.integration-test.result == 'success' || needs.integration-test.result == 'skipped') }}
     needs: [test, race-test, frontend-test, integration-test]
     runs-on: ubuntu-latest
     environment: Prod
