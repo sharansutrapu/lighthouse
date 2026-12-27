@@ -1,5 +1,5 @@
 # Stage 1: Build the Vue frontend
-FROM --platform=$BUILDPLATFORM node:24-alpine3.24 AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine3.24 AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
